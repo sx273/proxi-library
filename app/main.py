@@ -40,6 +40,8 @@ MUSIC_ROOT = Path(os.environ.get("MUSIC_ROOT", "/music")).resolve()
 SETTINGS_FILE = DATA_DIR / "settings.json"
 DATABASE_FILE = DATA_DIR / "dashboard.sqlite3"
 ALLOWED_SERVICES = {"amazon", "qobuz", "grilledcheese"}
+# lucidadl defaults Qobuz to "NL", which returns empty search results on lucida.to.
+lucida_api.COUNTRY_DEFAULTS["qobuz"] = "US"
 CANDIDATE_TTL_SECONDS = 15 * 60
 NOVNC_DIR = Path(os.environ.get("NOVNC_DIR", "/usr/share/novnc"))
 VNC_HOST = "127.0.0.1"
@@ -155,6 +157,7 @@ _access_state: dict[str, Any] = {
     "status": "idle",
     "message": "",
 }
+_connectivity_cache: dict[str, Any] = {"checked_at": 0.0, "online": True}
 _artwork_cache: dict[tuple[str, str], list[dict[str, Any]]] = {}
 
 
@@ -595,6 +598,70 @@ def _clear_stale_browser_locks() -> None:
                 pass
 
 
+def _mark_profile_cleanly_exited() -> None:
+    """Clear Chrome's crash-restore state so reopening never shows session-error popups."""
+    prefs_file = Path(paths.PROFILE_DIR) / "Default" / "Preferences"
+    if not prefs_file.is_file():
+        return
+    try:
+        data = json.loads(prefs_file.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return
+        profile = data.setdefault("profile", {})
+        if isinstance(profile, dict):
+            profile["exit_type"] = "Normal"
+            profile["exited_cleanly"] = True
+        tmp_file = prefs_file.with_suffix(".tmp")
+        tmp_file.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        tmp_file.replace(prefs_file)
+    except (OSError, ValueError):
+        pass
+
+
+def _invalidate_clearance() -> None:
+    """Delete the persisted Cloudflare clearance so the dashboard prompts re-preparation."""
+    clearance_path = Path(paths.CLEARANCE_PATH)
+    try:
+        if clearance_path.exists():
+            clearance_path.unlink()
+    except OSError:
+        pass
+
+
+def _invalidate_on_session_error(exc: Exception) -> None:
+    """Invalidate saved clearance when an error indicates lost connectivity or expired session."""
+    if isinstance(exc, (httpx.HTTPError, OSError, TimeoutError)):
+        _invalidate_clearance()
+        return
+    text = str(exc).lower()
+    markers = (
+        "403", "cloudflare", "clearance", "challenge", "forbidden",
+        "browser", "closed", "connect", "timeout", "dns", "network", "ssl", "reset",
+    )
+    if any(marker in text for marker in markers):
+        _invalidate_clearance()
+
+
+async def _has_internet() -> bool:
+    """Check whether lucida.to is reachable, caching the result briefly to avoid spam."""
+    now = time.monotonic()
+    if now - _connectivity_cache["checked_at"] < 15.0:
+        return bool(_connectivity_cache["online"])
+    online = False
+    try:
+        _reader, writer = await asyncio.wait_for(
+            asyncio.open_connection("lucida.to", 443), timeout=2.5
+        )
+        writer.close()
+        await writer.wait_closed()
+        online = True
+    except (OSError, asyncio.TimeoutError):
+        online = False
+    _connectivity_cache["checked_at"] = now
+    _connectivity_cache["online"] = online
+    return online
+
+
 async def _wait_for_port(host: str, port: int, timeout: float = 4.0) -> bool:
     """Wait briefly for the local x11vnc server to accept TCP connections."""
     deadline = time.monotonic() + timeout
@@ -659,6 +726,7 @@ async def _run_access_prepare() -> None:
             if not await chromium_installed() and not await install_chromium():
                 raise RuntimeError("Chromium non è stato installato. Riprova dalla dashboard.")
             _clear_stale_browser_locks()
+            _mark_profile_cleanly_exited()
             vnc_proc = await _start_vnc_server()
             has_novnc = vnc_proc is not None and NOVNC_DIR.is_dir()
             _access_state["vnc_ready"] = has_novnc
@@ -687,14 +755,21 @@ async def _run_access_prepare() -> None:
             _access_state["running"] = False
             _access_state["vnc_ready"] = False
             await _stop_process(vnc_proc)
+            _clear_stale_browser_locks()
+            _mark_profile_cleanly_exited()
 
 
 @app.get("/api/access")
 async def access_status() -> dict[str, Any]:
     """Report whether lucidadl has a saved browser session and live prepare state."""
     _clearance, user_agent = load_clearance()
+    ready = bool(user_agent)
+    if ready and not _access_state["running"]:
+        if not await _has_internet():
+            _invalidate_clearance()
+            ready = False
     return {
-        "ready": bool(user_agent),
+        "ready": ready,
         "running": _access_state["running"],
         "vnc_ready": _access_state["vnc_ready"],
         "status": _access_state["status"],
@@ -817,6 +892,7 @@ async def search(body: SearchRequest) -> dict[str, Any]:
     try:
         results = await client.search(query, service)
     except Exception as exc:
+        _invalidate_on_session_error(exc)
         raise HTTPException(status_code=502, detail=f"Ricerca non riuscita: {exc}") from exc
     finally:
         await client.aclose()
@@ -913,6 +989,7 @@ async def preview_candidate(candidate_id: str) -> dict[str, Any]:
     except HTTPException:
         raise
     except Exception as exc:
+        _invalidate_on_session_error(exc)
         raise HTTPException(status_code=502, detail=f"Anteprima non riuscita: {exc}") from exc
     finally:
         await client.aclose()
@@ -983,6 +1060,7 @@ async def _run_download_serial(job_id: str, candidate_id: str) -> None:
         )
         job.update(status="complete", files=new_files, error=None)
     except Exception as exc:
+        _invalidate_on_session_error(exc)
         job.update(status="error", error=str(exc))
     finally:
         if client is not None:

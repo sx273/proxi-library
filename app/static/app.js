@@ -73,14 +73,21 @@ async function loadSettings() {
 async function loadAccessStatus() {
   const indicator = document.querySelector("#accessIndicator");
   const label = document.querySelector("#accessLabel");
+  if (navigator.onLine === false) {
+    indicator.classList.remove("ready");
+    indicator.classList.add("error");
+    label.textContent = "Sessione da preparare";
+    return;
+  }
   try {
     const status = await request("/api/access");
     indicator.classList.toggle("ready", status.ready);
     indicator.classList.remove("error");
     label.textContent = status.ready ? "Sessione pronta" : "Sessione da preparare";
   } catch {
+    indicator.classList.remove("ready");
     indicator.classList.add("error");
-    label.textContent = "Sessione non verificata";
+    label.textContent = "Sessione da preparare";
   }
 }
 
@@ -120,6 +127,7 @@ async function searchMusic(query) {
     resultList.innerHTML = `<div class="empty-state">${escapeHtml(message)}${needsSession ? ' <button class="text-button" id="openSearchSettings" type="button">Apri impostazioni</button>' : ""}</div>`;
     resultList.querySelector("#openSearchSettings")?.addEventListener("click", openSettings);
     showToast(message);
+    loadAccessStatus();
   } finally {
     searchButton.disabled = false;
     searchButton.querySelector("span").textContent = "Cerca";
@@ -186,6 +194,7 @@ async function previewCandidate(row) {
   } catch (error) {
     showToast(error.message);
     button.textContent = "Riprova";
+    loadAccessStatus();
   } finally {
     button.disabled = false;
   }
@@ -249,6 +258,7 @@ async function pollJob(jobId) {
         showToast("Download completato.");
       } else {
         showToast(job.error || "Download non riuscito.");
+        await loadAccessStatus();
       }
       removeFinishedJob(jobId);
       return;
@@ -256,6 +266,7 @@ async function pollJob(jobId) {
   } catch (error) {
     showToast(error.message);
     activeJobs.delete(jobId);
+    loadAccessStatus();
     return;
   }
   setTimeout(() => pollJob(jobId), 1200);
@@ -435,6 +446,9 @@ function bindEvents() {
 /** Initialize dashboard data and show a useful message if the API is offline. */
 async function initialize() {
   bindEvents();
+  window.addEventListener("online", loadAccessStatus);
+  window.addEventListener("offline", loadAccessStatus);
+  setInterval(loadAccessStatus, 20000);
   try {
     await Promise.all([loadSettings(), loadRecent(), loadAccessStatus()]);
   } catch (error) {
