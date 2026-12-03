@@ -7,3 +7,4 @@ music/
 *.sqlite
 *.sqlite3
 *.db
+.aider*
