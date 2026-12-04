@@ -265,7 +265,11 @@ class TidalClient:
         }
         try:
             data = await self._get(url, params)
-            return self._parse_search_results(data)
+            results = self._parse_search_results(data)
+            if results:
+                return results
+            # Fall back to v1 search endpoint if v2 returned no results
+            return await self._search_v1_fallback(query, limit)
         except httpx.HTTPStatusError as exc:
             if exc.response.status_code == 404:
                 # Fall back to v1 search endpoint
@@ -290,7 +294,8 @@ class TidalClient:
         items = data.get("items", [])
         for item in items:
             track = item.get("item", item)
-            if track.get("type") != "track":
+            track_type = track.get("type")
+            if track_type is not None and track_type not in ("track", "item"):
                 continue
             track_id = str(track.get("id", ""))
             title = track.get("title", "Unknown Title")
