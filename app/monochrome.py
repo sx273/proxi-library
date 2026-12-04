@@ -558,6 +558,12 @@ async def download_monochrome_track(
     return output_path
 
 
+async def get_monochrome_track_info(track_id: str) -> dict[str, Any]:
+    """Fetch metadata for a single track from the Monochrome provider."""
+    async with MonochromeClient() as client:
+        return await client.get_track_info(track_id)
+
+
 async def download_monochrome_album(
     album_id: str,
     destination: Path,

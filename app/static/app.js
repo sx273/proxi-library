@@ -13,6 +13,11 @@ let toastTimer = null;
 let accessPollTimer = null;
 const activeJobs = new Set();
 
+/** Safely query a selector, returning null if not found. */
+function $(selector) {
+  return document.querySelector(selector);
+}
+
 /** Send a JSON request and turn API errors into readable messages. */
 async function request(path, options = {}) {
   const response = await fetch(path, {
@@ -67,7 +72,7 @@ function updateSessionBoxVisibility(service) {
     box.hidden = service === "monochrome";
   }
   if (service === "monochrome") {
-    const remoteBox = document.querySelector("#remoteBrowserBox");
+    const remoteBox = $("#remoteBrowserBox");
     if (remoteBox) remoteBox.hidden = true;
   }
 }
@@ -75,18 +80,24 @@ function updateSessionBoxVisibility(service) {
 /** Load the configured provider and destination into the page and dialog. */
 async function loadSettings() {
   const settings = await request("/api/settings");
-  document.querySelector("#activeService").textContent = serviceName(settings.service);
-  document.querySelector("#serviceSelect").value = settings.service;
-  document.querySelector("#musicFolder").value = settings.music_folder;
-  document.querySelector("#musicRootLabel").textContent = settings.music_root;
-  document.querySelector("#folderCaption").textContent = settings.music_directory;
+  const activeServiceEl = $("#activeService");
+  const serviceSelectEl = $("#serviceSelect");
+  const musicFolderEl = $("#musicFolder");
+  const musicRootLabelEl = $("#musicRootLabel");
+  const folderCaptionEl = $("#folderCaption");
+  if (activeServiceEl) activeServiceEl.textContent = serviceName(settings.service);
+  if (serviceSelectEl) serviceSelectEl.value = settings.service;
+  if (musicFolderEl) musicFolderEl.value = settings.music_folder;
+  if (musicRootLabelEl) musicRootLabelEl.textContent = settings.music_root;
+  if (folderCaptionEl) folderCaptionEl.textContent = settings.music_directory;
   updateSessionBoxVisibility(settings.service);
 }
 
 /** Reflect the persisted lucidadl browser-session state in the header. */
 async function loadAccessStatus() {
-  const indicator = document.querySelector("#accessIndicator");
-  const label = document.querySelector("#accessLabel");
+  const indicator = $("#accessIndicator");
+  const label = $("#accessLabel");
+  if (!indicator || !label) return;
   const settings = await request("/api/settings");
   if (settings.service === "monochrome") {
     indicator.classList.remove("ready", "error");
@@ -346,7 +357,8 @@ async function openSettings() {
   try {
     await loadSettings();
     settingsDialog.showModal();
-    document.querySelector("#settingsMessage").textContent = "";
+    const settingsMessageEl = $("#settingsMessage");
+    if (settingsMessageEl) settingsMessageEl.textContent = "";
     await syncPrepareStatus();
   } catch (error) {
     showToast(error.message);
@@ -356,33 +368,37 @@ async function openSettings() {
 /** Save settings after the backend verifies the mounted destination. */
 async function saveSettings(event) {
   event.preventDefault();
-  const message = document.querySelector("#settingsMessage");
-  message.textContent = "Salvataggio...";
+  const message = $("#settingsMessage");
+  const serviceSelectEl = $("#serviceSelect");
+  const musicFolderEl = $("#musicFolder");
+  if (message) message.textContent = "Salvataggio...";
   try {
     await request("/api/settings", {
       method: "PUT",
       body: JSON.stringify({
-        service: document.querySelector("#serviceSelect").value,
-        music_folder: document.querySelector("#musicFolder").value,
+        service: serviceSelectEl?.value ?? "amazon",
+        music_folder: musicFolderEl?.value ?? "",
       }),
     });
     await loadSettings();
     settingsDialog.close();
     showToast("Impostazioni salvate.");
   } catch (error) {
-    message.textContent = error.message;
+    if (message) message.textContent = error.message;
   }
 }
 
 /** Update the settings modal UI from the live session-preparation state. */
 function renderPrepareState(state) {
-  const button = document.querySelector("#prepareAccess");
-  const message = document.querySelector("#settingsMessage");
-  const remoteBox = document.querySelector("#remoteBrowserBox");
-  button.disabled = Boolean(state.running);
-  button.textContent = state.running ? "Attendi..." : "Prepara";
-  remoteBox.hidden = !state.vnc_ready;
-  if (state.message && (state.running || state.status === "error" || state.status === "ready")) {
+  const button = $("#prepareAccess");
+  const message = $("#settingsMessage");
+  const remoteBox = $("#remoteBrowserBox");
+  if (button) {
+    button.disabled = Boolean(state.running);
+    button.textContent = state.running ? "Attendi..." : "Prepara";
+  }
+  if (remoteBox) remoteBox.hidden = !state.vnc_ready;
+  if (message && state.message && (state.running || state.status === "error" || state.status === "ready")) {
     message.textContent = state.message;
   }
 }
@@ -403,8 +419,10 @@ async function syncPrepareStatus() {
       await loadAccessStatus();
     }
   } catch (error) {
-    document.querySelector("#settingsMessage").textContent = error.message;
-    document.querySelector("#prepareAccess").disabled = false;
+    const messageEl = $("#settingsMessage");
+    const buttonEl = $("#prepareAccess");
+    if (messageEl) messageEl.textContent = error.message;
+    if (buttonEl) buttonEl.disabled = false;
   }
 }
 
@@ -412,26 +430,30 @@ async function syncPrepareStatus() {
 async function prepareAccess() {
   const settings = await request("/api/settings");
   if (settings.service === "monochrome") {
-    const sessionBox = document.querySelector(".session-box");
-    const remoteBox = document.querySelector("#remoteBrowserBox");
-    const message = document.querySelector("#settingsMessage");
-    if (sessionBox) sessionBox.hidden = true;
+    const sessionBoxEl = $(".session-box");
+    const remoteBox = $("#remoteBrowserBox");
+    const message = $("#settingsMessage");
+    if (sessionBoxEl) sessionBoxEl.hidden = true;
     if (remoteBox) remoteBox.hidden = true;
     if (message) message.textContent = "";
     return;
   }
-  const button = document.querySelector("#prepareAccess");
-  const message = document.querySelector("#settingsMessage");
-  button.disabled = true;
-  button.textContent = "Avvio...";
-  message.textContent = "Preparazione in corso...";
+  const button = $("#prepareAccess");
+  const message = $("#settingsMessage");
+  if (button) {
+    button.disabled = true;
+    button.textContent = "Avvio...";
+  }
+  if (message) message.textContent = "Preparazione in corso...";
   try {
     await request("/api/access/prepare", { method: "POST" });
     await syncPrepareStatus();
   } catch (error) {
-    message.textContent = error.message;
-    button.disabled = false;
-    button.textContent = "Prepara";
+    if (message) message.textContent = error.message;
+    if (button) {
+      button.disabled = false;
+      button.textContent = "Prepara";
+    }
   }
 }
 

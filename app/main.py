@@ -1080,7 +1080,7 @@ async def _preview_monochrome(candidate: dict[str, Any]) -> dict[str, Any]:
             }
             candidate["track_urls"] = {track.number: track.track_id for track in album.tracks}
             return {
-                "id": candidate_id,
+                "id": candidate["id"],
                 "kind": kind,
                 **candidate["preview"],
                 "available_count": sum(track["available"] for track in preview_tracks),
@@ -1106,7 +1106,7 @@ async def _preview_monochrome(candidate: dict[str, Any]) -> dict[str, Any]:
             }
             candidate["track_urls"] = {1: item_id}
             return {
-                "id": candidate_id,
+                "id": candidate["id"],
                 "kind": kind,
                 **candidate["preview"],
                 "available_count": 1,
