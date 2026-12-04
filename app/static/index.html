@@ -91,11 +91,12 @@
           <option value="amazon">Amazon Music</option>
           <option value="qobuz">Qobuz</option>
           <option value="grilledcheese">GrilledCheese</option>
+          <option value="monochrome">Monochrome (Hi-Res FLAC)</option>
         </select>
         <label class="field-label" for="musicFolder">Cartella nella libreria</label>
         <div class="path-field"><span id="musicRootLabel">/music</span><input id="musicFolder" name="music_folder" type="text" placeholder="Es. Rock/Jazz (vuoto = principale)" maxlength="400" /></div>
         <p class="field-hint">La cartella deve trovarsi nel volume musicale montato su Docker. Le sottocartelle artista/album vengono create automaticamente.</p>
-        <div class="session-box">
+        <div class="session-box" id="sessionBox">
           <div class="session-copy"><span class="session-icon">↗</span><div><strong>Sessione lucida.to</strong><small>Verifica tecnica richiesta dal downloader, separata dal login Google.</small></div></div>
           <button class="text-button" id="prepareAccess" type="button">Prepara</button>
         </div>
@@ -125,6 +126,6 @@
     </dialog>
 
     <div class="toast" id="toast" role="status" aria-live="polite"></div>
-    <script src="/static/app.js?v=3" defer></script>
+    <script src="/static/app.js?v=4" defer></script>
   </body>
 </html>
