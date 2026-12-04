@@ -418,22 +418,39 @@ class TidalClient:
         tracks: list[TrackInfo] = []
         for idx, item in enumerate(items, 1):
             track = item.get("item", item)
+            # Be permissive: accept track if type is missing, "track", or unknown (v1 API quirks)
             track_type = track.get("type")
             if track_type is not None and track_type != "track":
-                continue
+                # Log but continue for non-track types (e.g., videos) in case they're playable
+                pass
             track_artists = track.get("artists", [])
-            artist_names = [a.get("name", "") for a in track_artists]
-            album_artist = track.get("album", {}).get("artist", {}).get("name", artist_name)
-            track_number = track.get("trackNumber", idx)
+            artist_names = [a.get("name", "") for a in track_artists if a.get("name")]
+            # Fallback chain for track artist: track artists -> album artist -> "Unknown Artist"
+            track_artist = ", ".join(artist_names) if artist_names else artist_name
+            # Fallback chain for album artist: track's album artist -> album artist -> track artist -> "Unknown Artist"
+            album_artist = (
+                track.get("album", {}).get("artist", {}).get("name")
+                or artist_name
+                or track_artist
+                or "Unknown Artist"
+            )
+            # Ensure track_number is a clean 1..N integer
+            raw_track_number = track.get("trackNumber", idx)
             try:
-                track_number = int(track_number)
+                track_number = int(raw_track_number)
+                if track_number < 1:
+                    track_number = idx
             except (TypeError, ValueError):
                 track_number = idx
+            # Ensure track_id exists
+            track_id = track.get("id")
+            if not track_id:
+                continue  # Skip items without ID
             tracks.append(
                 TrackInfo(
-                    track_id=str(track["id"]),
+                    track_id=str(track_id),
                     title=track.get("title", f"Track {idx}"),
-                    artist=", ".join(artist_names) or artist_name,
+                    artist=track_artist,
                     album=album.get("title", ""),
                     album_artist=album_artist,
                     track_number=track_number,
@@ -466,18 +483,43 @@ class TidalClient:
 
         album = track.get("album", {})
         artists = track.get("artists", [])
-        artist_names = [a.get("name", "") for a in artists]
-        album_artist = album.get("artist", {}).get("name", ", ".join(artist_names) or "Unknown Artist")
+        artist_names = [a.get("name", "") for a in artists if a.get("name")]
+        # Fallback chain for track artist: track artists -> album artist -> "Unknown Artist"
+        track_artist = ", ".join(artist_names) if artist_names else album.get("artist", {}).get("name", "Unknown Artist")
+        # Fallback chain for album artist: track's album artist -> album artist -> track artist -> "Unknown Artist"
+        album_artist = (
+            album.get("artist", {}).get("name")
+            or track_artist
+            or "Unknown Artist"
+        )
         artwork_url = _extract_artwork_url(album)
 
+        # Ensure track_number is a clean integer
+        raw_track_number = track.get("trackNumber", 1)
+        try:
+            track_number = int(raw_track_number)
+            if track_number < 1:
+                track_number = 1
+        except (TypeError, ValueError):
+            track_number = 1
+
+        # Ensure total_tracks is a clean integer
+        raw_total_tracks = album.get("numberOfTracks", 1)
+        try:
+            total_tracks = int(raw_total_tracks)
+            if total_tracks < 1:
+                total_tracks = 1
+        except (TypeError, ValueError):
+            total_tracks = 1
+
         return TrackInfo(
-            track_id=str(track["id"]),
+            track_id=str(track.get("id", track_id)),
             title=track.get("title", "Unknown Title"),
-            artist=", ".join(artist_names) or "Unknown Artist",
+            artist=track_artist,
             album=album.get("title", ""),
             album_artist=album_artist,
-            track_number=track.get("trackNumber", 1),
-            total_tracks=album.get("numberOfTracks", 1),
+            track_number=track_number,
+            total_tracks=total_tracks,
             duration=int(track.get("duration", 0) or 0),
             artwork_url=artwork_url,
             isrc=track.get("isrc", ""),

@@ -1084,6 +1084,7 @@ async def _preview_monochrome(candidate: dict[str, Any]) -> dict[str, Any]:
                 "album": album.title,
                 "artwork_url": album.artwork_url,
             }
+            # Map track_number -> track_id cleanly
             candidate["track_urls"] = {track.track_number: track.track_id for track in album.tracks}
             return {
                 "id": candidate["id"],

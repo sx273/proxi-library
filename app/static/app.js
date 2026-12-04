@@ -474,29 +474,48 @@ function init() {
   document.querySelector("#rejectDownload").addEventListener("click", () => confirmDialog.close());
   document.querySelector("#acceptDownload").addEventListener("click", startDownload);
 
-  document.querySelectorAll(".preview-button").forEach((button) => {
-    button.addEventListener("click", () => previewCandidate(button.closest(".result-row")));
+  // Event delegation for dynamically created result rows
+  resultList.addEventListener("click", (event) => {
+    const target = event.target;
+    // Preview button
+    if (target.matches(".preview-button")) {
+      const row = target.closest(".result-row");
+      if (row) previewCandidate(row);
+      return;
+    }
+    // Confirm download button
+    if (target.matches(".confirm-start")) {
+      const row = target.closest(".result-row");
+      if (row) openConfirmation(row);
+      return;
+    }
+    // Reject/close preview button
+    if (target.matches(".reject-start")) {
+      const row = target.closest(".result-row");
+      if (row) {
+        row.querySelector(".preview-panel")?.remove();
+        const previewBtn = row.querySelector(".preview-button");
+        if (previewBtn) previewBtn.textContent = "Apri";
+      }
+      return;
+    }
   });
 
-  document.querySelectorAll(".confirm-start").forEach((button) => {
-    button.addEventListener("click", () => openConfirmation(button.closest(".result-row")));
+  // Event delegation for track selection changes
+  resultList.addEventListener("change", (event) => {
+    const target = event.target;
+    if (target.matches(".track-choice, .select-all")) {
+      const row = target.closest(".result-row");
+      if (row) updateTrackSelection(row);
+    }
   });
 
-  document.querySelectorAll(".reject-start").forEach((button) => {
-    button.addEventListener("click", () => {
-      const row = button.closest(".result-row");
-      row.querySelector(".preview-panel")?.remove();
-      row.querySelector(".preview-button").textContent = "Apri";
-    });
-  });
-
-  document.querySelectorAll(".track-choice, .select-all").forEach((input) => {
-    input.addEventListener("change", () => updateTrackSelection(input.closest(".result-row")));
-  });
-
-  document.querySelectorAll(".artwork-image").forEach((img) => {
-    img.addEventListener("error", handleArtworkFailure);
-  });
+  // Event delegation for artwork images in results and recent lists
+  document.addEventListener("error", (event) => {
+    if (event.target.matches(".artwork-image")) {
+      handleArtworkFailure(event);
+    }
+  }, true); // Use capture phase for error events
 
   loadSettings();
   loadAccessStatus();
