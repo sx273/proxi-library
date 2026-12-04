@@ -33,7 +33,7 @@ from lucidadl.session import (
     load_clearance,
 )
 
-import monochrome
+from app import monochrome
 
 
 APP_DIR = Path(__file__).resolve().parent
