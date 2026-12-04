@@ -6,7 +6,7 @@ const resultList = document.querySelector("#resultList");
 const settingsDialog = document.querySelector("#settingsDialog");
 const confirmDialog = document.querySelector("#confirmDialog");
 const toast = document.querySelector("#toast");
-const sessionBox = document.querySelector("#sessionBox");
+const sessionBox = document.querySelector(".session-box");
 let confirmCandidate = null;
 let confirmTrackNumbers = [];
 let toastTimer = null;
@@ -62,10 +62,13 @@ function serviceName(service) {
 
 /** Hide or show the lucida.to session box based on the selected service. */
 function updateSessionBoxVisibility(service) {
+  const box = sessionBox || document.querySelector(".session-box");
+  if (box) {
+    box.hidden = service === "monochrome";
+  }
   if (service === "monochrome") {
-    sessionBox.hidden = true;
-  } else {
-    sessionBox.hidden = false;
+    const remoteBox = document.querySelector("#remoteBrowserBox");
+    if (remoteBox) remoteBox.hidden = true;
   }
 }
 
