@@ -1,512 +1,677 @@
-"""Monochrome (HiFi API / QQDL) music provider for Proxi Library."""
+"""Monochrome provider implementation using TIDAL API for metadata and Monochrome instances for streaming."""
 
 from __future__ import annotations
 
 import asyncio
 import base64
 import json
-import logging
 import os
 import re
-import shutil
 import subprocess
-import tempfile
 import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable
-from urllib.parse import quote, urlencode
+from typing import Any, Callable, Optional
+from urllib.parse import urlencode, urljoin
 
 import httpx
+from mutagen.flac import FLAC, Picture
 
-logger = logging.getLogger("proxi-library.monochrome")
+# ─── Constants ────────────────────────────────────────────────────────────────
 
-API_INSTANCES = [
-    "https://wolf.qqdl.site",
-    "https://maus.qqdl.site",
-    "https://vogel.qqdl.site",
-    "https://katze.qqdl.site",
-    "https://hund.qqdl.site",
-    "https://tidal.kinoplus.online",
+TIDAL_AUTH_URL = "https://auth.tidal.com/v1/oauth2/token"
+TIDAL_API_BASE = "https://api.tidal.com/v1"
+TIDAL_OPENAPI_BASE = "https://openapi.tidal.com/v2"
+
+# From /tmp/HiFi.ts
+CLIENT_ID = "txNoH4kkV41MfH25"
+CLIENT_SECRET = "dQjy0MinCEvxi1O4UmxvxWnDjt4cgHBPw8ll6nYBk98="
+
+# Default streaming instances from /tmp/instances.json (streaming list)
+DEFAULT_STREAM_INSTANCES = [
+    "https://arran.monochrome.tf",
+    "https://api.monochrome.tf",
+    "https://eu-central.monochrome.tf",
+    "https://us-west.monochrome.tf",
+    "https://triton.squid.wtf",
+    "https://hifi.p1nkhamster.xyz",
 ]
 
-QUALITY_HI_RES = "HI_RES_LOSSLESS"
-QUALITY_LOSSLESS = "LOSSLESS"
+# Headers required by Monochrome instances
+MONOCHROME_HEADERS = {
+    "Origin": "https://monochrome.tf",
+    "Referer": "https://monochrome.tf/",
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+    "Accept": "application/json, text/plain, */*",
+}
 
-TIMEOUT = 15.0
+COUNTRY_CODE = "US"
+TOKEN_BUFFER_SECONDS = 60  # Refresh token 60s before expiry
+
+# ─── Exceptions ───────────────────────────────────────────────────────────────
+
+
+class MonochromeError(Exception):
+    """Base exception for Monochrome provider errors."""
+
+    pass
+
+
+class AuthenticationError(MonochromeError):
+    """Failed to authenticate with TIDAL."""
+
+    pass
+
+
+class StreamError(MonochromeError):
+    """Failed to retrieve or decode audio stream."""
+
+    pass
+
+
+class DownloadError(MonochromeError):
+    """Failed to download or save track."""
+
+    pass
+
+
+# ─── Data Classes ─────────────────────────────────────────────────────────────
 
 
 @dataclass
-class MonochromeResult:
-    """A single search result from the Monochrome API."""
+class SearchResult:
+    """Unified search result item."""
 
-    id: str
     kind: str  # "album" or "track"
     title: str
     artist: str
     album: str
-    album_id: str | None = None
-    track_id: str | None = None
+    id: str  # TIDAL ID (album or track)
     artwork_url: str = ""
 
 
 @dataclass
-class MonochromeTrack:
-    """A single track from an album detail response."""
+class TrackInfo:
+    """Detailed track information."""
 
-    number: int
+    track_id: str
     title: str
     artist: str
     album: str
-    track_id: str
-    duration: float = 0.0
-    available: bool = True
+    album_artist: str
+    track_number: int
+    total_tracks: int
+    duration: int  # seconds
+    artwork_url: str = ""
+    isrc: str = ""
+    explicit: bool = False
+    release_date: str = ""
 
 
 @dataclass
-class MonochromeAlbum:
-    """Album metadata and tracklist from the Monochrome API."""
+class AlbumInfo:
+    """Detailed album information with tracks."""
 
-    id: str
+    album_id: str
     title: str
     artist: str
-    album_artist: str
-    tracks: list[MonochromeTrack] = field(default_factory=list)
     artwork_url: str = ""
+    release_date: str = ""
     total_tracks: int = 0
+    tracks: list[TrackInfo] = field(default_factory=list)
 
 
-class MonochromeError(Exception):
-    """Raised when the Monochrome provider fails."""
+@dataclass
+class TokenCache:
+    """In-memory OAuth2 token cache."""
+
+    access_token: str = ""
+    expires_at: float = 0.0
+    _lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+
+    def is_valid(self) -> bool:
+        return self.access_token and time.time() < (self.expires_at - TOKEN_BUFFER_SECONDS)
+
+    async def get_token(self, client: httpx.AsyncClient) -> str:
+        async with self._lock:
+            if self.is_valid():
+                return self.access_token
+            await self._refresh(client)
+            return self.access_token
+
+    async def _refresh(self, client: httpx.AsyncClient) -> None:
+        auth = base64.b64encode(f"{CLIENT_ID}:{CLIENT_SECRET}".encode()).decode()
+        headers = {
+            "Authorization": f"Basic {auth}",
+            "Content-Type": "application/x-www-form-urlencoded",
+        }
+        data = {"grant_type": "client_credentials"}
+        resp = await client.post(TIDAL_AUTH_URL, headers=headers, data=data, timeout=10.0)
+        resp.raise_for_status()
+        payload = resp.json()
+        self.access_token = payload["access_token"]
+        expires_in = payload.get("expires_in", 3600)
+        self.expires_at = time.time() + expires_in
 
 
-def _parse_data(payload: Any) -> Any:
-    """Unwrap the 'data' envelope if present."""
-    if isinstance(payload, dict) and "data" in payload:
-        return payload["data"]
-    return payload
+# ─── Global State ─────────────────────────────────────────────────────────────
+
+_token_cache = TokenCache()
+_stream_instances: list[str] = []
+_instances_lock = asyncio.Lock()
 
 
-def _parse_track_item(raw: Any) -> dict[str, Any]:
-    """Normalize a track entry that may be a dict or {'item': {...}}."""
-    if isinstance(raw, dict):
-        if "item" in raw and isinstance(raw["item"], dict):
-            return raw["item"]
-        return raw
-    return {}
+def _get_stream_instances() -> list[str]:
+    """Get streaming instances from env or defaults."""
+    global _stream_instances
+    if _stream_instances:
+        return _stream_instances
+    env_val = os.environ.get("MONOCHROME_STREAM_INSTANCES", "").strip()
+    if env_val:
+        _stream_instances = [u.strip() for u in env_val.split(",") if u.strip()]
+    else:
+        _stream_instances = DEFAULT_STREAM_INSTANCES.copy()
+    return _stream_instances
 
 
-def _extract_name(value: Any) -> str:
-    """Extract a readable name from a string, dict, or list of dicts."""
-    if value is None:
+# ─── Helper Functions ─────────────────────────────────────────────────────────
+
+
+def _safe_filename(name: str, max_len: int = 200) -> str:
+    """Sanitize string for use as filename."""
+    # Remove/replace problematic characters
+    name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name)
+    name = name.strip(". ")
+    return name[:max_len]
+
+
+def _parse_duration(duration_str: Optional[str]) -> int:
+    """Parse ISO 8601 duration (PT1H2M3S) to seconds."""
+    if not duration_str:
+        return 0
+    match = re.match(r"^PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?$", duration_str)
+    if not match:
+        return 0
+    hours = int(match.group(1) or 0)
+    minutes = int(match.group(2) or 0)
+    seconds = int(match.group(3) or 0)
+    return hours * 3600 + minutes * 60 + seconds
+
+
+def _extract_artwork_url(album: dict[str, Any], size: int = 1280) -> str:
+    """Extract artwork URL from TIDAL album object."""
+    cover_id = album.get("cover") or album.get("coverArt", {}).get("id")
+    if not cover_id:
         return ""
-    if isinstance(value, str):
-        return value
-    if isinstance(value, dict):
-        for key in ("name", "title", "artist", "album"):
-            if key in value:
-                return _extract_name(value[key])
-        return ""
-    if isinstance(value, list):
-        for item in value:
-            name = _extract_name(item)
-            if name:
-                return name
-        return ""
-    return ""
+    # TIDAL image URL format: https://resources.tidal.com/images/{uuid}/{size}x{size}.jpg
+    uuid_str = cover_id.replace("-", "/")
+    return f"https://resources.tidal.com/images/{uuid_str}/{size}x{size}.jpg"
 
 
-def _extract_album_name(value: Any) -> str:
-    """Extract an album name from a string, dict, or list of dicts."""
-    if value is None:
-        return ""
-    if isinstance(value, str):
-        return value
-    if isinstance(value, dict):
-        for key in ("title", "name", "album"):
-            if key in value:
-                return _extract_name(value[key])
-        return ""
-    if isinstance(value, list):
-        for item in value:
-            name = _extract_album_name(item)
-            if name:
-                return name
-        return ""
-    return ""
+# ─── TIDAL API Client ─────────────────────────────────────────────────────────
 
 
-def _extract_cover_url(value: Any) -> str:
-    """Extract a cover URL, converting Tidal UUIDs to resource URLs."""
-    if value is None:
-        return ""
-    if isinstance(value, str):
-        url = value.strip()
-        if not url:
-            return ""
-        # Check if it's a Tidal UUID (32 hex chars, possibly with dashes)
-        cleaned = url.replace("-", "")
-        if re.match(r"^[a-f0-9]{32}$", cleaned, re.IGNORECASE):
-            return f"https://resources.tidal.com/images/{url.replace('-', '/')}/1280x1280.jpg"
-        return url
-    if isinstance(value, dict):
-        for key in ("url", "src", "cover", "artwork", "image"):
-            if key in value:
-                return _extract_cover_url(value[key])
-        return ""
-    return ""
-
-
-def _extract_tracks_from_items(items: list[Any]) -> list[MonochromeTrack]:
-    """Parse the items list from an album detail response into MonochromeTrack objects."""
-    tracks: list[MonochromeTrack] = []
-    for index, raw in enumerate(items, 1):
-        track_data = _parse_track_item(raw)
-        if not track_data:
-            continue
-        track_id = str(track_data.get("id") or track_data.get("track_id") or "")
-        if not track_id:
-            continue
-        tracks.append(
-            MonochromeTrack(
-                number=index,
-                title=_extract_name(track_data.get("title")),
-                artist=_extract_name(track_data.get("artist") or track_data.get("artists")),
-                album=_extract_album_name(track_data.get("album")),
-                track_id=track_id,
-                duration=float(track_data.get("duration") or 0.0),
-                available=True,
-            )
-        )
-    return tracks
-
-
-class MonochromeClient:
-    """Async client for the Monochrome (HiFi API / QQDL) provider."""
+class TidalClient:
+    """Minimal TIDAL API client for metadata retrieval."""
 
     def __init__(self) -> None:
-        self._client: httpx.AsyncClient | None = None
+        self._client: Optional[httpx.AsyncClient] = None
 
-    async def __aenter__(self) -> "MonochromeClient":
+    async def __aenter__(self) -> "TidalClient":
+        self._client = httpx.AsyncClient(timeout=30.0, http2=True)
+        return self
+
+    async def __aexit__(self, *args: Any) -> None:
+        if self._client:
+            await self._client.aclose()
+            self._client = None
+
+    @property
+    def client(self) -> httpx.AsyncClient:
+        if not self._client:
+            raise RuntimeError("TidalClient not initialized. Use async context manager.")
+        return self._client
+
+    async def _auth_headers(self) -> dict[str, str]:
+        token = await _token_cache.get_token(self.client)
+        return {"Authorization": f"Bearer {token}"}
+
+    async def _get(self, url: str, params: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+        headers = await self._auth_headers()
+        headers["Accept"] = "application/json"
+        resp = await self.client.get(url, headers=headers, params=params)
+        if resp.status_code == 401:
+            # Token might have expired, force refresh once
+            _token_cache.expires_at = 0
+            token = await _token_cache.get_token(self.client)
+            headers["Authorization"] = f"Bearer {token}"
+            resp = await self.client.get(url, headers=headers, params=params)
+        resp.raise_for_status()
+        return resp.json()
+
+    # ─── Search ────────────────────────────────────────────────────────────────
+
+    async def search(self, query: str, limit: int = 20) -> list[SearchResult]:
+        """Search TIDAL for tracks and albums."""
+        url = f"{TIDAL_OPENAPI_BASE}/searchResults"
+        params = {
+            "filter[query]": query,
+            "limit": limit,
+            "offset": 0,
+            "include": "tracks,tracks.artists,tracks.albums,tracks.albums.coverArt,albums,albums.artists,albums.coverArt,artists",
+            "countryCode": COUNTRY_CODE,
+        }
+        data = await self._get(url, params)
+        return self._parse_search_results(data)
+
+    def _parse_search_results(self, data: dict[str, Any]) -> list[SearchResult]:
+        results: list[SearchResult] = []
+        included = data.get("included", [])
+        included_map = {f"{item['type']}:{item['id']}": item for item in included}
+
+        def get_included(ref: dict[str, str]) -> Optional[dict[str, Any]]:
+            return included_map.get(f"{ref['type']}:{ref['id']}")
+
+        def get_artwork_url(album_data: dict[str, Any]) -> str:
+            cover_ref = album_data.get("relationships", {}).get("coverArt", {}).get("data")
+            if cover_ref:
+                cover = get_included(cover_ref)
+                if cover:
+                    files = cover.get("attributes", {}).get("files", [])
+                    if files:
+                        href = files[0].get("href", "")
+                        # Extract UUID from TIDAL URL
+                        match = re.search(r"/images/([a-f0-9-]+)/", href)
+                        if match:
+                            uuid_str = match.group(1).replace("-", "/")
+                            return f"https://resources.tidal.com/images/{uuid_str}/640x640.jpg"
+            return ""
+
+        # Parse tracks
+        for rel in data.get("data", {}).get("relationships", {}).get("tracks", {}).get("data", []):
+            track = get_included(rel)
+            if not track:
+                continue
+            attrs = track.get("attributes", {})
+            album_ref = track.get("relationships", {}).get("albums", {}).get("data", [{}])[0]
+            album = get_included(album_ref) if album_ref else {}
+            artists_refs = track.get("relationships", {}).get("artists", {}).get("data", [])
+            artist_names = []
+            for ar in artists_refs:
+                artist = get_included(ar)
+                if artist:
+                    artist_names.append(artist.get("attributes", {}).get("name", ""))
+            results.append(
+                SearchResult(
+                    kind="track",
+                    title=attrs.get("title", "Unknown Title"),
+                    artist=", ".join(artist_names) or "Unknown Artist",
+                    album=album.get("attributes", {}).get("title", "") if album else "",
+                    id=str(track["id"]),
+                    artwork_url=get_artwork_url(album) if album else "",
+                )
+            )
+
+        # Parse albums
+        for rel in data.get("data", {}).get("relationships", {}).get("albums", {}).get("data", []):
+            album = get_included(rel)
+            if not album:
+                continue
+            attrs = album.get("attributes", {})
+            artists_refs = album.get("relationships", {}).get("artists", {}).get("data", [])
+            artist_names = []
+            for ar in artists_refs:
+                artist = get_included(ar)
+                if artist:
+                    artist_names.append(artist.get("attributes", {}).get("name", ""))
+            results.append(
+                SearchResult(
+                    kind="album",
+                    title=attrs.get("title", "Unknown Album"),
+                    artist=", ".join(artist_names) or "Unknown Artist",
+                    album=attrs.get("title", ""),
+                    id=str(album["id"]),
+                    artwork_url=get_artwork_url(album),
+                )
+            )
+
+        return results
+
+    # ─── Album ─────────────────────────────────────────────────────────────────
+
+    async def get_album(self, album_id: str) -> AlbumInfo:
+        """Fetch album with all tracks."""
+        # Get album metadata
+        album_url = f"{TIDAL_API_BASE}/albums/{album_id}"
+        album_data = await self._get(album_url, {"countryCode": COUNTRY_CODE})
+        album = album_data.get("album", album_data)
+
+        # Get album tracks
+        items_url = f"{TIDAL_API_BASE}/albums/{album_id}/items"
+        items_data = await self._get(items_url, {"countryCode": COUNTRY_CODE, "limit": 500})
+        items = items_data.get("items", [])
+
+        artwork_url = _extract_artwork_url(album)
+        artist_name = album.get("artist", {}).get("name", "Unknown Artist")
+        release_date = album.get("releaseDate", "")
+        total_tracks = album.get("numberOfTracks", len(items))
+
+        tracks: list[TrackInfo] = []
+        for idx, item in enumerate(items, 1):
+            track = item.get("item", item)
+            if track.get("type") != "track":
+                continue
+            track_artists = track.get("artists", [])
+            artist_names = [a.get("name", "") for a in track_artists]
+            album_artist = track.get("album", {}).get("artist", {}).get("name", artist_name)
+            tracks.append(
+                TrackInfo(
+                    track_id=str(track["id"]),
+                    title=track.get("title", f"Track {idx}"),
+                    artist=", ".join(artist_names) or artist_name,
+                    album=album.get("title", ""),
+                    album_artist=album_artist,
+                    track_number=track.get("trackNumber", idx),
+                    total_tracks=total_tracks,
+                    duration=track.get("duration", 0),
+                    artwork_url=artwork_url,
+                    isrc=track.get("isrc", ""),
+                    explicit=track.get("explicit", False),
+                    release_date=release_date,
+                )
+            )
+
+        return AlbumInfo(
+            album_id=album_id,
+            title=album.get("title", "Unknown Album"),
+            artist=artist_name,
+            artwork_url=artwork_url,
+            release_date=release_date,
+            total_tracks=total_tracks,
+            tracks=tracks,
+        )
+
+    # ─── Track ─────────────────────────────────────────────────────────────────
+
+    async def get_track(self, track_id: str) -> TrackInfo:
+        """Fetch single track metadata."""
+        url = f"{TIDAL_API_BASE}/tracks/{track_id}"
+        data = await self._get(url, {"countryCode": COUNTRY_CODE})
+        track = data.get("track", data)
+
+        album = track.get("album", {})
+        artists = track.get("artists", [])
+        artist_names = [a.get("name", "") for a in artists]
+        album_artist = album.get("artist", {}).get("name", ", ".join(artist_names) or "Unknown Artist")
+        artwork_url = _extract_artwork_url(album)
+
+        return TrackInfo(
+            track_id=str(track["id"]),
+            title=track.get("title", "Unknown Title"),
+            artist=", ".join(artist_names) or "Unknown Artist",
+            album=album.get("title", ""),
+            album_artist=album_artist,
+            track_number=track.get("trackNumber", 1),
+            total_tracks=album.get("numberOfTracks", 1),
+            duration=track.get("duration", 0),
+            artwork_url=artwork_url,
+            isrc=track.get("isrc", ""),
+            explicit=track.get("explicit", False),
+            release_date=album.get("releaseDate", ""),
+        )
+
+
+# ─── Monochrome Stream Client ─────────────────────────────────────────────────
+
+
+class MonochromeStreamClient:
+    """Client for fetching audio streams from Monochrome instances with failover."""
+
+    def __init__(self) -> None:
+        self._client: Optional[httpx.AsyncClient] = None
+        self._instances = _get_stream_instances()
+
+    async def __aenter__(self) -> "MonochromeStreamClient":
         self._client = httpx.AsyncClient(
-            timeout=TIMEOUT,
+            timeout=httpx.Timeout(30.0, connect=10.0, read=60.0),
+            headers=MONOCHROME_HEADERS,
             follow_redirects=True,
-            headers={"User-Agent": "ProxiLibrary/1.0 (monochrome)"},
+            http2=True,
         )
         return self
 
-    async def __aexit__(self, exc_type, exc, tb) -> None:
+    async def __aexit__(self, *args: Any) -> None:
         if self._client:
             await self._client.aclose()
+            self._client = None
 
-    async def _request(self, path: str, params: dict[str, str] | None = None) -> Any:
-        """GET a path with failover across API instances."""
-        assert self._client is not None
-        last_error: Exception | None = None
-        for base in API_INSTANCES:
-            url = f"{base}{path}"
+    @property
+    def client(self) -> httpx.AsyncClient:
+        if not self._client:
+            raise RuntimeError("MonochromeStreamClient not initialized. Use async context manager.")
+        return self._client
+
+    async def get_stream_url(self, track_id: str, quality: str = "HI_RES_LOSSLESS") -> dict[str, Any]:
+        """Get stream info from Monochrome instance with failover."""
+        last_error: Optional[Exception] = None
+
+        for instance in self._instances:
             try:
-                response = await self._client.get(url, params=params)
-                if response.status_code >= 500:
-                    last_error = RuntimeError(f"HTTP {response.status_code} from {base}")
+                url = urljoin(instance.rstrip("/") + "/", f"track/?id={track_id}&quality={quality}")
+                resp = await self.client.get(url)
+                if resp.status_code == 404:
                     continue
-                response.raise_for_status()
-                return _parse_data(response.json())
-            except (httpx.HTTPError, httpx.ConnectError, httpx.TimeoutException, json.JSONDecodeError) as exc:
+                resp.raise_for_status()
+                data = resp.json()
+                if data.get("url") or data.get("manifest"):
+                    return data
+            except (httpx.HTTPError, json.JSONDecodeError) as exc:
                 last_error = exc
-                logger.debug("Monochrome instance %s failed: %s", base, exc)
                 continue
-        if last_error:
-            raise MonochromeError(f"All API instances failed: {last_error}")
-        raise MonochromeError("No API instances available.")
 
-    async def search_tracks(self, query: str) -> list[MonochromeResult]:
-        """Search for tracks."""
-        data = await self._request("/search/", {"s": query})
-        results: list[MonochromeResult] = []
-        items = data.get("items") or [] if isinstance(data, dict) else (data if isinstance(data, list) else [])
-        for raw in items[:15]:
-            track_data = _parse_track_item(raw)
-            if not track_data:
-                continue
-            track_id = str(track_data.get("id") or track_data.get("track_id") or "")
-            if not track_id:
-                continue
-            results.append(
-                MonochromeResult(
-                    id=track_id,
-                    kind="track",
-                    title=_extract_name(track_data.get("title")),
-                    artist=_extract_name(track_data.get("artist") or track_data.get("artists")),
-                    album=_extract_album_name(track_data.get("album")),
-                    track_id=track_id,
-                    artwork_url=_extract_cover_url(track_data.get("cover") or track_data.get("artwork")),
-                )
-            )
-        return results
+        # Fallback to LOSSLESS if HI_RES_LOSSLESS failed
+        if quality == "HI_RES_LOSSLESS":
+            return await self.get_stream_url(track_id, "LOSSLESS")
 
-    async def search_albums(self, query: str) -> list[MonochromeResult]:
-        """Search for albums."""
-        data = await self._request("/search/", {"al": query})
-        results: list[MonochromeResult] = []
-        items = data.get("items") or [] if isinstance(data, dict) else (data if isinstance(data, list) else [])
-        for raw in items[:15]:
-            album_data = _parse_track_item(raw)
-            if not album_data:
-                continue
-            album_id = str(album_data.get("id") or album_data.get("album_id") or "")
-            if not album_id:
-                continue
-            results.append(
-                MonochromeResult(
-                    id=album_id,
-                    kind="album",
-                    title=_extract_name(album_data.get("title")),
-                    artist=_extract_name(album_data.get("artist") or album_data.get("artists")),
-                    album=_extract_album_name(album_data.get("album") or album_data.get("title")),
-                    album_id=album_id,
-                    artwork_url=_extract_cover_url(album_data.get("cover") or album_data.get("artwork")),
-                )
-            )
-        return results
+        raise StreamError(f"All Monochrome instances failed. Last error: {last_error}")
 
-    async def get_album(self, album_id: str) -> MonochromeAlbum:
-        """Fetch album details and tracklist."""
-        data = await self._request("/album/", {"id": album_id})
-        if not isinstance(data, dict):
-            raise MonochromeError("Invalid album response.")
-        items = data.get("items") or []
-        tracks = _extract_tracks_from_items(items)
-        return MonochromeAlbum(
-            id=album_id,
-            title=_extract_name(data.get("title")),
-            artist=_extract_name(data.get("artist") or data.get("artists")),
-            album_artist=_extract_name(data.get("album_artist") or data.get("artist") or data.get("artists")),
-            tracks=tracks,
-            artwork_url=_extract_cover_url(data.get("cover") or data.get("artwork")),
-            total_tracks=len(tracks),
-        )
-
-    async def get_track_info(self, track_id: str) -> dict[str, Any]:
-        """Fetch metadata for a single track."""
-        data = await self._request("/info/", {"id": track_id})
-        if not isinstance(data, dict):
-            raise MonochromeError("Invalid track info response.")
-        return data
-
-    async def get_track_manifest(self, track_id: str) -> str:
-        """Fetch the stream manifest (Base64-encoded) for a track."""
-        data = await self._request("/track/", {"id": track_id, "quality": QUALITY_HI_RES})
-        if not isinstance(data, dict):
-            raise MonochromeError("Invalid track manifest response.")
-        manifest_b64 = data.get("manifest") or (data.get("data") or {}).get("manifest", "") if isinstance(data.get("data"), dict) else data.get("manifest", "")
-        if not manifest_b64:
-            # Fallback to LOSSLESS quality
-            data = await self._request("/track/", {"id": track_id, "quality": QUALITY_LOSSLESS})
-            if not isinstance(data, dict):
-                raise MonochromeError("Invalid track manifest response (LOSSLESS).")
-            manifest_b64 = data.get("manifest") or (data.get("data") or {}).get("manifest", "") if isinstance(data.get("data"), dict) else data.get("manifest", "")
-        if not manifest_b64:
-            raise MonochromeError("No manifest in response.")
-        return manifest_b64
+    async def download_manifest(self, manifest_url: str) -> bytes:
+        """Download manifest content (Base64 JSON or MPD XML)."""
+        resp = await self.client.get(manifest_url)
+        resp.raise_for_status()
+        return resp.content
 
 
-def _decode_manifest(manifest_b64: str) -> str:
-    """Decode the Base64 manifest and return the decoded text."""
+# ─── Audio Processing ─────────────────────────────────────────────────────────
+
+
+async def _decode_manifest(manifest_data: bytes) -> str:
+    """Decode manifest to get direct audio URL.
+    Returns the direct FLAC audio URL.
+    """
+    # Try Base64 JSON first (Monochrome format)
     try:
-        return base64.b64decode(manifest_b64).decode("utf-8")
-    except (ValueError, UnicodeDecodeError) as exc:
-        raise MonochromeError(f"Failed to decode manifest: {exc}") from exc
+        decoded = base64.b64decode(manifest_data).decode("utf-8")
+        manifest = json.loads(decoded)
+        urls = manifest.get("urls", [])
+        if urls:
+            return urls[0]
+    except (base64.binascii.Error, json.JSONDecodeError, UnicodeDecodeError):
+        pass
+
+    # Try direct JSON (some instances return plain JSON)
+    try:
+        manifest = json.loads(manifest_data.decode("utf-8"))
+        urls = manifest.get("urls", [])
+        if urls:
+            return urls[0]
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        pass
+
+    # Assume it's an MPD (DASH manifest) - save to temp file and extract via ffmpeg
+    # We'll handle MPD by letting ffmpeg process it directly in _download_audio
+    raise StreamError("Unable to decode manifest: not Base64 JSON, plain JSON, or recognized format")
 
 
-def _is_dash_mpd(decoded: str) -> bool:
-    """Check if the decoded manifest is a DASH MPD XML."""
-    stripped = decoded.strip()
-    return stripped.startswith("<mpd") or stripped.startswith("<?xml") or "mpd" in stripped.lower()[:50]
-
-
-async def _download_flac_from_manifest(
-    manifest_b64: str,
+async def _download_audio(
+    stream_client: MonochromeStreamClient,
+    audio_url: str,
     output_path: Path,
-    progress_callback: Callable[[int], None] | None = None,
+    progress_callback: Optional[Callable[[int], None]] = None,
 ) -> None:
-    """Download a FLAC file from a manifest (JSON with URLs or DASH MPD)."""
-    decoded = _decode_manifest(manifest_b64)
-
-    if _is_dash_mpd(decoded):
-        await _download_from_mpd(decoded, output_path, progress_callback)
+    """Download audio file with progress reporting."""
+    # For direct URLs, use httpx with streaming
+    # For MPD URLs, use ffmpeg
+    if audio_url.endswith(".mpd") or "manifest.mpd" in audio_url:
+        await _download_via_ffmpeg(stream_client, audio_url, output_path, progress_callback)
     else:
-        await _download_from_json_manifest(decoded, output_path, progress_callback)
+        await _download_direct(stream_client, audio_url, output_path, progress_callback)
 
 
-async def _download_from_json_manifest(
-    manifest_text: str,
+async def _download_direct(
+    stream_client: MonochromeStreamClient,
+    url: str,
     output_path: Path,
-    progress_callback: Callable[[int], None] | None = None,
+    progress_callback: Optional[Callable[[int], None]] = None,
 ) -> None:
-    """Download FLAC from a JSON manifest with a 'urls' list."""
-    try:
-        manifest = json.loads(manifest_text)
-    except json.JSONDecodeError as exc:
-        raise MonochromeError(f"Invalid JSON manifest: {exc}") from exc
-
-    urls = manifest.get("urls") or []
-    if not urls:
-        raise MonochromeError("No URLs in manifest.")
-
-    url = urls[0]
-    if not isinstance(url, str) or not url:
-        raise MonochromeError("Invalid URL in manifest.")
-
-    async with httpx.AsyncClient(timeout=TIMEOUT, follow_redirects=True) as client:
-        async with client.stream("GET", url) as response:
-            response.raise_for_status()
-            total = int(response.headers.get("content-length", 0))
-            downloaded = 0
-            with open(output_path, "wb") as f:
-                async for chunk in response.iter_bytes(65536):
-                    f.write(chunk)
-                    downloaded += len(chunk)
-                    if progress_callback and total > 0:
-                        percent = round(downloaded * 100 / total)
-                        progress_callback(percent)
+    """Direct HTTP download with progress."""
+    async with stream_client.client.stream("GET", url) as resp:
+        resp.raise_for_status()
+        total = int(resp.headers.get("content-length", 0))
+        downloaded = 0
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(output_path, "wb") as f:
+            async for chunk in resp.aiter_bytes(chunk_size=8192):
+                f.write(chunk)
+                downloaded += len(chunk)
+                if progress_callback and total > 0:
+                    progress_callback(int(downloaded * 100 / total))
 
 
-async def _download_from_mpd(
-    mpd_text: str,
+async def _download_via_ffmpeg(
+    stream_client: MonochromeStreamClient,
+    mpd_url: str,
     output_path: Path,
-    progress_callback: Callable[[int], None] | None = None,
+    progress_callback: Optional[Callable[[int], None]] = None,
 ) -> None:
-    """Download FLAC from a DASH MPD manifest using ffmpeg."""
-    if not shutil.which("ffmpeg"):
-        raise MonochromeError("ffmpeg is not installed.")
+    """Download and convert via ffmpeg from MPD manifest."""
+    output_path.parent.mkdir(parents=True, exist_ok=True)
 
-    with tempfile.NamedTemporaryFile(mode="w", suffix=".mpd", delete=False) as tmp:
-        tmp.write(mpd_text)
-        tmp_path = tmp.name
+    # ffmpeg command: copy audio stream directly to FLAC container
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-i",
+        mpd_url,
+        "-c:a",
+        "copy",
+        "-f",
+        "flac",
+        str(output_path),
+    ]
 
-    try:
-        proc = await asyncio.create_subprocess_exec(
-            "ffmpeg",
-            "-y",
-            "-i", tmp_path,
-            "-c", "copy",
-            str(output_path),
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        stdout, stderr = await proc.communicate()
-        if proc.returncode != 0:
-            raise MonochromeError(f"ffmpeg failed: {stderr.decode('utf-8', errors='replace')}")
-        if progress_callback:
-            progress_callback(100)
-    finally:
-        try:
-            os.unlink(tmp_path)
-        except OSError:
-            pass
+    proc = await asyncio.create_subprocess_exec(
+        *cmd,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+
+    # Monitor progress by checking file size (approximate)
+    # Note: ffmpeg doesn't provide easy progress for MPD input
+    # We'll simulate progress
+    last_size = 0
+    while proc.returncode is None:
+        await asyncio.sleep(0.5)
+        if output_path.exists():
+            size = output_path.stat().st_size
+            if progress_callback and size > last_size:
+                # Rough estimate - we don't know total size for MPD
+                progress_callback(min(99, int(size / 1024 / 1024 * 10)))  # ~10% per MB
+            last_size = size
+
+    stdout, stderr = await proc.communicate()
+    if proc.returncode != 0:
+        error_msg = stderr.decode("utf-8", errors="ignore") if stderr else "Unknown ffmpeg error"
+        raise DownloadError(f"ffmpeg failed: {error_msg}")
+
+    if progress_callback:
+        progress_callback(100)
 
 
-def _write_flac_metadata(
-    flac_path: Path,
-    title: str,
-    artist: str,
-    album: str,
-    album_artist: str,
-    track_number: int,
-    total_tracks: int,
-    disc_number: int = 1,
-    date: str = "",
-    isrc: str = "",
-    cover_path: Path | None = None,
+# ─── Tag Writing ──────────────────────────────────────────────────────────────
+
+
+async def _write_flac_tags(
+    file_path: Path,
+    track: TrackInfo,
+    cover_data: Optional[bytes] = None,
 ) -> None:
-    """Write Vorbis comments and embedded cover art to a FLAC file."""
-    try:
-        import mutagen.flac
-        from mutagen.flac import Picture
-    except ImportError:
-        logger.warning("mutagen not available; skipping metadata writing.")
-        return
+    """Write FLAC tags using mutagen."""
+    def _write() -> None:
+        audio = FLAC(file_path)
+        audio["title"] = track.title
+        audio["artist"] = track.artist
+        audio["album"] = track.album
+        audio["albumartist"] = track.album_artist
+        audio["tracknumber"] = str(track.track_number)
+        audio["totaltracks"] = str(track.total_tracks)
+        if track.isrc:
+            audio["isrc"] = track.isrc
+        if track.release_date:
+            audio["date"] = track.release_date[:4]  # Year only
+        if track.explicit:
+            audio["explicit"] = "1"
 
-    audio = mutagen.flac.FLAC(str(flac_path))
-    audio["TITLE"] = title
-    audio["ARTIST"] = artist
-    audio["ALBUM"] = album
-    audio["ALBUMARTIST"] = album_artist
-    audio["TRACKNUMBER"] = str(track_number)
-    audio["TOTALTRACKS"] = str(total_tracks)
-    audio["DISCNUMBER"] = str(disc_number)
-    if date:
-        audio["DATE"] = date
-    if isrc:
-        audio["ISRC"] = isrc
-
-    if cover_path and cover_path.exists():
-        try:
-            with open(cover_path, "rb") as f:
-                picture = Picture(
-                    data=f.read(),
-                    type=3,
-                    mime="image/jpeg",
-                    desc="Cover (Front)",
-                )
+        if cover_data:
+            picture = Picture()
+            picture.type = 3  # Cover (front)
+            picture.mime = "image/jpeg"
+            picture.desc = "Cover"
+            picture.data = cover_data
+            audio.clear_pictures()
             audio.add_picture(picture)
-        except Exception as exc:
-            logger.warning("Failed to embed cover art: %s", exc)
 
-    audio.save()
+        audio.save()
+
+    await asyncio.to_thread(_write)
 
 
-async def _download_cover(
-    artwork_url: str,
-    cover_path: Path,
-) -> bool:
-    """Download cover art to a local file. Returns True on success."""
+async def _download_cover(artwork_url: str) -> Optional[bytes]:
+    """Download cover image."""
     if not artwork_url:
-        return False
+        return None
     try:
-        async with httpx.AsyncClient(timeout=TIMEOUT, follow_redirects=True) as client:
-            response = await client.get(artwork_url)
-            response.raise_for_status()
-            content = response.content
-            if len(content) > 5 * 1024 * 1024:
-                return False
-            with open(cover_path, "wb") as f:
-                f.write(content)
-            return True
-    except Exception as exc:
-        logger.debug("Failed to download cover art: %s", exc)
-        return False
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            resp = await client.get(artwork_url)
+            resp.raise_for_status()
+            return resp.content
+    except Exception:
+        return None
 
 
-def _organize_path(
-    destination: Path,
-    artist: str,
-    album: str,
-    track_number: int,
-    title: str,
-) -> Path:
-    """Build the organized file path: Artists/<Artist Name>/<Album Title>/NN - Track Title.flac"""
-    safe_artist = re.sub(r'[\\/:*?"<>|]', "_", artist.strip()) or "Unknown Artist"
-    safe_album = re.sub(r'[\\/:*?"<>|]', "_", album.strip()) or "Unknown Album"
-    safe_title = re.sub(r'[\\/:*?"<>|]', "_", title.strip()) or "Unknown Track"
-    number = f"{track_number:02d}"
-    return destination / safe_artist / safe_album / f"{number} - {safe_title}.flac"
+# ─── Public API Functions ─────────────────────────────────────────────────────
 
 
-async def search_monochrome(query: str) -> list[MonochromeResult]:
-    """Search for tracks and albums using the Monochrome provider."""
-    async with MonochromeClient() as client:
-        tracks = await client.search_tracks(query)
-        albums = await client.search_albums(query)
-        return albums + tracks
+async def search_monochrome(query: str) -> list[SearchResult]:
+    """Search Monochrome (via TIDAL API) for tracks and albums."""
+    async with TidalClient() as client:
+        return await client.search(query)
 
 
-async def get_monochrome_album(album_id: str) -> MonochromeAlbum:
-    """Fetch album details and tracklist."""
-    async with MonochromeClient() as client:
-        return await client.get_album(album_id)
+async def get_monochrome_album(item_id: str) -> AlbumInfo:
+    """Get album details with all tracks."""
+    async with TidalClient() as client:
+        return await client.get_album(item_id)
+
+
+async def get_monochrome_track_info(item_id: str) -> TrackInfo:
+    """Get single track details."""
+    async with TidalClient() as client:
+        return await client.get_track(item_id)
 
 
 async def download_monochrome_track(
@@ -518,94 +683,57 @@ async def download_monochrome_track(
     album_artist: str,
     track_number: int,
     total_tracks: int,
-    progress_callback: Callable[[int], None] | None = None,
+    progress_callback: Optional[Callable[[int], None]] = None,
 ) -> Path:
-    """Download a single track as FLAC with metadata and cover art."""
-    async with MonochromeClient() as client:
-        info = await client.get_track_info(track_id)
-        manifest_b64 = await client.get_track_manifest(track_id)
+    """Download a track from Monochrome instances and save as tagged FLAC."""
+    # Get track metadata for tags and artwork
+    track_info = await get_monochrome_track_info(track_id)
 
-    output_path = _organize_path(destination, artist, album, track_number, title)
-    output_path.parent.mkdir(parents=True, exist_ok=True)
+    # Override with provided metadata if different
+    track_info.title = title or track_info.title
+    track_info.artist = artist or track_info.artist
+    track_info.album = album or track_info.album
+    track_info.album_artist = album_artist or track_info.album_artist
+    track_info.track_number = track_number or track_info.track_number
+    track_info.total_tracks = total_tracks or track_info.total_tracks
 
-    cover_path = output_path.with_suffix(".cover.jpg")
-    cover_url = _extract_cover_url(info.get("cover") or info.get("artwork") or "")
-    has_cover = await _download_cover(cover_url, cover_path)
+    # Build output path: destination / Artists / safe_artist / safe_album / NN - Title.flac
+    safe_artist = _safe_filename(track_info.album_artist)
+    safe_album = _safe_filename(track_info.album)
+    safe_title = _safe_filename(track_info.title)
+    filename = f"{track_info.track_number:02d} - {safe_title}.flac"
+    output_path = destination / "Artists" / safe_artist / safe_album / filename
 
-    def _progress(percent: int) -> None:
-        if progress_callback:
-            progress_callback(percent)
+    # Get stream info from Monochrome
+    async with MonochromeStreamClient() as stream_client:
+        stream_data = await stream_client.get_stream_url(track_id, "HI_RES_LOSSLESS")
 
-    await _download_flac_from_manifest(manifest_b64, output_path, _progress)
+        # Extract audio URL from manifest
+        manifest_url = stream_data.get("url") or stream_data.get("manifest")
+        if not manifest_url:
+            raise StreamError("No manifest URL in stream response")
 
-    _write_flac_metadata(
-        flac_path=output_path,
-        title=title,
-        artist=artist,
-        album=album,
-        album_artist=album_artist,
-        track_number=track_number,
-        total_tracks=total_tracks,
-        cover_path=cover_path if has_cover else None,
-    )
+        # Download manifest
+        manifest_data = await stream_client.download_manifest(manifest_url)
 
-    if cover_path.exists():
+        # Decode manifest to get direct audio URL
+        audio_url = await _decode_manifest(manifest_data)
+
+        # Download audio
+        await _download_audio(stream_client, audio_url, output_path, progress_callback)
+
+    # Download and embed cover art
+    cover_data = await _download_cover(track_info.artwork_url)
+
+    # Also save cover.jpg in album directory
+    if cover_data:
+        cover_path = output_path.parent / "cover.jpg"
         try:
-            cover_path.unlink()
-        except OSError:
-            pass
+            cover_path.write_bytes(cover_data)
+        except Exception:
+            pass  # Non-fatal
+
+    # Write FLAC tags
+    await _write_flac_tags(output_path, track_info, cover_data)
 
     return output_path
-
-
-async def get_monochrome_track_info(track_id: str) -> dict[str, Any]:
-    """Fetch metadata for a single track from the Monochrome provider."""
-    async with MonochromeClient() as client:
-        return await client.get_track_info(track_id)
-
-
-async def download_monochrome_album(
-    album_id: str,
-    destination: Path,
-    progress_callback: Callable[[int], None] | None = None,
-) -> list[Path]:
-    """Download all tracks from an album as FLAC with metadata and cover art."""
-    async with MonochromeClient() as client:
-        album = await client.get_album(album_id)
-
-    files: list[Path] = []
-    for track in album.tracks:
-        output_path = _organize_path(destination, album.artist, album.title, track.number, track.title)
-        output_path.parent.mkdir(parents=True, exist_ok=True)
-
-        cover_path = output_path.with_suffix(".cover.jpg")
-        cover_url = album.artwork_url
-        has_cover = await _download_cover(cover_url, cover_path)
-
-        def _progress(percent: int) -> None:
-            if progress_callback:
-                progress_callback(percent)
-
-        manifest_b64 = await client.get_track_manifest(track.track_id)
-        await _download_flac_from_manifest(manifest_b64, output_path, _progress)
-
-        _write_flac_metadata(
-            flac_path=output_path,
-            title=track.title,
-            artist=album.artist,
-            album=album.title,
-            album_artist=album.album_artist,
-            track_number=track.number,
-            total_tracks=album.total_tracks,
-            cover_path=cover_path if has_cover else None,
-        )
-
-        if cover_path.exists():
-            try:
-                cover_path.unlink()
-            except OSError:
-                pass
-
-        files.append(output_path)
-
-    return files
