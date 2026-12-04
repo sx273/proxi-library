@@ -254,6 +254,7 @@ class TidalClient:
 
     async def search(self, query: str, limit: int = 20) -> list[SearchResult]:
         """Search TIDAL for tracks and albums."""
+        # Try v2 search endpoint first
         url = f"{TIDAL_OPENAPI_BASE}/searchResults"
         params = {
             "filter[query]": query,
@@ -262,8 +263,54 @@ class TidalClient:
             "include": "tracks,tracks.artists,tracks.albums,tracks.albums.coverArt,albums,albums.artists,albums.coverArt,artists",
             "countryCode": COUNTRY_CODE,
         }
+        try:
+            data = await self._get(url, params)
+            return self._parse_search_results(data)
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code == 404:
+                # Fall back to v1 search endpoint
+                return await self._search_v1_fallback(query, limit)
+            raise
+
+    async def _search_v1_fallback(self, query: str, limit: int) -> list[SearchResult]:
+        """Fallback to v1 search endpoint for tracks only."""
+        url = f"{TIDAL_API_BASE}/search/tracks"
+        params = {
+            "query": query,
+            "limit": limit,
+            "offset": 0,
+            "countryCode": COUNTRY_CODE,
+        }
         data = await self._get(url, params)
-        return self._parse_search_results(data)
+        return self._parse_v1_search_results(data)
+
+    def _parse_v1_search_results(self, data: dict[str, Any]) -> list[SearchResult]:
+        """Parse v1 search/tracks response into SearchResult items."""
+        results: list[SearchResult] = []
+        items = data.get("items", [])
+        for item in items:
+            track = item.get("item", item)
+            if track.get("type") != "track":
+                continue
+            track_id = str(track.get("id", ""))
+            title = track.get("title", "Unknown Title")
+            artists = track.get("artists", [])
+            artist_names = [a.get("name", "") for a in artists]
+            artist = ", ".join(artist_names) or "Unknown Artist"
+            album = track.get("album", {})
+            album_title = album.get("title", "")
+            artwork_url = _extract_artwork_url(album)
+            results.append(
+                SearchResult(
+                    kind="track",
+                    title=title,
+                    artist=artist,
+                    album=album_title,
+                    id=track_id,
+                    artwork_url=artwork_url,
+                )
+            )
+        return results
 
     def _parse_search_results(self, data: dict[str, Any]) -> list[SearchResult]:
         results: list[SearchResult] = []
