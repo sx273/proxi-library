@@ -6,6 +6,7 @@ const resultList = document.querySelector("#resultList");
 const settingsDialog = document.querySelector("#settingsDialog");
 const confirmDialog = document.querySelector("#confirmDialog");
 const toast = document.querySelector("#toast");
+const sessionBox = document.querySelector("#sessionBox");
 let confirmCandidate = null;
 let confirmTrackNumbers = [];
 let toastTimer = null;
@@ -56,7 +57,16 @@ function handleArtworkFailure(event) {
 
 /** Translate the repository's provider identifiers into dashboard labels. */
 function serviceName(service) {
-  return ({ amazon: "Amazon Music", qobuz: "Qobuz", grilledcheese: "GrilledCheese" })[service] || service;
+  return ({ amazon: "Amazon Music", qobuz: "Qobuz", grilledcheese: "GrilledCheese", monochrome: "Monochrome (Hi-Res FLAC)" })[service] || service;
+}
+
+/** Hide or show the lucida.to session box based on the selected service. */
+function updateSessionBoxVisibility(service) {
+  if (service === "monochrome") {
+    sessionBox.hidden = true;
+  } else {
+    sessionBox.hidden = false;
+  }
 }
 
 /** Load the configured provider and destination into the page and dialog. */
@@ -67,12 +77,19 @@ async function loadSettings() {
   document.querySelector("#musicFolder").value = settings.music_folder;
   document.querySelector("#musicRootLabel").textContent = settings.music_root;
   document.querySelector("#folderCaption").textContent = settings.music_directory;
+  updateSessionBoxVisibility(settings.service);
 }
 
 /** Reflect the persisted lucidadl browser-session state in the header. */
 async function loadAccessStatus() {
   const indicator = document.querySelector("#accessIndicator");
   const label = document.querySelector("#accessLabel");
+  const settings = await request("/api/settings");
+  if (settings.service === "monochrome") {
+    indicator.classList.remove("ready", "error");
+    label.textContent = "N/A";
+    return;
+  }
   if (navigator.onLine === false) {
     indicator.classList.remove("ready");
     indicator.classList.add("error");
@@ -370,6 +387,10 @@ function renderPrepareState(state) {
 /** Poll /api/access while Chromium + noVNC preparation is running. */
 async function syncPrepareStatus() {
   clearTimeout(accessPollTimer);
+  const settings = await request("/api/settings");
+  if (settings.service === "monochrome") {
+    return;
+  }
   try {
     const state = await request("/api/access");
     renderPrepareState(state);
@@ -380,80 +401,4 @@ async function syncPrepareStatus() {
     }
   } catch (error) {
     document.querySelector("#settingsMessage").textContent = error.message;
-    document.querySelector("#prepareAccess").disabled = false;
-    document.querySelector("#prepareAccess").textContent = "Prepara";
-  }
-}
-
-/** Run lucidadl's browser-based Cloudflare preparation with on-demand noVNC access. */
-async function prepareAccess() {
-  const button = document.querySelector("#prepareAccess");
-  const message = document.querySelector("#settingsMessage");
-  button.disabled = true;
-  button.textContent = "Attendi...";
-  message.textContent = "Avvio del browser remoto in corso...";
-  try {
-    const state = await request("/api/access/prepare", { method: "POST" });
-    renderPrepareState(state);
-    if (state.running) {
-      accessPollTimer = setTimeout(syncPrepareStatus, 800);
-    } else {
-      await loadAccessStatus();
-    }
-  } catch (error) {
-    message.textContent = error.message;
-    button.disabled = false;
-    button.textContent = "Prepara";
-  }
-}
-
-/** Bind dashboard actions once the document has loaded. */
-function bindEvents() {
-  document.addEventListener("error", handleArtworkFailure, true);
-  searchForm.addEventListener("submit", (event) => {
-    event.preventDefault();
-    searchMusic(searchInput.value.trim());
-  });
-  document.querySelector("#settingsOpen").addEventListener("click", openSettings);
-  document.querySelector("#settingsClose").addEventListener("click", () => settingsDialog.close());
-  document.querySelector("#settingsCancel").addEventListener("click", () => settingsDialog.close());
-  document.querySelector("#settingsForm").addEventListener("submit", saveSettings);
-  document.querySelector("#prepareAccess").addEventListener("click", prepareAccess);
-  document.querySelector("#rejectDownload").addEventListener("click", () => confirmDialog.close());
-  document.querySelector("#acceptDownload").addEventListener("click", startDownload);
-  resultList.addEventListener("click", (event) => {
-    const row = event.target.closest(".result-row");
-    if (!row) return;
-    if (event.target.closest(".preview-button")) {
-      if (row.querySelector(".preview-panel")) row.querySelector(".preview-panel").remove();
-      else previewCandidate(row);
-    }
-    if (event.target.closest(".confirm-start")) openConfirmation(row);
-    if (event.target.closest(".reject-start")) row.querySelector(".preview-panel")?.remove();
-  });
-  resultList.addEventListener("change", (event) => {
-    const row = event.target.closest(".result-row");
-    if (!row) return;
-    if (event.target.matches(".select-all")) {
-      row.querySelectorAll(".track-choice:not(:disabled)").forEach((choice) => {
-        choice.checked = event.target.checked;
-      });
-    }
-    if (event.target.matches(".select-all, .track-choice")) updateTrackSelection(row);
-  });
-}
-
-/** Initialize dashboard data and show a useful message if the API is offline. */
-async function initialize() {
-  bindEvents();
-  window.addEventListener("online", loadAccessStatus);
-  window.addEventListener("offline", loadAccessStatus);
-  setInterval(loadAccessStatus, 20000);
-  try {
-    await Promise.all([loadSettings(), loadRecent(), loadAccessStatus()]);
-  } catch (error) {
-    showToast(error.message);
-  }
-}
-
-initialize();
+    document.querySelector("#prepareAccess
