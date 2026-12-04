@@ -405,18 +405,30 @@ class TidalClient:
         items = items_data.get("items", [])
 
         artwork_url = _extract_artwork_url(album)
-        artist_name = album.get("artist", {}).get("name", "Unknown Artist")
+        artist_name = album.get("artist", {}).get("name")
+        if not artist_name:
+            artists = album.get("artists", [])
+            if artists:
+                artist_name = artists[0].get("name", "Unknown Artist")
+            else:
+                artist_name = "Unknown Artist"
         release_date = album.get("releaseDate", "")
         total_tracks = album.get("numberOfTracks", len(items))
 
         tracks: list[TrackInfo] = []
         for idx, item in enumerate(items, 1):
             track = item.get("item", item)
-            if track.get("type") != "track":
+            track_type = track.get("type")
+            if track_type is not None and track_type != "track":
                 continue
             track_artists = track.get("artists", [])
             artist_names = [a.get("name", "") for a in track_artists]
             album_artist = track.get("album", {}).get("artist", {}).get("name", artist_name)
+            track_number = track.get("trackNumber", idx)
+            try:
+                track_number = int(track_number)
+            except (TypeError, ValueError):
+                track_number = idx
             tracks.append(
                 TrackInfo(
                     track_id=str(track["id"]),
@@ -424,7 +436,7 @@ class TidalClient:
                     artist=", ".join(artist_names) or artist_name,
                     album=album.get("title", ""),
                     album_artist=album_artist,
-                    track_number=track.get("trackNumber", idx),
+                    track_number=track_number,
                     total_tracks=total_tracks,
                     duration=int(track.get("duration", 0) or 0),
                     artwork_url=artwork_url,

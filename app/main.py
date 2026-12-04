@@ -478,13 +478,15 @@ async def _candidate_artwork(
 
 
 def _is_artwork_url(url: str) -> bool:
-    """Allow only HTTPS artwork images hosted by Apple or Deezer image CDNs."""
+    """Allow only HTTPS artwork images hosted by Apple, Deezer, or TIDAL image CDNs."""
     parsed = urlparse(url)
     host = (parsed.hostname or "").lower()
     approved_host = (
         host == "mzstatic.com"
         or host.endswith(".mzstatic.com")
         or host == "cdn-images.dzcdn.net"
+        or host == "resources.tidal.com"
+        or host.endswith(".resources.tidal.com")
     )
     return parsed.scheme == "https" and approved_host
 
@@ -792,7 +794,11 @@ async def artwork_image(url: str) -> Response:
     if not _is_artwork_url(url):
         raise HTTPException(status_code=422, detail="Host copertina non consentito.")
     try:
-        async with httpx.AsyncClient(timeout=8, follow_redirects=False) as client:
+        async with httpx.AsyncClient(
+            timeout=8,
+            follow_redirects=False,
+            headers={"User-Agent": "ProxiLibrary/1.0 (artwork proxy)"},
+        ) as client:
             response = await client.get(url)
     except httpx.HTTPError as exc:
         raise HTTPException(status_code=502, detail="Copertina non raggiungibile.") from exc
@@ -1061,10 +1067,10 @@ async def _preview_monochrome(candidate: dict[str, Any]) -> dict[str, Any]:
             album = await monochrome.get_monochrome_album(item_id)
             preview_tracks = [
                 {
-                    "number": track.number,
+                    "number": track.track_number,
                     "title": track.title,
                     "artist": track.artist,
-                    "available": track.available,
+                    "available": True,
                     "artwork_url": album.artwork_url,
                 }
                 for track in album.tracks
@@ -1078,7 +1084,7 @@ async def _preview_monochrome(candidate: dict[str, Any]) -> dict[str, Any]:
                 "album": album.title,
                 "artwork_url": album.artwork_url,
             }
-            candidate["track_urls"] = {track.number: track.track_id for track in album.tracks}
+            candidate["track_urls"] = {track.track_number: track.track_id for track in album.tracks}
             return {
                 "id": candidate["id"],
                 "kind": kind,
@@ -1087,24 +1093,24 @@ async def _preview_monochrome(candidate: dict[str, Any]) -> dict[str, Any]:
             }
         else:
             # Single track preview
-            info = await monochrome.get_monochrome_track_info(item_id)
+            track_info = await monochrome.get_monochrome_track_info(item_id)
             preview_tracks = [
                 {
                     "number": 1,
-                    "title": item.get("title") or "Traccia senza titolo",
-                    "artist": item.get("artist") or "",
+                    "title": track_info.title,
+                    "artist": track_info.artist,
                     "available": True,
-                    "artwork_url": item.get("artwork_url", ""),
+                    "artwork_url": track_info.artwork_url,
                 }
             ]
             candidate["preview"] = {
                 "tracks": preview_tracks,
-                "title": item.get("title") or "",
-                "artist": item.get("artist") or "",
-                "album": item.get("album") or "",
-                "artwork_url": item.get("artwork_url", ""),
+                "title": track_info.title,
+                "artist": track_info.artist,
+                "album": track_info.album,
+                "artwork_url": track_info.artwork_url,
             }
-            candidate["track_urls"] = {1: item_id}
+            candidate["track_urls"] = {1: track_info.track_id}
             return {
                 "id": candidate["id"],
                 "kind": kind,
