@@ -374,7 +374,7 @@ class TidalClient:
                     album_artist=album_artist,
                     track_number=track.get("trackNumber", idx),
                     total_tracks=total_tracks,
-                    duration=track.get("duration", 0),
+                    duration=int(track.get("duration", 0) or 0),
                     artwork_url=artwork_url,
                     isrc=track.get("isrc", ""),
                     explicit=track.get("explicit", False),
@@ -414,7 +414,7 @@ class TidalClient:
             album_artist=album_artist,
             track_number=track.get("trackNumber", 1),
             total_tracks=album.get("numberOfTracks", 1),
-            duration=track.get("duration", 0),
+            duration=int(track.get("duration", 0) or 0),
             artwork_url=artwork_url,
             isrc=track.get("isrc", ""),
             explicit=track.get("explicit", False),
@@ -486,9 +486,9 @@ class MonochromeStreamClient:
 # ─── Audio Processing ─────────────────────────────────────────────────────────
 
 
-async def _decode_manifest(manifest_data: bytes) -> str:
+async def _decode_manifest(manifest_data: bytes) -> Optional[str]:
     """Decode manifest to get direct audio URL.
-    Returns the direct FLAC audio URL.
+    Returns the direct FLAC audio URL, or None if manifest is MPD XML.
     """
     # Try Base64 JSON first (Monochrome format)
     try:
@@ -508,6 +508,10 @@ async def _decode_manifest(manifest_data: bytes) -> str:
             return urls[0]
     except (json.JSONDecodeError, UnicodeDecodeError):
         pass
+
+    # Check if it's MPD XML (DASH manifest)
+    if manifest_data.strip().startswith(b"<?xml") or b"<MPD" in manifest_data[:200]:
+        return None  # Signal that this is MPD XML
 
     # Assume it's an MPD (DASH manifest) - save to temp file and extract via ffmpeg
     # We'll handle MPD by letting ffmpeg process it directly in _download_audio
@@ -708,32 +712,81 @@ async def download_monochrome_track(
     async with MonochromeStreamClient() as stream_client:
         stream_data = await stream_client.get_stream_url(track_id, "HI_RES_LOSSLESS")
 
-        # Extract audio URL from manifest
+        # Extract manifest/audio URL from stream data
         manifest_url = stream_data.get("url") or stream_data.get("manifest")
         if not manifest_url:
             raise StreamError("No manifest URL in stream response")
 
-        # Download manifest
-        manifest_data = await stream_client.download_manifest(manifest_url)
+        # Handle different manifest types:
+        # - HTTP URL: could be direct audio URL or manifest URL
+        # - Base64 encoded JSON (Monochrome format)
+        # - Raw JSON
+        # - MPD XML (DASH manifest)
+        audio_url = None
+        manifest_data = None
 
-        # Decode manifest to get direct audio URL
-        audio_url = await _decode_manifest(manifest_data)
+        if manifest_url.startswith("http://") or manifest_url.startswith("https://"):
+            # It's a URL - download it to determine type
+            manifest_data = await stream_client.download_manifest(manifest_url)
+            # Try to decode as base64 JSON first
+            audio_url = await _decode_manifest(manifest_data)
+            if not audio_url:
+                # If _decode_manifest didn't return a URL, it might be MPD XML
+                # Check if it's XML (MPD)
+                if manifest_data.strip().startswith(b"<?xml") or b"<MPD" in manifest_data[:200]:
+                    # Write MPD to temp file and use ffmpeg
+                    import tempfile
+                    with tempfile.NamedTemporaryFile(suffix=".mpd", delete=False) as tmp:
+                        tmp.write(manifest_data)
+                        tmp_path = Path(tmp.name)
+                    try:
+                        await _download_via_ffmpeg(stream_client, tmp_path.as_uri(), output_path, progress_callback)
+                    finally:
+                        try:
+                            tmp_path.unlink()
+                        except Exception:
+                            pass
+                    # Audio downloaded via ffmpeg, skip direct download
+                    audio_url = None
+                else:
+                    # Assume it's a direct audio URL
+                    audio_url = manifest_url
+        else:
+            # Not a URL - treat as inline manifest data (base64 JSON, raw JSON, or MPD XML)
+            manifest_data = manifest_url.encode() if isinstance(manifest_url, str) else manifest_url
+            audio_url = await _decode_manifest(manifest_data)
+            if not audio_url:
+                # Check if it's MPD XML
+                if manifest_data.strip().startswith(b"<?xml") or b"<MPD" in manifest_data[:200]:
+                    import tempfile
+                    with tempfile.NamedTemporaryFile(suffix=".mpd", delete=False) as tmp:
+                        tmp.write(manifest_data)
+                        tmp_path = Path(tmp.name)
+                    try:
+                        await _download_via_ffmpeg(stream_client, tmp_path.as_uri(), output_path, progress_callback)
+                    finally:
+                        try:
+                            tmp_path.unlink()
+                        except Exception:
+                            pass
+                    audio_url = None
 
-        # Download audio
-        await _download_audio(stream_client, audio_url, output_path, progress_callback)
+        # Download audio if we have a direct URL
+        if audio_url:
+            await _download_audio(stream_client, audio_url, output_path, progress_callback)
 
-    # Download and embed cover art
+    # Download and embed cover art (only after successful audio download)
     cover_data = await _download_cover(track_info.artwork_url)
 
-    # Also save cover.jpg in album directory
+    # Write FLAC tags
+    await _write_flac_tags(output_path, track_info, cover_data)
+
+    # Also save cover.jpg in album directory (only after successful download)
     if cover_data:
         cover_path = output_path.parent / "cover.jpg"
         try:
             cover_path.write_bytes(cover_data)
         except Exception:
             pass  # Non-fatal
-
-    # Write FLAC tags
-    await _write_flac_tags(output_path, track_info, cover_data)
 
     return output_path

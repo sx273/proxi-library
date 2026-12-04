@@ -1254,13 +1254,15 @@ async def _run_monochrome_download(job: dict[str, Any], candidate: dict[str, Any
             job["tracks"][str(_number)]["progress"] = percent
 
         try:
+            # For albums, preview["artist"] is the album artist; for tracks, use empty to keep metadata album_artist
+            album_artist = preview["artist"] if candidate["kind"] == "album" else ""
             output_path = await monochrome.download_monochrome_track(
                 track_id=track_id,
                 destination=destination,
                 title=preview["tracks"][number - 1]["title"] if number - 1 < len(preview["tracks"]) else label,
                 artist=preview["artist"],
                 album=preview["album"],
-                album_artist=preview["artist"],
+                album_artist=album_artist,
                 track_number=number,
                 total_tracks=len(preview["tracks"]),
                 progress_callback=_progress,
