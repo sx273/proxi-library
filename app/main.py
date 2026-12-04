@@ -33,13 +33,15 @@ from lucidadl.session import (
     load_clearance,
 )
 
+import monochrome
+
 
 APP_DIR = Path(__file__).resolve().parent
 DATA_DIR = Path(os.environ.get("DASHBOARD_DATA", "/data/dashboard"))
 MUSIC_ROOT = Path(os.environ.get("MUSIC_ROOT", "/music")).resolve()
 SETTINGS_FILE = DATA_DIR / "settings.json"
 DATABASE_FILE = DATA_DIR / "dashboard.sqlite3"
-ALLOWED_SERVICES = {"amazon", "qobuz", "grilledcheese"}
+ALLOWED_SERVICES = {"amazon", "qobuz", "grilledcheese", "monochrome"}
 # lucidadl defaults Qobuz to "NL", which returns empty search results on lucida.to.
 lucida_api.COUNTRY_DEFAULTS["qobuz"] = "US"
 CANDIDATE_TTL_SECONDS = 15 * 60
@@ -142,9 +144,16 @@ async def _startup_checks() -> None:
     except Exception as exc:
         logger.warning("⚠  Settings                 : %s", exc)
 
+    # 9. ffmpeg (for Monochrome DASH MPD support)
+    if shutil.which("ffmpeg"):
+        logger.info("✔  ffmpeg                   : installed")
+    else:
+        logger.warning("⚠  ffmpeg                   : not found — Monochrome DASH MPD downloads will fail")
+
     logger.info("-" * 56)
     logger.info("  Dashboard available at http://0.0.0.0:6067")
     logger.info("=" * 56)
+
 
 _candidates: dict[str, dict[str, Any]] = {}
 _jobs: dict[str, dict[str, Any]] = {}
@@ -888,6 +897,9 @@ async def search(body: SearchRequest) -> dict[str, Any]:
     if len(query) < 2:
         raise HTTPException(status_code=422, detail="Inserisci almeno due caratteri.")
 
+    if service == "monochrome":
+        return await _search_monochrome(query)
+
     client, _country = await _open_client(service)
     try:
         results = await client.search(query, service)
@@ -941,6 +953,45 @@ async def search(body: SearchRequest) -> dict[str, Any]:
     return {"results": entries, "query": query}
 
 
+async def _search_monochrome(query: str) -> dict[str, Any]:
+    """Search using the Monochrome provider and return results in the same schema."""
+    _prune_candidates()
+    try:
+        results = await monochrome.search_monochrome(query)
+    except monochrome.MonochromeError as exc:
+        raise HTTPException(status_code=502, detail=f"Ricerca Monochrome non riuscita: {exc}") from exc
+
+    entries: list[dict[str, Any]] = []
+    for result in results:
+        candidate_id = uuid.uuid4().hex
+        candidate = {
+            "id": candidate_id,
+            "kind": result.kind,
+            "item": {
+                "title": result.title,
+                "artist": result.artist,
+                "album": result.album,
+                "url": result.id,
+                "artwork_url": result.artwork_url,
+            },
+            "service": "monochrome",
+            "expires_at": time.time() + CANDIDATE_TTL_SECONDS,
+            "preview": None,
+        }
+        _candidates[candidate_id] = candidate
+        entries.append(
+            {
+                "id": candidate_id,
+                "kind": result.kind,
+                "title": result.title,
+                "artist": result.artist,
+                "album": result.album,
+                "artwork_url": result.artwork_url,
+            }
+        )
+    return {"results": entries, "query": query}
+
+
 @app.post("/api/candidates/{candidate_id}/preview")
 async def preview_candidate(candidate_id: str) -> dict[str, Any]:
     """Resolve the selected result and show its track list before any download."""
@@ -948,6 +999,10 @@ async def preview_candidate(candidate_id: str) -> dict[str, Any]:
     candidate = _candidates.get(candidate_id)
     if not candidate:
         raise HTTPException(status_code=404, detail="Risultato scaduto. Ripeti la ricerca.")
+
+    if candidate["service"] == "monochrome":
+        return await _preview_monochrome(candidate)
+
     client, country = await _open_client(candidate["service"])
     try:
         page, _resolved_country = await _fetch_item_page(
@@ -995,6 +1050,114 @@ async def preview_candidate(candidate_id: str) -> dict[str, Any]:
         await client.aclose()
 
 
+async def _preview_monochrome(candidate: dict[str, Any]) -> dict[str, Any]:
+    """Preview a Monochrome candidate (album or track)."""
+    item = candidate["item"]
+    kind = candidate["kind"]
+    item_id = item.get("url") or candidate["id"]
+
+    try:
+        if kind == "album":
+            album = await monochrome.get_monochrome_album(item_id)
+            preview_tracks = [
+                {
+                    "number": track.number,
+                    "title": track.title,
+                    "artist": track.artist,
+                    "available": track.available,
+                    "artwork_url": album.artwork_url,
+                }
+                for track in album.tracks
+            ]
+            if not preview_tracks:
+                raise HTTPException(status_code=404, detail="Il risultato non contiene tracce disponibili.")
+            candidate["preview"] = {
+                "tracks": preview_tracks,
+                "title": album.title,
+                "artist": album.artist,
+                "album": album.title,
+                "artwork_url": album.artwork_url,
+            }
+            candidate["track_urls"] = {track.number: track.track_id for track in album.tracks}
+            return {
+                "id": candidate_id,
+                "kind": kind,
+                **candidate["preview"],
+                "available_count": sum(track["available"] for track in preview_tracks),
+            }
+        else:
+            # Single track preview
+            info = await monochrome.get_monochrome_track_info(item_id)
+            preview_tracks = [
+                {
+                    "number": 1,
+                    "title": item.get("title") or "Traccia senza titolo",
+                    "artist": item.get("artist") or "",
+                    "available": True,
+                    "artwork_url": item.get("artwork_url", ""),
+                }
+            ]
+            candidate["preview"] = {
+                "tracks": preview_tracks,
+                "title": item.get("title") or "",
+                "artist": item.get("artist") or "",
+                "album": item.get("album") or "",
+                "artwork_url": item.get("artwork_url", ""),
+            }
+            candidate["track_urls"] = {1: item_id}
+            return {
+                "id": candidate_id,
+                "kind": kind,
+                **candidate["preview"],
+                "available_count": 1,
+            }
+    except monochrome.MonochromeError as exc:
+        raise HTTPException(status_code=502, detail=f"Anteprima Monochrome non riuscita: {exc}") from exc
+
+
+@app.post("/api/candidates/{candidate_id}/download", status_code=202)
+async def confirm_download(
+    candidate_id: str, body: DownloadRequest | None = None
+) -> dict[str, str]:
+    """Queue a download only after the selected result has been previewed."""
+    _prune_candidates()
+    candidate = _candidates.get(candidate_id)
+    if not candidate:
+        raise HTTPException(status_code=404, detail="Risultato scaduto. Ripeti la ricerca.")
+    if not candidate.get("preview"):
+        raise HTTPException(status_code=409, detail="Visualizza prima l'anteprima del risultato.")
+    available_numbers = {
+        track["number"] for track in candidate["preview"]["tracks"] if track["available"]
+    }
+    requested_numbers = (
+        set(body.track_numbers)
+        if body is not None and body.track_numbers is not None
+        else available_numbers
+    )
+    if not requested_numbers or not requested_numbers.issubset(available_numbers):
+        raise HTTPException(status_code=422, detail="Seleziona almeno una traccia disponibile.")
+    if any(job["status"] in {"queued", "downloading"} for job in _jobs.values()):
+        raise HTTPException(status_code=409, detail="È già attivo un download.")
+    job_id = uuid.uuid4().hex
+    job = {
+        "id": job_id,
+        "candidate_id": candidate_id,
+        "title": candidate["preview"]["title"],
+        "artist": candidate["preview"]["artist"],
+        "album": candidate["preview"]["album"],
+        "track_numbers": sorted(requested_numbers),
+        "status": "queued",
+        "tracks": {},
+        "logs": [],
+        "files": [],
+        "error": None,
+    }
+    async with _jobs_lock:
+        _jobs[job_id] = job
+    asyncio.create_task(_run_download(job_id, candidate_id))
+    return {"id": job_id}
+
+
 async def _run_download(job_id: str, candidate_id: str) -> None:
     """Run one confirmed lucidadl download and persist its result."""
     async with _download_lock:
@@ -1011,8 +1174,13 @@ async def _run_download_serial(job_id: str, candidate_id: str) -> None:
 
     settings = _read_settings()
     service = candidate["service"]
-    country = lucida_api.default_country(service)
     destination = _music_directory(settings["music_folder"])
+
+    if service == "monochrome":
+        await _run_monochrome_download(job, candidate, destination)
+        return
+
+    country = lucida_api.default_country(service)
     job["status"] = "downloading"
     selected_numbers = job["track_numbers"]
     available_numbers = sorted(candidate.get("track_urls", {}).keys())
@@ -1067,47 +1235,58 @@ async def _run_download_serial(job_id: str, candidate_id: str) -> None:
             await client.aclose()
 
 
-@app.post("/api/candidates/{candidate_id}/download", status_code=202)
-async def confirm_download(
-    candidate_id: str, body: DownloadRequest | None = None
-) -> dict[str, str]:
-    """Queue a download only after the selected result has been previewed."""
-    _prune_candidates()
-    candidate = _candidates.get(candidate_id)
-    if not candidate:
-        raise HTTPException(status_code=404, detail="Risultato scaduto. Ripeti la ricerca.")
-    if not candidate.get("preview"):
-        raise HTTPException(status_code=409, detail="Visualizza prima l'anteprima del risultato.")
-    available_numbers = {
-        track["number"] for track in candidate["preview"]["tracks"] if track["available"]
-    }
-    requested_numbers = (
-        set(body.track_numbers)
-        if body is not None and body.track_numbers is not None
-        else available_numbers
-    )
-    if not requested_numbers or not requested_numbers.issubset(available_numbers):
-        raise HTTPException(status_code=422, detail="Seleziona almeno una traccia disponibile.")
-    if any(job["status"] in {"queued", "downloading"} for job in _jobs.values()):
-        raise HTTPException(status_code=409, detail="È già attivo un download.")
-    job_id = uuid.uuid4().hex
-    job = {
-        "id": job_id,
-        "candidate_id": candidate_id,
-        "title": candidate["preview"]["title"],
-        "artist": candidate["preview"]["artist"],
-        "album": candidate["preview"]["album"],
-        "track_numbers": sorted(requested_numbers),
-        "status": "queued",
-        "tracks": {},
-        "logs": [],
-        "files": [],
-        "error": None,
-    }
-    async with _jobs_lock:
-        _jobs[job_id] = job
-    asyncio.create_task(_run_download(job_id, candidate_id))
-    return {"id": job_id}
+async def _run_monochrome_download(job: dict[str, Any], candidate: dict[str, Any], destination: Path) -> None:
+    """Run a Monochrome download with per-track progress tracking."""
+    job["status"] = "downloading"
+    preview = candidate["preview"]
+    selected_numbers = job["track_numbers"]
+    track_urls = candidate.get("track_urls", {})
+
+    files: list[str] = []
+    for number in selected_numbers:
+        track_id = track_urls.get(number)
+        if not track_id:
+            continue
+        label = preview["tracks"][number - 1]["title"] if number - 1 < len(preview["tracks"]) else f"Traccia {number}"
+        job["tracks"][str(number)] = {"label": label, "status": "In preparazione", "progress": None}
+
+        def _progress(percent: int, _number: int = number) -> None:
+            job["tracks"][str(_number)]["progress"] = percent
+
+        try:
+            output_path = await monochrome.download_monochrome_track(
+                track_id=track_id,
+                destination=destination,
+                title=preview["tracks"][number - 1]["title"] if number - 1 < len(preview["tracks"]) else label,
+                artist=preview["artist"],
+                album=preview["album"],
+                album_artist=preview["artist"],
+                track_number=number,
+                total_tracks=len(preview["tracks"]),
+                progress_callback=_progress,
+            )
+            job["tracks"][str(number)]["status"] = "Completata"
+            job["tracks"][str(number)]["progress"] = 100
+            job["logs"].append(f"Completata: {label}")
+            files.append(str(output_path))
+        except Exception as exc:
+            job["tracks"][str(number)]["status"] = "Errore"
+            job["tracks"][str(number)]["progress"] = None
+            job["logs"].append(f"Errore: {label} — {exc}")
+
+    if files:
+        _save_download(
+            title=preview["title"],
+            artist=preview["artist"],
+            album=preview["album"],
+            kind=candidate["kind"],
+            service="monochrome",
+            files=files,
+            artwork_url=candidate["item"].get("artwork_url", ""),
+        )
+        job.update(status="complete", files=files, error=None)
+    else:
+        job.update(status="error", error="Nessuna traccia scaricata.")
 
 
 @app.get("/api/jobs/{job_id}")
