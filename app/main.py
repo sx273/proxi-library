@@ -1282,6 +1282,7 @@ async def _run_monochrome_download(job: dict[str, Any], candidate: dict[str, Any
             job["tracks"][str(number)]["status"] = "Errore"
             job["tracks"][str(number)]["progress"] = None
             job["logs"].append(f"Errore: {label} — {exc}")
+            logger.exception("Monochrome download failed for track %s (%s)", label, track_id)
 
     if files:
         _save_download(

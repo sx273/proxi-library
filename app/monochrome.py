@@ -5,18 +5,21 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import logging
 import os
 import re
-import subprocess
+import tempfile
 import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Optional
-from urllib.parse import urlencode, urljoin
+from urllib.parse import urljoin
 
 import httpx
 from mutagen.flac import FLAC, Picture
+
+logger = logging.getLogger("proxi-library")
 
 # ─── Constants ────────────────────────────────────────────────────────────────
 
@@ -586,7 +589,9 @@ class MonochromeStreamClient:
         """Download manifest content (Base64 JSON or MPD XML)."""
         resp = await self.client.get(manifest_url)
         resp.raise_for_status()
-        return resp.content
+        content = resp.content
+        logger.debug("Downloaded manifest from %s (%d bytes)", manifest_url, len(content))
+        return content
 
 
 # ─── Audio Processing ─────────────────────────────────────────────────────────
@@ -602,6 +607,7 @@ async def _decode_manifest(manifest_data: bytes) -> Optional[str]:
         manifest = json.loads(decoded)
         urls = manifest.get("urls", [])
         if urls:
+            logger.debug("Decoded Base64 JSON manifest, found %d URL(s)", len(urls))
             return urls[0]
     except (base64.binascii.Error, json.JSONDecodeError, UnicodeDecodeError):
         pass
@@ -611,12 +617,14 @@ async def _decode_manifest(manifest_data: bytes) -> Optional[str]:
         manifest = json.loads(manifest_data.decode("utf-8"))
         urls = manifest.get("urls", [])
         if urls:
+            logger.debug("Decoded plain JSON manifest, found %d URL(s)", len(urls))
             return urls[0]
     except (json.JSONDecodeError, UnicodeDecodeError):
         pass
 
     # Check if it's MPD XML (DASH manifest)
     if manifest_data.strip().startswith(b"<?xml") or b"<MPD" in manifest_data[:200]:
+        logger.debug("Detected MPD XML manifest")
         return None  # Signal that this is MPD XML
 
     # Assume it's an MPD (DASH manifest) - save to temp file and extract via ffmpeg
@@ -684,6 +692,7 @@ async def _download_via_ffmpeg(
         str(output_path),
     ]
 
+    logger.info("Starting ffmpeg download for %s -> %s", mpd_url, output_path)
     proc = await asyncio.create_subprocess_exec(
         *cmd,
         stdout=asyncio.subprocess.PIPE,
@@ -706,8 +715,10 @@ async def _download_via_ffmpeg(
     stdout, stderr = await proc.communicate()
     if proc.returncode != 0:
         error_msg = stderr.decode("utf-8", errors="ignore") if stderr else "Unknown ffmpeg error"
+        logger.error("ffmpeg failed for %s: %s", mpd_url, error_msg)
         raise DownloadError(f"ffmpeg failed: {error_msg}")
 
+    logger.info("ffmpeg download completed: %s", output_path)
     if progress_callback:
         progress_callback(100)
 
@@ -823,6 +834,8 @@ async def download_monochrome_track(
         if not manifest_url:
             raise StreamError("No manifest URL in stream response")
 
+        logger.info("Got stream data for track %s: keys=%s", track_id, list(stream_data.keys()))
+
         # Handle different manifest types:
         # - HTTP URL: could be direct audio URL or manifest URL
         # - Base64 encoded JSON (Monochrome format)
@@ -831,7 +844,7 @@ async def download_monochrome_track(
         audio_url = None
         manifest_data = None
 
-        if manifest_url.startswith("http://") or manifest_url.startswith("https://"):
+        if isinstance(manifest_url, str) and (manifest_url.startswith("http://") or manifest_url.startswith("https://")):
             # It's a URL - download it to determine type
             manifest_data = await stream_client.download_manifest(manifest_url)
             # Try to decode as base64 JSON first
@@ -841,11 +854,11 @@ async def download_monochrome_track(
                 # Check if it's XML (MPD)
                 if manifest_data.strip().startswith(b"<?xml") or b"<MPD" in manifest_data[:200]:
                     # Write MPD to temp file and use ffmpeg
-                    import tempfile
                     with tempfile.NamedTemporaryFile(suffix=".mpd", delete=False) as tmp:
                         tmp.write(manifest_data)
                         tmp_path = Path(tmp.name)
                     try:
+                        logger.info("Processing MPD manifest via ffmpeg: %s", tmp_path)
                         await _download_via_ffmpeg(stream_client, tmp_path.as_uri(), output_path, progress_callback)
                     finally:
                         try:
@@ -864,11 +877,11 @@ async def download_monochrome_track(
             if not audio_url:
                 # Check if it's MPD XML
                 if manifest_data.strip().startswith(b"<?xml") or b"<MPD" in manifest_data[:200]:
-                    import tempfile
                     with tempfile.NamedTemporaryFile(suffix=".mpd", delete=False) as tmp:
                         tmp.write(manifest_data)
                         tmp_path = Path(tmp.name)
                     try:
+                        logger.info("Processing inline MPD manifest via ffmpeg: %s", tmp_path)
                         await _download_via_ffmpeg(stream_client, tmp_path.as_uri(), output_path, progress_callback)
                     finally:
                         try:
@@ -879,6 +892,7 @@ async def download_monochrome_track(
 
         # Download audio if we have a direct URL
         if audio_url:
+            logger.info("Downloading direct audio URL for track %s", track_id)
             await _download_audio(stream_client, audio_url, output_path, progress_callback)
 
     # Download and embed cover art (only after successful audio download)
@@ -892,7 +906,8 @@ async def download_monochrome_track(
         cover_path = output_path.parent / "cover.jpg"
         try:
             cover_path.write_bytes(cover_data)
-        except Exception:
-            pass  # Non-fatal
+            logger.debug("Saved cover.jpg to %s", cover_path)
+        except Exception as exc:
+            logger.warning("Failed to save cover.jpg: %s", exc)
 
     return output_path
