@@ -401,4 +401,81 @@ async function syncPrepareStatus() {
     }
   } catch (error) {
     document.querySelector("#settingsMessage").textContent = error.message;
-    document.querySelector("#prepareAccess
+    document.querySelector("#prepareAccess").disabled = false;
+  }
+}
+
+/** Kick off the lucida.to session preparation flow. */
+async function prepareAccess() {
+  const settings = await request("/api/settings");
+  if (settings.service === "monochrome") {
+    const sessionBox = document.querySelector(".session-box");
+    const remoteBox = document.querySelector("#remoteBrowserBox");
+    const message = document.querySelector("#settingsMessage");
+    if (sessionBox) sessionBox.hidden = true;
+    if (remoteBox) remoteBox.hidden = true;
+    if (message) message.textContent = "";
+    return;
+  }
+  const button = document.querySelector("#prepareAccess");
+  const message = document.querySelector("#settingsMessage");
+  button.disabled = true;
+  button.textContent = "Avvio...";
+  message.textContent = "Preparazione in corso...";
+  try {
+    await request("/api/access/prepare", { method: "POST" });
+    await syncPrepareStatus();
+  } catch (error) {
+    message.textContent = error.message;
+    button.disabled = false;
+    button.textContent = "Prepara";
+  }
+}
+
+/** Wire up all event listeners and initial page state. */
+function init() {
+  searchForm.addEventListener("submit", (event) => {
+    event.preventDefault();
+    const query = searchInput.value.trim();
+    if (query.length < 2) return;
+    searchMusic(query);
+  });
+
+  document.querySelector("#settingsOpen").addEventListener("click", openSettings);
+  document.querySelector("#settingsClose").addEventListener("click", () => settingsDialog.close());
+  document.querySelector("#settingsCancel").addEventListener("click", () => settingsDialog.close());
+  document.querySelector("#settingsForm").addEventListener("submit", saveSettings);
+  document.querySelector("#prepareAccess").addEventListener("click", prepareAccess);
+  document.querySelector("#rejectDownload").addEventListener("click", () => confirmDialog.close());
+  document.querySelector("#acceptDownload").addEventListener("click", startDownload);
+
+  document.querySelectorAll(".preview-button").forEach((button) => {
+    button.addEventListener("click", () => previewCandidate(button.closest(".result-row")));
+  });
+
+  document.querySelectorAll(".confirm-start").forEach((button) => {
+    button.addEventListener("click", () => openConfirmation(button.closest(".result-row")));
+  });
+
+  document.querySelectorAll(".reject-start").forEach((button) => {
+    button.addEventListener("click", () => {
+      const row = button.closest(".result-row");
+      row.querySelector(".preview-panel")?.remove();
+      row.querySelector(".preview-button").textContent = "Apri";
+    });
+  });
+
+  document.querySelectorAll(".track-choice, .select-all").forEach((input) => {
+    input.addEventListener("change", () => updateTrackSelection(input.closest(".result-row")));
+  });
+
+  document.querySelectorAll(".artwork-image").forEach((img) => {
+    img.addEventListener("error", handleArtworkFailure);
+  });
+
+  loadSettings();
+  loadAccessStatus();
+  loadRecent();
+}
+
+init();
