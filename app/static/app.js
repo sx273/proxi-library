@@ -27,12 +27,14 @@ let toastTimer = null;
 let accessPollTimer = null;
 let currentSettings = { service: "amazon", music_folder: "" };
 const activeJobs = new Set();
+const searchResultMap = new Map();
 
 // Store state
 let storeMode = "taste";
 let storeArtists = [];
 let activeArtistIndex = 0;
 let artistAutoTimer = null;
+let storeLoadToken = 0;
 let artistResumeTimer = null;
 let artistUserPaused = false;
 let artistReleaseRequestId = 0;
@@ -680,8 +682,85 @@ function renderRandomTracks(items) {
     .join("");
 }
 
+/** Ensure the Store sections are wrapped in a stage with an iOS-style dot spinner overlay. */
+function ensureStoreStage() {
+  let stage = document.querySelector("#storeDiscoverStage");
+  if (stage) return stage;
+
+  const artistSection = document.querySelector("#artistCarousel")?.closest("section");
+  const latestSection = document.querySelector("#latestReleasesSection");
+  const recommendedSection = document.querySelector("#recommendedPages")?.closest("section");
+  const randomSection = document.querySelector("#randomTracksList")?.closest("section");
+  const sections = [artistSection, latestSection, recommendedSection, randomSection].filter(Boolean);
+  if (!sections.length) return null;
+
+  const parent = sections[0].parentElement;
+  if (!parent) return null;
+
+  stage = document.createElement("div");
+  stage.id = "storeDiscoverStage";
+  stage.className = "store-discover-stage";
+
+  const content = document.createElement("div");
+  content.id = "storeDiscoverContent";
+  content.className = "store-discover-content";
+
+  const overlay = document.createElement("div");
+  overlay.id = "storeSpinnerOverlay";
+  overlay.className = "store-spinner-overlay";
+  overlay.setAttribute("aria-hidden", "true");
+  const dots = Array.from({ length: 12 }, (_, idx) => `<span style="--dot-index:${idx}"></span>`).join("");
+  overlay.innerHTML = `<div class="store-ios-spinner" role="status" aria-label="Caricamento Store">${dots}</div>`;
+
+  parent.insertBefore(stage, sections[0]);
+  sections.forEach((section) => content.appendChild(section));
+  stage.appendChild(content);
+  stage.appendChild(overlay);
+  return stage;
+}
+
+function setStoreLoading(loading) {
+  const stage = ensureStoreStage();
+  if (!stage) return;
+  if (loading) {
+    stage.classList.add("is-store-loading");
+  } else {
+    requestAnimationFrame(() => {
+      requestAnimationFrame(() => {
+        stage.classList.remove("is-store-loading");
+      });
+    });
+  }
+}
+
+/** Wait for visible Store carousel and latest release images to settle (with a max safety timeout). */
+function waitForStoreImages(timeoutMs = 2500) {
+  const imgs = [
+    ...document.querySelectorAll("#artistStage img"),
+    ...document.querySelectorAll("#latestReleasesGrid img"),
+  ];
+  const pending = imgs.filter((img) => !img.complete);
+  if (!pending.length) return Promise.resolve();
+
+  const imagePromises = pending.map(
+    (img) =>
+      new Promise((resolve) => {
+        const done = () => resolve();
+        img.addEventListener("load", done, { once: true });
+        img.addEventListener("error", done, { once: true });
+      })
+  );
+
+  return Promise.race([
+    Promise.all(imagePromises),
+    new Promise((resolve) => setTimeout(resolve, timeoutMs)),
+  ]);
+}
+
 /** Load Store artists, latest releases, 3x6 recommendations, and random tracks. */
 async function loadStoreDiscover({ refresh = false } = {}) {
+  const token = ++storeLoadToken;
+  setStoreLoading(true);
   const refreshBtn = document.querySelector("#refreshStoreBtn");
   const pagesEl = document.querySelector("#recommendedPages");
   const latestGrid = document.querySelector("#latestReleasesGrid");
@@ -703,6 +782,7 @@ async function loadStoreDiscover({ refresh = false } = {}) {
       params.set("artist", activeArtist);
     }
     const payload = await request(`/api/store/discover?${params.toString()}`);
+    if (token !== storeLoadToken) return;
 
     storeArtists = payload.artists || [];
     activeArtistIndex = 0;
@@ -726,7 +806,7 @@ async function loadStoreDiscover({ refresh = false } = {}) {
       pagesEl.innerHTML = `<p class="empty-state">${escapeHtml(payload.message || "Sessione lucida.to non pronta.")}</p>`;
       document.querySelector("#recommendedDots").innerHTML = "";
       randomList.innerHTML = '<p class="empty-state">Prepara la sessione lucida.to per sbloccare i brani casuali.</p>';
-      await loadAccessStatus();
+      await Promise.all([loadAccessStatus(), waitForStoreImages(2500)]);
       return;
     }
 
@@ -743,11 +823,15 @@ async function loadStoreDiscover({ refresh = false } = {}) {
     renderRecommended(payload.recommended || []);
     renderRandomTracks(payload.random_tracks || []);
     syncPlayButtonsUI();
+    await waitForStoreImages(2500);
   } catch (error) {
     showToast(error.message);
     pagesEl.innerHTML = `<p class="empty-state">${escapeHtml(error.message)}</p>`;
   } finally {
     if (refreshBtn) refreshBtn.disabled = false;
+    if (token === storeLoadToken) {
+      setStoreLoading(false);
+    }
   }
 }
 
@@ -899,15 +983,17 @@ function renderConfirmSheet({
         <p id="confirmSubtitle" class="sheet-meta">${escapeHtml(meta)}</p>
         <div class="sheet-cta-row">
           <button
-            id="sheetHeroPlay"
-            class="sheet-play-pill"
+            id="sheetToggleSelectAll"
+            class="sheet-select-pill"
             type="button"
-            data-title="${escapeHtml(heroTrackPayload.title || title)}"
-            data-artist="${escapeHtml(heroTrackPayload.artist || artist)}"
-            data-artwork="${escapeHtml(heroTrackPayload.artwork_url || artworkUrl || "")}"
-            data-preview-url="${escapeHtml(heroTrackPayload.preview_url || "")}"
-          >▶ Play</button>
-          <button id="acceptDownload" class="sheet-add-btn" type="button" aria-label="Scarica" ${tracks ? "" : "disabled"}>+</button>
+            ${tracks ? "" : "disabled"}
+          >Seleziona tutte</button>
+          <button
+            id="acceptDownload"
+            class="sheet-download-pill"
+            type="button"
+            disabled
+          >${errorMessage ? "Non disponibile" : tracks ? "Scarica selezionate" : "Caricamento..."}</button>
         </div>
       </div>
       <div class="sheet-tracks-wrap">
@@ -991,10 +1077,16 @@ function syncModalTrackSelection(allAlreadyOwned = false) {
   confirmTrackNumbers = selected.map((c) => Number(c.value));
   const selectAll = container.querySelector(".modal-select-all");
   const count = container.querySelector(".modal-selection-count");
+  const toggleBtn = document.querySelector("#sheetToggleSelectAll");
   const acceptBtn = document.querySelector("#acceptDownload");
+  const allSelected = choices.length > 0 && selected.length === choices.length;
   if (selectAll) {
     selectAll.disabled = choices.length === 0;
-    selectAll.checked = choices.length > 0 && selected.length === choices.length;
+    selectAll.checked = allSelected;
+  }
+  if (toggleBtn) {
+    toggleBtn.disabled = choices.length === 0;
+    toggleBtn.textContent = allSelected ? "Deseleziona tutte" : "Seleziona tutte";
   }
   if (count) {
     count.textContent =
@@ -1005,14 +1097,17 @@ function syncModalTrackSelection(allAlreadyOwned = false) {
   if (acceptBtn) {
     if (choices.length === 0 && allAlreadyOwned) {
       acceptBtn.disabled = true;
-      acceptBtn.textContent = "✓";
+      acceptBtn.textContent = "Già in libreria";
       acceptBtn.classList.add("is-owned");
       acceptBtn.setAttribute("aria-label", "Già presente in libreria");
     } else {
-      acceptBtn.disabled = selected.length === 0;
-      acceptBtn.textContent = "+";
       acceptBtn.classList.remove("is-owned");
-      acceptBtn.setAttribute("aria-label", "Conferma download");
+      acceptBtn.disabled = selected.length === 0;
+      const label = selected.length === 1
+        ? "Scarica brano"
+        : `Scarica selezionate (${selected.length})`;
+      acceptBtn.textContent = label;
+      acceptBtn.setAttribute("aria-label", label);
     }
   }
 }
@@ -1055,6 +1150,8 @@ async function searchMusic(query) {
     });
     document.querySelector("#resultsTitle").textContent = `Risultati per “${query}”`;
     document.querySelector("#resultCount").textContent = `${payload.results.length} TROVATI`;
+    searchResultMap.clear();
+    payload.results.forEach((item) => searchResultMap.set(item.id, item));
     resultList.innerHTML = payload.results.length
       ? payload.results.map(resultMarkup).join("")
       : '<p class="empty-state">Nessun risultato. Prova con un’altra ricerca.</p>';
@@ -1134,33 +1231,23 @@ function collectionArtworkMarkup(preview, compact = false) {
   return `<div class="collection-artwork ${sizeClass}">${artworkMarkup(preview.artwork_url, preview.title)}<div><p class="collection-title">${escapeHtml(preview.title)}</p><p class="collection-artist">${escapeHtml(preview.artist)}</p></div></div>`;
 }
 
-/** Resolve a candidate and expand its album tracks before enabling confirmation. */
+/** Resolve a search candidate and open it in the Apple Music full-screen sheet. */
 async function previewCandidate(row) {
-  const candidateId = row.dataset.candidate;
-  const button = row.querySelector(".preview-button");
-  button.disabled = true;
-  button.textContent = "Apro...";
-  try {
-    const preview = await request(`/api/candidates/${candidateId}/preview`, { method: "POST" });
-    row.querySelector(".preview-panel")?.remove();
-    const panel = document.createElement("div");
-    panel.className = "preview-panel";
-    const trackLabel = preview.tracks.length === 1 ? "traccia" : "tracce";
-    panel.innerHTML = `${collectionArtworkMarkup(preview)}<div class="preview-summary"><span>${preview.tracks.length} ${trackLabel} · ${preview.available_count} disponibili</span><span>${escapeHtml(serviceName(currentSettings.service))}</span></div>
-      ${trackListMarkup(preview.tracks, true)}
-      <div class="preview-actions"><label class="select-all-label"><input class="select-all" type="checkbox" checked> Tutte</label><span class="selection-count"></span><button class="button-primary confirm-start" type="button">Scarica tutte</button><button class="button-secondary reject-start" type="button">Chiudi</button></div>`;
-    row.append(panel);
-    button.textContent = "Nascondi";
-    panel.dataset.preview = JSON.stringify(preview);
-    updateTrackSelection(row);
-    syncPlayButtonsUI();
-  } catch (error) {
-    showToast(error.message);
-    button.textContent = "Riprova";
-    loadAccessStatus();
-  } finally {
-    button.disabled = false;
-  }
+  const candidateId = row?.dataset?.candidate;
+  if (!candidateId) return;
+  const stored = searchResultMap.get(candidateId);
+  const titleEl = row.querySelector(".result-title");
+  const metaEl = row.querySelector(".result-meta");
+  const fallbackTitle = titleEl
+    ? [...titleEl.childNodes].filter((n) => n.nodeType === Node.TEXT_NODE).map((n) => n.textContent).join("").trim()
+    : "Caricamento...";
+  const item = stored || {
+    id: candidateId,
+    title: fallbackTitle || "Caricamento...",
+    artist: metaEl ? metaEl.textContent.split(" · ")[0].trim() : "",
+    artwork_url: "",
+  };
+  await openStoreAlbumModal(item);
 }
 
 function lockBodyScroll() {
@@ -1206,7 +1293,10 @@ function closeConfirmModal() {
 /** Prepare the confirmation dialog using the exact candidate and track list. */
 function openConfirmation(row) {
   const panel = row.querySelector(".preview-panel");
-  if (!panel) return;
+  if (!panel) {
+    previewCandidate(row);
+    return;
+  }
   confirmIsInteractiveAlbum = true;
   confirmCandidate = row.dataset.candidate;
   const preview = JSON.parse(panel.dataset.preview);
@@ -1246,7 +1336,7 @@ async function startDownload() {
   const button = document.querySelector("#acceptDownload");
   if (button) {
     button.disabled = true;
-    button.textContent = "…";
+    button.textContent = "Avvio...";
   }
   try {
     const result = await request(`/api/candidates/${confirmCandidate}/download`, {
@@ -1262,8 +1352,7 @@ async function startDownload() {
     showToast(error.message);
   } finally {
     if (button) {
-      button.disabled = false;
-      button.textContent = "+";
+      syncModalTrackSelection(confirmDialog.dataset.allOwned === "true");
     }
   }
 }
@@ -1473,15 +1562,14 @@ function bindEvents() {
       startDownload();
       return;
     }
-    const heroPlayBtn = event.target.closest("#sheetHeroPlay");
-    if (heroPlayBtn) {
-      toggleAudioPreview({
-        key: `sheet:${heroPlayBtn.dataset.title}:${heroPlayBtn.dataset.artist}`,
-        title: heroPlayBtn.dataset.title,
-        artist: heroPlayBtn.dataset.artist,
-        artwork_url: heroPlayBtn.dataset.artwork,
-        preview_url: heroPlayBtn.dataset.previewUrl,
+    if (event.target.closest("#sheetToggleSelectAll")) {
+      const choices = [...confirmDialog.querySelectorAll(".track-choice:not(:disabled)")];
+      if (!choices.length) return;
+      const allSelected = choices.every((c) => c.checked);
+      choices.forEach((c) => {
+        c.checked = !allSelected;
       });
+      syncModalTrackSelection(confirmDialog.dataset.allOwned === "true");
       return;
     }
     const playBtn = event.target.closest(".track-mini-play");
@@ -1829,12 +1917,15 @@ function bindEvents() {
     }
     const row = event.target.closest(".result-row");
     if (!row) return;
-    if (event.target.closest(".preview-button")) {
-      if (row.querySelector(".preview-panel")) row.querySelector(".preview-panel").remove();
-      else previewCandidate(row);
+    if (event.target.closest(".confirm-start")) {
+      openConfirmation(row);
+      return;
     }
-    if (event.target.closest(".confirm-start")) openConfirmation(row);
-    if (event.target.closest(".reject-start")) row.querySelector(".preview-panel")?.remove();
+    if (event.target.closest(".reject-start")) {
+      row.querySelector(".preview-panel")?.remove();
+      return;
+    }
+    previewCandidate(row);
   });
 
   resultList.addEventListener("change", (event) => {
@@ -1878,6 +1969,8 @@ function bindEvents() {
 /** Initialize dashboard data and Store discovery. */
 async function initialize() {
   initSplash();
+  ensureStoreStage();
+  setStoreLoading(true);
   syncRemoteBrowserLinks();
   bindEvents();
   window.addEventListener("online", loadAccessStatus);

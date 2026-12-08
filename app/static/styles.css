@@ -400,6 +400,89 @@ button {
   gap: 16px;
 }
 
+/* ---------- Store Dedicated Loading & Aggressive Blur Reveal ---------- */
+.store-discover-stage {
+  position: relative;
+  min-height: 360px;
+}
+
+.store-discover-content {
+  display: flex;
+  flex-direction: column;
+  gap: 28px;
+  opacity: 1;
+  filter: blur(0px);
+  transform: scale(1);
+  transition:
+    opacity 900ms cubic-bezier(0.16, 1, 0.3, 1),
+    filter 900ms cubic-bezier(0.16, 1, 0.3, 1),
+    transform 900ms cubic-bezier(0.16, 1, 0.3, 1);
+  will-change: opacity, filter, transform;
+}
+
+.store-discover-stage.is-store-loading .store-discover-content {
+  opacity: 0;
+  filter: blur(26px);
+  transform: scale(0.97);
+  pointer-events: none;
+  transition: none;
+}
+
+.store-spinner-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 5;
+  display: flex;
+  justify-content: center;
+  align-items: flex-start;
+  padding-top: clamp(96px, 22vh, 210px);
+  pointer-events: none;
+  opacity: 0;
+  transform: scale(0.92);
+  transition:
+    opacity 360ms ease,
+    transform 360ms ease;
+}
+
+.store-discover-stage.is-store-loading .store-spinner-overlay {
+  opacity: 1;
+  transform: scale(1);
+}
+
+.store-ios-spinner {
+  position: sticky;
+  top: 42vh;
+  width: 44px;
+  height: 44px;
+}
+
+.store-ios-spinner span {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 5px;
+  height: 5px;
+  margin: -2.5px 0 0 -2.5px;
+  border-radius: 50%;
+  background: var(--ink);
+  opacity: 0.16;
+  transform: rotate(calc(var(--dot-index) * 30deg)) translateY(-15px);
+  animation: storeIosDotFade 1s linear infinite;
+  animation-delay: calc((var(--dot-index) - 12) * (1s / 12));
+}
+
+@keyframes storeIosDotFade {
+  0% {
+    opacity: 0.92;
+    transform: rotate(calc(var(--dot-index) * 30deg)) translateY(-15px) scale(1.15);
+  }
+  75%,
+  100% {
+    opacity: 0.14;
+    transform: rotate(calc(var(--dot-index) * 30deg)) translateY(-15px) scale(0.88);
+  }
+}
+
 .hero-header {
   display: flex;
   align-items: baseline;
@@ -1155,6 +1238,7 @@ body.cards-reveal-ready .store-card {
   align-items: center;
   padding: 13px 0;
   border-top: 1px solid var(--line);
+  cursor: pointer;
 }
 
 .result-row:first-child {
@@ -2006,51 +2090,68 @@ body.modal-scroll-lock {
 }
 
 .sheet-cta-row {
-  margin-top: 16px;
+  margin-top: 18px;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: center;
-  gap: 12px;
+  gap: 10px;
 }
 
-.sheet-play-pill {
+.sheet-select-pill {
   height: 44px;
-  padding: 0 28px;
+  padding: 0 20px;
+  border: 1px solid rgba(255, 255, 255, 0.24);
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.14);
+  backdrop-filter: blur(14px) saturate(160%);
+  -webkit-backdrop-filter: blur(14px) saturate(160%);
+  color: #ffffff;
+  font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 0.2s ease, opacity 0.2s ease, transform 0.15s ease;
+}
+
+.sheet-select-pill:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.22);
+}
+
+.sheet-select-pill:disabled {
+  opacity: 0.42;
+  cursor: default;
+}
+
+.sheet-download-pill {
+  height: 44px;
+  padding: 0 24px;
   border: 0;
   border-radius: 999px;
   background: #ffffff;
   color: #111111;
-  font-size: 15px;
+  font-size: 14px;
   font-weight: 700;
   cursor: pointer;
   box-shadow: 0 8px 22px rgba(0, 0, 0, 0.26);
+  transition: opacity 0.2s ease, transform 0.15s ease;
 }
 
-.sheet-add-btn {
-  width: 44px;
-  height: 44px;
-  border: 1px solid rgba(255, 255, 255, 0.28);
-  border-radius: 50%;
-  background: rgba(255, 255, 255, 0.16);
-  color: #ffffff;
-  font-size: 22px;
-  font-weight: 600;
-  line-height: 1;
-  display: grid;
-  place-items: center;
-  cursor: pointer;
+.sheet-download-pill:hover:not(:disabled) {
+  transform: translateY(-1px);
 }
 
-.sheet-add-btn:disabled {
+.sheet-download-pill:disabled {
   opacity: 0.45;
   cursor: default;
+  box-shadow: none;
 }
 
-.sheet-add-btn.is-owned {
-  opacity: 0.9;
-  background: rgba(52, 199, 89, 0.28);
-  border-color: rgba(52, 199, 89, 0.55);
-  font-size: 17px;
+.sheet-download-pill.is-owned {
+  opacity: 0.92;
+  background: rgba(52, 199, 89, 0.26);
+  border: 1px solid rgba(52, 199, 89, 0.55);
+  color: #ffffff;
+  box-shadow: none;
 }
 
 .sheet-tracks-wrap {
@@ -2139,6 +2240,10 @@ body.modal-scroll-lock {
 
   .layout {
     padding: 8px 16px 110px;
+    gap: 22px;
+  }
+
+  .store-discover-content {
     gap: 22px;
   }
 
