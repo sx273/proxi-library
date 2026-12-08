@@ -476,6 +476,18 @@ function getCardPosition(index, activeIndex, total) {
   return diff > total / 2 ? "far-prev" : "far-next";
 }
 
+function getSignedSlotOffset(index, activeIndex, total) {
+  if (total <= 1) return 0;
+  const pos = getCardPosition(index, activeIndex, total);
+  if (pos === "active") return 0;
+  if (pos === "prev") return -1;
+  if (pos === "next") return 1;
+  let diff = index - activeIndex;
+  if (diff > total / 2) diff -= total;
+  if (diff < -total / 2) diff += total;
+  return diff;
+}
+
 function renderArtistCarousel() {
   const stage = document.querySelector("#artistStage");
   if (!storeArtists.length) {
@@ -483,19 +495,10 @@ function renderArtistCarousel() {
     return;
   }
   const total = storeArtists.length;
-  const slots = total === 1 ? [0] : [-2, -1, 0, 1, 2];
-  const slotPosMap = {
-    "-2": "far-prev",
-    "-1": "prev",
-    0: "active",
-    1: "next",
-    2: "far-next",
-  };
-  stage.innerHTML = slots
-    .map((slotOffset) => {
-      const index = ((activeArtistIndex + slotOffset) % total + total) % total;
-      const artist = storeArtists[index];
-      const pos = slotPosMap[slotOffset];
+  stage.innerHTML = storeArtists
+    .map((artist, index) => {
+      const pos = getCardPosition(index, activeArtistIndex, total);
+      const slotOffset = getSignedSlotOffset(index, activeArtistIndex, total);
       const subtitle = artist.track_count > 0 ? `${artist.track_count} brani in libreria` : "Artista consigliato";
       return `<button class="artist-card" type="button" data-artist-index="${index}" data-slot-offset="${slotOffset}" data-pos="${pos}" aria-label="${escapeHtml(artist.name)}">
         ${artworkMarkup(artist.picture_url, artist.name)}
@@ -509,7 +512,30 @@ function renderArtistCarousel() {
 }
 
 function updateArtistPositionsOnly() {
-  renderArtistCarousel();
+  const stage = document.querySelector("#artistStage");
+  if (!stage || !storeArtists.length) return;
+  const cards = stage.querySelectorAll(".artist-card");
+  if (cards.length !== storeArtists.length) {
+    renderArtistCarousel();
+    return;
+  }
+  const total = storeArtists.length;
+  cards.forEach((card) => {
+    const index = Number(card.dataset.artistIndex);
+    card.dataset.pos = getCardPosition(index, activeArtistIndex, total);
+    card.dataset.slotOffset = String(getSignedSlotOffset(index, activeArtistIndex, total));
+  });
+}
+
+function iosSpinnerMarkup(label = "Caricamento") {
+  const dots = Array.from({ length: 12 }, (_, idx) => `<span style="--dot-index:${idx}"></span>`).join("");
+  return `<div class="store-ios-spinner" role="status" aria-label="${escapeHtml(label)}">${dots}</div>`;
+}
+
+function showLatestReleasesLoading() {
+  const grid = document.querySelector("#latestReleasesGrid");
+  if (!grid) return;
+  grid.innerHTML = `<div class="latest-releases-loading">${iosSpinnerMarkup("Caricamento brani artista")}</div>`;
 }
 
 function applyArtistReleasesPayload(artistName, payload) {
@@ -534,30 +560,11 @@ async function selectArtist(index, { fetchReleases = true } = {}) {
   const total = storeArtists.length;
   const targetIndex = ((index % total) + total) % total;
   const targetArtist = storeArtists[targetIndex];
-  if (!fetchReleases) {
-    activeArtistIndex = targetIndex;
-    updateArtistPositionsOnly();
-    document.querySelector("#latestArtistName").textContent = targetArtist.name;
-    return;
-  }
-
-  const reqId = ++artistReleaseRequestId;
-  try {
-    const payload = await request(
-      `/api/store/artist-releases?artist=${encodeURIComponent(targetArtist.name)}`
-    );
-    if (reqId !== artistReleaseRequestId) return;
-    activeArtistIndex = targetIndex;
-    updateArtistPositionsOnly();
-    applyArtistReleasesPayload(targetArtist.name, payload);
-  } catch (error) {
-    if (reqId !== artistReleaseRequestId) return;
-    activeArtistIndex = targetIndex;
-    updateArtistPositionsOnly();
-    document.querySelector("#latestArtistName").textContent = targetArtist.name;
-    document.querySelector("#latestReleasesGrid").innerHTML =
-      `<p class="empty-state">${escapeHtml(error.message)}</p>`;
-  }
+  activeArtistIndex = targetIndex;
+  updateArtistPositionsOnly();
+  document.querySelector("#latestArtistName").textContent = targetArtist.name;
+  if (!fetchReleases) return;
+  await loadArtistReleases(targetArtist.name);
 }
 
 function pauseArtistCarousel() {
@@ -586,6 +593,7 @@ function startArtistAutoAdvance() {
 
 async function loadArtistReleases(artistName) {
   const reqId = ++artistReleaseRequestId;
+  showLatestReleasesLoading();
   try {
     const payload = await request(`/api/store/artist-releases?artist=${encodeURIComponent(artistName)}`);
     if (reqId !== artistReleaseRequestId) return;
@@ -709,8 +717,7 @@ function ensureStoreStage() {
   overlay.id = "storeSpinnerOverlay";
   overlay.className = "store-spinner-overlay";
   overlay.setAttribute("aria-hidden", "true");
-  const dots = Array.from({ length: 12 }, (_, idx) => `<span style="--dot-index:${idx}"></span>`).join("");
-  overlay.innerHTML = `<div class="store-ios-spinner" role="status" aria-label="Caricamento Store">${dots}</div>`;
+  overlay.innerHTML = iosSpinnerMarkup("Caricamento Store");
 
   parent.insertBefore(stage, sections[0]);
   sections.forEach((section) => content.appendChild(section));
@@ -1729,17 +1736,29 @@ function bindEvents() {
 
     const isFastFlick = Math.abs(finalVelocity) > 0.25 && Math.abs(finalDeltaX) > 12;
     let targetProgress = 0;
-    if (finalProgress < -0.18 || (isFastFlick && finalVelocity < 0)) {
-      targetProgress = -1; // Drag left -> next artist (+1)
-    } else if (finalProgress > 0.18 || (isFastFlick && finalVelocity > 0)) {
-      targetProgress = 1; // Drag right -> previous artist (-1)
+    if (storeArtists.length > 1) {
+      if (finalProgress < -0.18 || (isFastFlick && finalVelocity < 0)) {
+        targetProgress = -1; // Drag left -> next artist (+1)
+      } else if (finalProgress > 0.18 || (isFastFlick && finalVelocity > 0)) {
+        targetProgress = 1; // Drag right -> previous artist (-1)
+      }
     }
 
+    let nextIndex = activeArtistIndex;
     if (targetProgress !== 0) {
       suppressCarouselClick = true;
       setTimeout(() => {
         suppressCarouselClick = false;
       }, CAROUSEL_SNAP_MS + 40);
+
+      const total = storeArtists.length;
+      const step = targetProgress < 0 ? 1 : -1;
+      nextIndex = ((activeArtistIndex + step) % total + total) % total;
+      const nextArtist = storeArtists[nextIndex];
+      if (nextArtist) {
+        document.querySelector("#latestArtistName").textContent = nextArtist.name;
+        loadArtistReleases(nextArtist.name);
+      }
     }
 
     isSnapAnimating = true;
@@ -1749,21 +1768,17 @@ function bindEvents() {
 
     clearTimeout(snapFinishTimer);
     snapFinishTimer = setTimeout(() => {
+      // Synchronously hand off inline drag styles to [data-pos] CSS rules without re-triggering transitions.
+      artistStageEl.classList.add("is-dragging");
       artistStageEl.classList.remove("is-snapping");
-      isSnapAnimating = false;
       if (targetProgress !== 0 && storeArtists.length > 0) {
-        const total = storeArtists.length;
-        const step = targetProgress < 0 ? 1 : -1;
-        activeArtistIndex = ((activeArtistIndex + step) % total + total) % total;
-        renderArtistCarousel();
-        const nextArtist = storeArtists[activeArtistIndex];
-        if (nextArtist) {
-          document.querySelector("#latestArtistName").textContent = nextArtist.name;
-          loadArtistReleases(nextArtist.name);
-        }
-      } else {
-        clearCarouselInlineStyles();
+        activeArtistIndex = nextIndex;
+        updateArtistPositionsOnly();
       }
+      clearCarouselInlineStyles();
+      void artistStageEl.offsetWidth;
+      artistStageEl.classList.remove("is-dragging");
+      isSnapAnimating = false;
       scheduleResumeArtistCarousel(4000);
     }, CAROUSEL_SNAP_MS);
   };

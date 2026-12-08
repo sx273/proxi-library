@@ -855,6 +855,19 @@ p {
   min-height: 240px;
 }
 
+.latest-releases-loading {
+  grid-column: 1 / -1;
+  min-height: inherit;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.latest-releases-loading .store-ios-spinner {
+  position: relative;
+  top: auto;
+}
+
 /* ---------- Consigliati per te (3 pages x 6 cards) ---------- */
 .recommended-controls {
   display: flex;
