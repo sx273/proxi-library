@@ -32,6 +32,7 @@ let activeArtistIndex = 0;
 let artistAutoTimer = null;
 let artistResumeTimer = null;
 let artistUserPaused = false;
+let artistReleaseRequestId = 0;
 const storeItemMap = new Map();
 
 // Audio preview state
@@ -458,15 +459,51 @@ function updateArtistPositionsOnly() {
   });
 }
 
+function applyArtistReleasesPayload(artistName, payload) {
+  const grid = document.querySelector("#latestReleasesGrid");
+  document.querySelector("#latestArtistName").textContent = artistName;
+  if (!payload.lucida_ready) {
+    grid.innerHTML = '<p class="empty-state">Prepara la sessione lucida.to per caricare le ultime uscite.</p>';
+    return;
+  }
+  const items = payload.releases || [];
+  if (!items.length) {
+    grid.innerHTML = '<p class="empty-state">Nessuna uscita trovata su questa sorgente.</p>';
+    return;
+  }
+  items.forEach((item) => storeItemMap.set(item.id, item));
+  grid.innerHTML = items.map((item, idx) => storeCardMarkup(item, idx % 6)).join("");
+  syncPlayButtonsUI();
+}
+
 async function selectArtist(index, { fetchReleases = true } = {}) {
   if (!storeArtists.length) return;
   const total = storeArtists.length;
-  activeArtistIndex = ((index % total) + total) % total;
-  updateArtistPositionsOnly();
-  const activeArtist = storeArtists[activeArtistIndex];
-  document.querySelector("#latestArtistName").textContent = activeArtist.name;
-  if (fetchReleases) {
-    await loadArtistReleases(activeArtist.name);
+  const targetIndex = ((index % total) + total) % total;
+  const targetArtist = storeArtists[targetIndex];
+  if (!fetchReleases) {
+    activeArtistIndex = targetIndex;
+    updateArtistPositionsOnly();
+    document.querySelector("#latestArtistName").textContent = targetArtist.name;
+    return;
+  }
+
+  const reqId = ++artistReleaseRequestId;
+  try {
+    const payload = await request(
+      `/api/store/artist-releases?artist=${encodeURIComponent(targetArtist.name)}`
+    );
+    if (reqId !== artistReleaseRequestId) return;
+    activeArtistIndex = targetIndex;
+    updateArtistPositionsOnly();
+    applyArtistReleasesPayload(targetArtist.name, payload);
+  } catch (error) {
+    if (reqId !== artistReleaseRequestId) return;
+    activeArtistIndex = targetIndex;
+    updateArtistPositionsOnly();
+    document.querySelector("#latestArtistName").textContent = targetArtist.name;
+    document.querySelector("#latestReleasesGrid").innerHTML =
+      `<p class="empty-state">${escapeHtml(error.message)}</p>`;
   }
 }
 
@@ -491,25 +528,14 @@ function startArtistAutoAdvance() {
 }
 
 async function loadArtistReleases(artistName) {
-  const grid = document.querySelector("#latestReleasesGrid");
-  document.querySelector("#latestArtistName").textContent = artistName;
-  grid.innerHTML = '<p class="empty-state">Verifica uscite su lucida.to...</p>';
+  const reqId = ++artistReleaseRequestId;
   try {
     const payload = await request(`/api/store/artist-releases?artist=${encodeURIComponent(artistName)}`);
-    if (!payload.lucida_ready) {
-      grid.innerHTML = '<p class="empty-state">Prepara la sessione lucida.to per caricare le ultime uscite.</p>';
-      return;
-    }
-    const items = payload.releases || [];
-    if (!items.length) {
-      grid.innerHTML = '<p class="empty-state">Nessuna uscita trovata su questa sorgente.</p>';
-      return;
-    }
-    items.forEach((item) => storeItemMap.set(item.id, item));
-    grid.innerHTML = items.map((item, idx) => storeCardMarkup(item, idx % 6)).join("");
-    syncPlayButtonsUI();
+    if (reqId !== artistReleaseRequestId) return;
+    applyArtistReleasesPayload(artistName, payload);
   } catch (error) {
-    grid.innerHTML = `<p class="empty-state">${escapeHtml(error.message)}</p>`;
+    if (reqId !== artistReleaseRequestId) return;
+    document.querySelector("#latestReleasesGrid").innerHTML = `<p class="empty-state">${escapeHtml(error.message)}</p>`;
   }
 }
 
@@ -518,14 +544,22 @@ function storeCardMarkup(item, index = 0) {
   const isTrack = item.kind === "track";
   const badge = isTrack ? "Brano" : "Album";
   const previewKey = `store:${item.id}`;
+  const isDownloaded = Boolean(item.already_downloaded);
   const playBtn = isTrack
     ? `<button class="card-play-btn" type="button" data-action="play" data-item-id="${escapeHtml(item.id)}" data-preview-key="${escapeHtml(previewKey)}" aria-label="Anteprima ${escapeHtml(item.title)}">${PLAY_ICON_SVG}</button>`
     : "";
-  return `<article class="store-card" data-item-id="${escapeHtml(item.id)}" style="--card-i:${index}">
+  const quickAction = isDownloaded
+    ? `<button class="card-quick-add is-downloaded" type="button" disabled aria-label="Già presente" title="Già presente">✓</button>`
+    : `<button class="card-quick-add" type="button" data-action="quick-add" data-item-id="${escapeHtml(item.id)}" aria-label="Scarica ${escapeHtml(item.title)}" title="Scarica">+</button>`;
+  const downloadedTag = isDownloaded
+    ? `<span class="downloaded-badge card-downloaded-badge">Già presente</span>`
+    : "";
+  return `<article class="store-card${isDownloaded ? " is-downloaded" : ""}" data-item-id="${escapeHtml(item.id)}" style="--card-i:${index}">
     <div class="store-card-media" data-action="inspect" data-item-id="${escapeHtml(item.id)}">
       ${artworkMarkup(item.artwork_url, item.title)}
       <span class="store-card-kind">${badge}</span>
-      <button class="card-quick-add" type="button" data-action="quick-add" data-item-id="${escapeHtml(item.id)}" aria-label="Scarica ${escapeHtml(item.title)}" title="Scarica">+</button>
+      ${quickAction}
+      ${downloadedTag}
       ${playBtn}
     </div>
     <div class="store-card-body" data-action="inspect" data-item-id="${escapeHtml(item.id)}">
@@ -574,6 +608,10 @@ function renderRandomTracks(items) {
   list.innerHTML = items
     .map((item) => {
       const previewKey = `store:${item.id}`;
+      const isDownloaded = Boolean(item.already_downloaded);
+      const addControl = isDownloaded
+        ? `<span class="downloaded-badge">Già presente</span>`
+        : `<button class="row-add-btn" type="button" data-action="quick-add" data-item-id="${escapeHtml(item.id)}" aria-label="Scarica ${escapeHtml(item.title)}" title="Scarica">+</button>`;
       return `<article class="random-track-row" data-item-id="${escapeHtml(item.id)}">
         ${artworkMarkup(item.artwork_url, item.title)}
         <div class="track-row-meta">
@@ -581,7 +619,7 @@ function renderRandomTracks(items) {
           <p class="track-row-artist">${escapeHtml(item.artist)}${item.album ? ` · ${escapeHtml(item.album)}` : ""}</p>
         </div>
         <button class="row-play-btn" type="button" data-action="play" data-item-id="${escapeHtml(item.id)}" data-preview-key="${escapeHtml(previewKey)}" aria-label="Anteprima ${escapeHtml(item.title)}">${PLAY_ICON_SVG}</button>
-        <button class="row-add-btn" type="button" data-action="quick-add" data-item-id="${escapeHtml(item.id)}" aria-label="Scarica ${escapeHtml(item.title)}" title="Scarica">+</button>
+        ${addControl}
       </article>`;
     })
     .join("");
@@ -661,6 +699,10 @@ async function loadStoreDiscover({ refresh = false } = {}) {
 /** ---------- Quick Download (+) & Store Album Preview Modal ---------- */
 async function quickDownloadItem(item, triggerButton) {
   if (!item) return;
+  if (item.already_downloaded) {
+    showToast("Brano o album già presente in libreria.");
+    return;
+  }
   if (item.kind === "album") {
     await openStoreAlbumModal(item);
     return;
@@ -728,7 +770,7 @@ async function openStoreAlbumModal(item) {
       </div>
       ${trackListMarkup(preview.tracks, true)}`;
 
-    syncModalTrackSelection();
+    syncModalTrackSelection(Boolean(preview.already_downloaded));
     syncPlayButtonsUI();
   } catch (error) {
     document.querySelector("#confirmTracks").innerHTML = `<p class="empty-state">${escapeHtml(error.message)}</p>`;
@@ -737,7 +779,7 @@ async function openStoreAlbumModal(item) {
   }
 }
 
-function syncModalTrackSelection() {
+function syncModalTrackSelection(allAlreadyOwned = false) {
   const container = document.querySelector("#confirmTracks");
   const choices = [...container.querySelectorAll(".track-choice:not(:disabled)")];
   const selected = choices.filter((c) => c.checked);
@@ -745,17 +787,31 @@ function syncModalTrackSelection() {
   const selectAll = container.querySelector(".modal-select-all");
   const count = container.querySelector(".modal-selection-count");
   const acceptBtn = document.querySelector("#acceptDownload");
-  if (selectAll) selectAll.checked = choices.length > 0 && selected.length === choices.length;
-  if (count) count.textContent = `${selected.length} selezionate`;
+  if (selectAll) {
+    selectAll.disabled = choices.length === 0;
+    selectAll.checked = choices.length > 0 && selected.length === choices.length;
+  }
+  if (count) {
+    count.textContent =
+      choices.length === 0 && allAlreadyOwned
+        ? "Già presente in libreria"
+        : `${selected.length} selezionate`;
+  }
   acceptBtn.disabled = selected.length === 0;
+  acceptBtn.textContent =
+    choices.length === 0 && allAlreadyOwned ? "Già presente" : "Conferma download";
 }
 
 /** ---------- Search Results & Tracklist Preview ---------- */
 function resultMarkup(result, index) {
   const album = result.kind === "album";
   const previewKey = `search:${result.id}`;
+  const isDownloaded = Boolean(result.already_downloaded);
   const playBtn = !album
     ? `<button class="row-play-btn" type="button" data-preview-key="${escapeHtml(previewKey)}" data-title="${escapeHtml(result.title)}" data-artist="${escapeHtml(result.artist)}" data-artwork="${escapeHtml(result.artwork_url || "")}" data-preview-url="${escapeHtml(result.preview_url || "")}" aria-label="Anteprima ${escapeHtml(result.title)}">${PLAY_ICON_SVG}</button>`
+    : "";
+  const downloadedBadge = isDownloaded
+    ? `<span class="downloaded-badge">Già presente</span>`
     : "";
   return `<article class="result-row" data-candidate="${escapeHtml(result.id)}" style="animation-delay:${Math.min(index * 30, 240)}ms">
     ${artworkMarkup(result.artwork_url, result.title)}
@@ -764,8 +820,9 @@ function resultMarkup(result, index) {
       <p class="result-meta">${escapeHtml(result.artist)}${result.album && !album ? ` · ${escapeHtml(result.album)}` : ""}</p>
     </div>
     <div class="result-actions">
+      ${downloadedBadge}
       ${playBtn}
-      <button class="text-button preview-button" type="button">Apri</button>
+      <button class="text-button preview-button" type="button">${isDownloaded ? "Dettagli" : "Apri"}</button>
     </div>
   </article>`;
 }
@@ -806,14 +863,21 @@ async function searchMusic(query) {
 /** Render the track list returned by the selected result's preview (with 30s audio play button). */
 function trackMarkup(track, selectable) {
   const number = String(track.number).padStart(2, "0");
-  const title = `${escapeHtml(track.title)}${track.available ? "" : ' <span class="track-unavailable">non disponibile</span>'}`;
+  const isOwned = Boolean(track.already_downloaded);
+  const statusTag = !track.available
+    ? ' <span class="track-unavailable">non disponibile</span>'
+    : isOwned
+      ? ' <span class="downloaded-badge">Già presente</span>'
+      : "";
+  const title = `${escapeHtml(track.title)}${statusTag}`;
   const previewKey = `track:${track.number}:${track.title}`;
   const playBtn = `<button class="track-mini-play" type="button" data-preview-key="${escapeHtml(previewKey)}" data-title="${escapeHtml(track.title)}" data-artist="${escapeHtml(track.artist)}" data-artwork="${escapeHtml(track.artwork_url || "")}" data-preview-url="${escapeHtml(track.preview_url || "")}" aria-label="Anteprima ${escapeHtml(track.title)}">${PLAY_ICON_SVG}</button>`;
 
   if (selectable) {
+    const canDownload = track.available && !isOwned;
     return `<li>
       <div class="track-pick">
-        <input class="track-choice" type="checkbox" value="${track.number}" ${track.available ? "checked" : "disabled"}>
+        <input class="track-choice" type="checkbox" value="${track.number}" ${canDownload ? "checked" : "disabled"}>
         <span class="track-number">${number}</span>
         <span class="track-copy"><span class="track-title">${title}</span><span class="track-artist">${escapeHtml(track.artist)}</span></span>
         ${playBtn}
@@ -1152,8 +1216,13 @@ function bindEvents() {
     if (!card) return;
     pauseArtistCarousel();
     const idx = Number(card.dataset.artistIndex);
+    const artist = storeArtists[idx];
     if (idx !== activeArtistIndex) {
       selectArtist(idx);
+    }
+    if (artist?.name) {
+      searchInput.value = artist.name;
+      searchMusic(artist.name);
     }
     scheduleResumeArtistCarousel(4000);
   });

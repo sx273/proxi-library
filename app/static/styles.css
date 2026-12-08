@@ -663,6 +663,7 @@ p {
   height: 100%;
   display: block;
   border-radius: 0;
+  cursor: pointer;
 }
 
 .artist-card-overlay {
@@ -725,6 +726,7 @@ p {
 
 .latest-releases {
   padding: 18px;
+  min-height: 324px;
 }
 
 .latest-header {
@@ -753,7 +755,9 @@ p {
 .latest-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+  align-content: start;
   gap: 12px;
+  min-height: 240px;
 }
 
 /* ---------- Consigliati per te (3 pages x 6 cards) ---------- */
@@ -910,6 +914,43 @@ body.cards-reveal-ready .store-card {
 .card-quick-add:disabled {
   opacity: 0.6;
   cursor: wait;
+}
+
+.card-quick-add.is-downloaded {
+  background: rgba(48, 209, 88, 0.88);
+  color: #ffffff;
+  font-size: 14px;
+  opacity: 1;
+  cursor: default;
+}
+
+.downloaded-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: rgba(48, 209, 88, 0.16);
+  border: 1px solid rgba(48, 209, 88, 0.42);
+  color: #1f9d4c;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+}
+
+.card-downloaded-badge {
+  position: absolute;
+  left: 8px;
+  bottom: 8px;
+  background: rgba(20, 20, 22, 0.78);
+  border-color: rgba(48, 209, 88, 0.55);
+  color: #30d158;
+}
+
+@media (prefers-color-scheme: dark) {
+  .downloaded-badge {
+    color: #30d158;
+  }
 }
 
 .card-play-btn {
@@ -1201,8 +1242,9 @@ body.cards-reveal-ready .store-card {
 }
 
 .track-list {
-  max-height: 250px;
-  overflow: auto;
+  max-height: min(50vh, 360px);
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
   padding: 0;
   margin: 0 0 13px;
   list-style: none;
@@ -1563,7 +1605,7 @@ body.cards-reveal-ready .store-card {
 .settings-dialog,
 .confirm-dialog {
   width: min(540px, calc(100vw - 28px));
-  max-height: min(90vh, 780px);
+  max-height: min(90dvh, 780px);
   padding: 0;
   overflow: auto;
   border: 1px solid var(--glass-border);
@@ -1575,14 +1617,29 @@ body.cards-reveal-ready .store-card {
   box-shadow: 0 28px 90px rgba(0, 0, 0, 0.35);
 }
 
+.confirm-dialog[open] {
+  display: flex;
+  flex-direction: column;
+  max-height: min(88dvh, 780px);
+  overflow: hidden;
+}
+
 .settings-dialog::backdrop,
 .confirm-dialog::backdrop {
   background: rgba(0, 0, 0, 0.45);
   backdrop-filter: blur(6px);
 }
 
-.dialog-inner,
+.dialog-inner {
+  padding: 24px;
+}
+
 .confirm-inner {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: hidden;
   padding: 24px;
 }
 
@@ -1744,8 +1801,12 @@ body.cards-reveal-ready .store-card {
 }
 
 .confirm-track-preview {
-  max-height: 290px;
-  overflow: auto;
+  flex: 1 1 auto;
+  min-height: 0;
+  max-height: none;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior: contain;
   padding: 12px 14px;
   border: 1px solid var(--glass-border);
   border-radius: 14px;
@@ -1753,6 +1814,8 @@ body.cards-reveal-ready .store-card {
 }
 
 .confirm-track-preview .track-list {
+  max-height: none;
+  overflow: visible;
   margin-bottom: 0;
 }
 
@@ -1817,11 +1880,20 @@ body.cards-reveal-ready .store-card {
     transform: translateX(146px) scale(0.78);
   }
 
+  .latest-releases {
+    min-height: 396px;
+  }
+
   .recommended-page,
   .latest-grid {
     grid-template-columns: repeat(3, minmax(0, 1fr));
     grid-template-rows: repeat(2, auto);
+    align-content: start;
     gap: 8px;
+  }
+
+  .latest-grid {
+    min-height: 316px;
   }
 
   .recommended-page > .store-card:nth-child(n + 7),

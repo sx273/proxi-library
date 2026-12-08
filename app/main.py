@@ -1416,6 +1416,7 @@ def _register_candidate(
     service: str,
     artwork_url: str = "",
     preview_url: str = "",
+    library: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Store a verified lucida.to item in _candidates and return its public card payload."""
     item_copy = dict(item)
@@ -1423,6 +1424,17 @@ def _register_candidate(
         item_copy["artwork_url"] = artwork_url
     if preview_url:
         item_copy["preview_url"] = preview_url
+    title = item_copy.get("title") or "Titolo sconosciuto"
+    artist = item_copy.get("artist") or "Artista sconosciuto"
+    album = item_copy.get("album") or ""
+    lib = library if library is not None else _scan_navidrome_library()
+    already_downloaded = _is_owned(
+        lib,
+        title=title,
+        artist=artist,
+        album=album,
+        kind=kind,
+    )
     candidate_id = uuid.uuid4().hex
     _candidates[candidate_id] = {
         "id": candidate_id,
@@ -1435,11 +1447,12 @@ def _register_candidate(
     return {
         "id": candidate_id,
         "kind": kind,
-        "title": item_copy.get("title") or "Titolo sconosciuto",
-        "artist": item_copy.get("artist") or "Artista sconosciuto",
-        "album": item_copy.get("album") or "",
+        "title": title,
+        "artist": artist,
+        "album": album,
         "artwork_url": item_copy.get("artwork_url", ""),
         "preview_url": item_copy.get("preview_url", ""),
+        "already_downloaded": already_downloaded,
     }
 
 
@@ -1479,8 +1492,11 @@ async def _enrich_store_items(
         asyncio.gather(*(resolve_art(kind, item) for kind, item in pairs)),
         asyncio.gather(*(resolve_prev(kind, item) for kind, item in pairs)),
     )
+    library = _scan_navidrome_library()
     return [
-        _register_candidate(kind, item, service, artwork_url=art, preview_url=prev)
+        _register_candidate(
+            kind, item, service, artwork_url=art, preview_url=prev, library=library
+        )
         for (kind, item), art, prev in zip(pairs, artworks, previews)
     ]
 
@@ -1932,6 +1948,7 @@ async def search(body: SearchRequest) -> dict[str, Any]:
         ),
         asyncio.gather(*(lookup_preview(kind, item) for kind, item in pending)),
     )
+    library = _scan_navidrome_library()
     for (kind, item), artwork_url, preview_url in zip(pending, artwork_urls, preview_urls):
         entries.append(
             _register_candidate(
@@ -1940,6 +1957,7 @@ async def search(body: SearchRequest) -> dict[str, Any]:
                 service,
                 artwork_url=artwork_url,
                 preview_url=preview_url,
+                library=library,
             )
         )
     return {"results": entries, "query": query}
@@ -1961,17 +1979,30 @@ async def preview_candidate(candidate_id: str) -> dict[str, Any]:
         tracks = client.tracks_from_pd(page)
         preview_tracks = []
         track_urls = {}
+        library = _scan_navidrome_library()
+        preview_title = info.get("title") or candidate["item"].get("title") or ""
+        preview_album = info.get("title") if info.get("type") == "album" else candidate["item"].get("album", "")
         fallback_artist = _artists(info.get("artists")) or candidate["item"].get("artist", "")
         for number, track in enumerate(tracks, 1):
             available = track.get("producers", "x") is not None and bool(track.get("url"))
             if available:
                 track_urls[number] = track["url"]
+            track_title = track.get("title") or "Traccia senza titolo"
+            track_artist = _artists(track.get("artists")) or fallback_artist
+            track_owned = _is_owned(
+                library,
+                title=track_title,
+                artist=track_artist,
+                album=preview_album,
+                kind="track",
+            )
             preview_tracks.append(
                 {
                     "number": number,
-                    "title": track.get("title") or "Traccia senza titolo",
-                    "artist": _artists(track.get("artists")) or fallback_artist,
+                    "title": track_title,
+                    "artist": track_artist,
                     "available": available,
+                    "already_downloaded": track_owned,
                     "artwork_url": candidate["item"].get("artwork_url", ""),
                     "preview_url": "",
                 }
@@ -1987,12 +2018,22 @@ async def preview_candidate(candidate_id: str) -> dict[str, Any]:
 
         await asyncio.gather(*(attach_preview(t) for t in preview_tracks))
 
+        available_tracks = [t for t in preview_tracks if t["available"]]
+        already_downloaded = _is_owned(
+            library,
+            title=preview_title,
+            artist=fallback_artist,
+            album=preview_album,
+            kind=candidate["kind"],
+        ) or (bool(available_tracks) and all(t["already_downloaded"] for t in available_tracks))
+
         candidate["preview"] = {
             "tracks": preview_tracks,
-            "title": info.get("title") or candidate["item"].get("title") or "",
+            "title": preview_title,
             "artist": fallback_artist,
-            "album": info.get("title") if info.get("type") == "album" else candidate["item"].get("album", ""),
+            "album": preview_album,
             "artwork_url": candidate["item"].get("artwork_url", ""),
+            "already_downloaded": already_downloaded,
         }
         candidate["track_urls"] = track_urls
         return {
@@ -2104,6 +2145,39 @@ async def confirm_download(
     )
     if not requested_numbers or not requested_numbers.issubset(available_numbers):
         raise HTTPException(status_code=422, detail="Seleziona almeno una traccia disponibile.")
+
+    library = _scan_navidrome_library()
+    preview = candidate["preview"]
+    selected_tracks = [
+        track for track in preview["tracks"] if track["number"] in requested_numbers
+    ]
+    album_already_owned = (
+        candidate["kind"] == "album"
+        and requested_numbers == available_numbers
+        and _is_owned(
+            library,
+            title=preview["title"],
+            artist=preview["artist"],
+            album=preview["album"],
+            kind="album",
+        )
+    )
+    all_selected_owned = bool(selected_tracks) and all(
+        _is_owned(
+            library,
+            title=track["title"],
+            artist=track["artist"],
+            album=preview["album"],
+            kind="track",
+        )
+        for track in selected_tracks
+    )
+    if album_already_owned or all_selected_owned:
+        raise HTTPException(
+            status_code=409,
+            detail="Brano o album già presente in libreria.",
+        )
+
     if any(job["status"] in {"queued", "downloading"} for job in _jobs.values()):
         raise HTTPException(status_code=409, detail="È già attivo un download.")
     job_id = uuid.uuid4().hex
