@@ -318,6 +318,31 @@ function syncPlayButtonsUI() {
   miniPlayPause.innerHTML = playing ? PAUSE_ICON_SVG : PLAY_ICON_SVG;
 }
 
+const SILENT_WAV_DATA_URI = "data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA";
+
+function updateMediaSession(preview) {
+  if (!("mediaSession" in navigator) || !preview) return;
+  const artUrl = preview.artwork_url
+    ? new URL(`/api/artwork?url=${encodeURIComponent(preview.artwork_url)}`, window.location.origin).href
+    : "";
+  try {
+    navigator.mediaSession.metadata = new MediaMetadata({
+      title: preview.title || "Anteprima",
+      artist: preview.artist || "Proxi Library",
+      artwork: artUrl ? [{ src: artUrl, sizes: "512x512", type: "image/jpeg" }] : [],
+    });
+    navigator.mediaSession.playbackState = "playing";
+    navigator.mediaSession.setActionHandler("play", () => {
+      previewAudio.play().catch(() => {});
+    });
+    navigator.mediaSession.setActionHandler("pause", () => {
+      previewAudio.pause();
+    });
+  } catch {
+    // Ignore unsupported MediaSession environments
+  }
+}
+
 function stopAudioPreview() {
   previewAudio.pause();
   previewAudio.removeAttribute("src");
@@ -326,6 +351,13 @@ function stopAudioPreview() {
   miniPlayer.hidden = true;
   miniProgressBar.style.width = "0%";
   miniPlayerTime.textContent = "0:30";
+  if ("mediaSession" in navigator) {
+    try {
+      navigator.mediaSession.playbackState = "none";
+    } catch {
+      // Ignore
+    }
+  }
   syncPlayButtonsUI();
 }
 
@@ -339,8 +371,10 @@ async function toggleAudioPreview(track) {
   const key = track.key || `${track.title}::${track.artist}`;
   if (currentPreview && currentPreview.key === key) {
     if (previewAudio.paused) {
+      const playPromise = previewAudio.play();
+      updateMediaSession(currentPreview);
       try {
-        await previewAudio.play();
+        await playPromise;
       } catch {
         showToast("Impossibile riprodurre l'anteprima.");
       }
@@ -371,6 +405,12 @@ async function toggleAudioPreview(track) {
 
   let url = currentPreview.preview_url;
   if (!url) {
+    // Unlock iOS standalone audio synchronously inside the user gesture before awaiting fetch
+    previewAudio.src = SILENT_WAV_DATA_URI;
+    const unlockPromise = previewAudio.play();
+    if (unlockPromise && typeof unlockPromise.catch === "function") {
+      unlockPromise.catch(() => {});
+    }
     try {
       url = await fetchFreshPreviewUrl(currentPreview.title, currentPreview.artist);
       if (!currentPreview || currentPreview.key !== key) return;
@@ -387,6 +427,7 @@ async function toggleAudioPreview(track) {
   }
 
   previewAudio.src = url;
+  updateMediaSession(currentPreview);
   try {
     await previewAudio.play();
     syncPlayButtonsUI();
@@ -409,6 +450,7 @@ async function recoverExpiredPreview() {
     if (freshUrl) {
       currentPreview.preview_url = freshUrl;
       previewAudio.src = freshUrl;
+      updateMediaSession(currentPreview);
       await previewAudio.play();
       syncPlayButtonsUI();
       return;
@@ -439,11 +481,21 @@ function renderArtistCarousel() {
     return;
   }
   const total = storeArtists.length;
-  stage.innerHTML = storeArtists
-    .map((artist, index) => {
-      const pos = getCardPosition(index, activeArtistIndex, total);
+  const slots = total === 1 ? [0] : [-2, -1, 0, 1, 2];
+  const slotPosMap = {
+    "-2": "far-prev",
+    "-1": "prev",
+    0: "active",
+    1: "next",
+    2: "far-next",
+  };
+  stage.innerHTML = slots
+    .map((slotOffset) => {
+      const index = ((activeArtistIndex + slotOffset) % total + total) % total;
+      const artist = storeArtists[index];
+      const pos = slotPosMap[slotOffset];
       const subtitle = artist.track_count > 0 ? `${artist.track_count} brani in libreria` : "Artista consigliato";
-      return `<button class="artist-card" type="button" data-artist-index="${index}" data-pos="${pos}" aria-label="${escapeHtml(artist.name)}">
+      return `<button class="artist-card" type="button" data-artist-index="${index}" data-slot-offset="${slotOffset}" data-pos="${pos}" aria-label="${escapeHtml(artist.name)}">
         ${artworkMarkup(artist.picture_url, artist.name)}
         <div class="artist-card-overlay">
           <strong>${escapeHtml(artist.name)}</strong>
@@ -455,11 +507,7 @@ function renderArtistCarousel() {
 }
 
 function updateArtistPositionsOnly() {
-  const total = storeArtists.length;
-  document.querySelectorAll("#artistStage .artist-card").forEach((card) => {
-    const index = Number(card.dataset.artistIndex);
-    card.dataset.pos = getCardPosition(index, activeArtistIndex, total);
-  });
+  renderArtistCarousel();
 }
 
 function applyArtistReleasesPayload(artistName, payload) {
@@ -744,39 +792,188 @@ async function quickDownloadItem(item, triggerButton) {
   }
 }
 
+function extractArtworkColor(artworkUrl) {
+  const FALLBACK = "#1c1c1e";
+  if (!artworkUrl) return Promise.resolve(FALLBACK);
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.crossOrigin = "anonymous";
+    img.onload = () => {
+      try {
+        const canvas = document.createElement("canvas");
+        canvas.width = 16;
+        canvas.height = 16;
+        const ctx = canvas.getContext("2d");
+        if (!ctx) {
+          resolve(FALLBACK);
+          return;
+        }
+        ctx.drawImage(img, 0, 0, 16, 16);
+        const { data } = ctx.getImageData(0, 0, 16, 16);
+        let r = 0;
+        let g = 0;
+        let b = 0;
+        let count = 0;
+        for (let i = 0; i < data.length; i += 4) {
+          if (data[i + 3] < 128) continue;
+          r += data[i];
+          g += data[i + 1];
+          b += data[i + 2];
+          count++;
+        }
+        if (!count) {
+          resolve(FALLBACK);
+          return;
+        }
+        r = Math.round(r / count);
+        g = Math.round(g / count);
+        b = Math.round(b / count);
+        const maxLum = 0.38;
+        const lum = (0.299 * r + 0.587 * g + 0.114 * b) / 255;
+        const factor = lum > maxLum ? (maxLum / lum) * 0.72 : 0.72;
+        r = Math.max(14, Math.round(r * factor));
+        g = Math.max(14, Math.round(g * factor));
+        b = Math.max(14, Math.round(b * factor));
+        resolve(`rgb(${r}, ${g}, ${b})`);
+      } catch {
+        resolve(FALLBACK);
+      }
+    };
+    img.onerror = () => resolve(FALLBACK);
+    img.src = `/api/artwork?url=${encodeURIComponent(artworkUrl)}`;
+  });
+}
+
+function renderConfirmSheet({
+  title,
+  artist,
+  meta,
+  artworkUrl,
+  tracks = null,
+  selectedNumbers = null,
+  allAlreadyOwned = false,
+  errorMessage = "",
+  heroTrack = null,
+}) {
+  confirmDialog.dataset.allOwned = allAlreadyOwned ? "true" : "false";
+  const heroArt = artworkUrl
+    ? `<img class="sheet-cover" src="/api/artwork?url=${encodeURIComponent(artworkUrl)}" alt="${escapeHtml(title)}">`
+    : '<div class="sheet-cover sheet-cover-fallback" aria-hidden="true">♫</div>';
+
+  const heroTrackPayload = heroTrack || (tracks && tracks.find((t) => t.available) || (tracks && tracks[0])) || {
+    key: `sheet:${title}:${artist}`,
+    title,
+    artist,
+    artwork_url: artworkUrl || "",
+    preview_url: "",
+  };
+
+  let tracksBody = "";
+  if (errorMessage) {
+    tracksBody = `<p class="empty-state">${escapeHtml(errorMessage)}</p>`;
+  } else if (!tracks) {
+    tracksBody = '<p class="empty-state">Recupero tracce disponibili...</p>';
+  } else {
+    tracksBody = `
+      <div class="sheet-select-bar">
+        <label class="select-all-label"><input class="select-all modal-select-all" type="checkbox" checked> Seleziona tutte</label>
+        <span class="selection-count modal-selection-count"></span>
+      </div>
+      ${trackListMarkup(tracks, true)}`;
+  }
+
+  confirmDialog.innerHTML = `
+    <div class="sheet-scroll">
+      <div class="sheet-hero">
+        ${heroArt}
+        <div class="sheet-hero-fade" aria-hidden="true"></div>
+        <button id="rejectDownload" class="sheet-close-btn" type="button" aria-label="Chiudi">✕</button>
+      </div>
+      <div class="sheet-header">
+        <h2 id="confirmTitle">${escapeHtml(title)}</h2>
+        <p class="sheet-artist">${escapeHtml(artist)}</p>
+        <p id="confirmSubtitle" class="sheet-meta">${escapeHtml(meta)}</p>
+        <div class="sheet-cta-row">
+          <button
+            id="sheetHeroPlay"
+            class="sheet-play-pill"
+            type="button"
+            data-title="${escapeHtml(heroTrackPayload.title || title)}"
+            data-artist="${escapeHtml(heroTrackPayload.artist || artist)}"
+            data-artwork="${escapeHtml(heroTrackPayload.artwork_url || artworkUrl || "")}"
+            data-preview-url="${escapeHtml(heroTrackPayload.preview_url || "")}"
+          >▶ Play</button>
+          <button id="acceptDownload" class="sheet-add-btn" type="button" aria-label="Scarica" ${tracks ? "" : "disabled"}>+</button>
+        </div>
+      </div>
+      <div class="sheet-tracks-wrap">
+        <div id="confirmTracks" class="sheet-tracks">
+          ${tracksBody}
+        </div>
+      </div>
+    </div>`;
+
+  if (tracks && selectedNumbers) {
+    const selectedSet = new Set(selectedNumbers);
+    confirmDialog.querySelectorAll(".track-choice:not(:disabled)").forEach((choice) => {
+      choice.checked = selectedSet.has(Number(choice.value));
+    });
+  }
+  if (tracks) {
+    syncModalTrackSelection(allAlreadyOwned);
+  }
+}
+
 async function openStoreAlbumModal(item) {
   if (!item) return;
   confirmIsInteractiveAlbum = true;
   confirmCandidate = item.id;
   confirmTrackNumbers = [];
 
-  document.querySelector("#confirmTitle").textContent = item.title;
-  document.querySelector("#confirmSubtitle").textContent = `${item.artist} · Caricamento tracce da lucida.to...`;
-  document.querySelector("#confirmTracks").innerHTML = '<p class="empty-state">Recupero tracce disponibili...</p>';
-  document.querySelector("#acceptDownload").disabled = true;
+  confirmDialog.style.setProperty("--sheet-bg", "#1c1c1e");
+  renderConfirmSheet({
+    title: item.title,
+    artist: item.artist,
+    meta: "Caricamento tracce da lucida.to...",
+    artworkUrl: item.artwork_url || "",
+  });
   openConfirmModal();
+
+  extractArtworkColor(item.artwork_url || "").then((color) => {
+    if (confirmCandidate === item.id) {
+      confirmDialog.style.setProperty("--sheet-bg", color);
+    }
+  });
 
   try {
     const preview = await request(`/api/candidates/${item.id}/preview`, { method: "POST" });
     const availableCount = preview.available_count || 0;
     const label = preview.tracks.length === 1 ? "traccia" : "tracce";
-    document.querySelector("#confirmTitle").textContent =
-      preview.kind === "album" ? `Scaricare “${preview.title}”?` : `Scaricare “${preview.title}”?`;
-    document.querySelector("#confirmSubtitle").textContent =
-      `${preview.artist} · ${preview.tracks.length} ${label} (${availableCount} disponibili)`;
-
-    document.querySelector("#confirmTracks").innerHTML = `
-      ${collectionArtworkMarkup(preview, true)}
-      <div class="preview-actions" style="margin-bottom:10px">
-        <label class="select-all-label"><input class="select-all modal-select-all" type="checkbox" checked> Tutte</label>
-        <span class="selection-count modal-selection-count"></span>
-      </div>
-      ${trackListMarkup(preview.tracks, true)}`;
-
-    syncModalTrackSelection(Boolean(preview.already_downloaded));
+    const artUrl = preview.artwork_url || item.artwork_url || "";
+    renderConfirmSheet({
+      title: preview.title,
+      artist: preview.artist,
+      meta: `${preview.tracks.length} ${label} · ${availableCount} disponibili`,
+      artworkUrl: artUrl,
+      tracks: preview.tracks,
+      allAlreadyOwned: Boolean(preview.already_downloaded),
+    });
+    if (artUrl && artUrl !== item.artwork_url) {
+      extractArtworkColor(artUrl).then((color) => {
+        if (confirmCandidate === item.id) {
+          confirmDialog.style.setProperty("--sheet-bg", color);
+        }
+      });
+    }
     syncPlayButtonsUI();
   } catch (error) {
-    document.querySelector("#confirmTracks").innerHTML = `<p class="empty-state">${escapeHtml(error.message)}</p>`;
+    renderConfirmSheet({
+      title: item.title,
+      artist: item.artist,
+      meta: "Errore caricamento",
+      artworkUrl: item.artwork_url || "",
+      errorMessage: error.message,
+    });
     showToast(error.message);
     loadAccessStatus();
   }
@@ -784,6 +981,7 @@ async function openStoreAlbumModal(item) {
 
 function syncModalTrackSelection(allAlreadyOwned = false) {
   const container = document.querySelector("#confirmTracks");
+  if (!container) return;
   const choices = [...container.querySelectorAll(".track-choice:not(:disabled)")];
   const selected = choices.filter((c) => c.checked);
   confirmTrackNumbers = selected.map((c) => Number(c.value));
@@ -800,9 +998,19 @@ function syncModalTrackSelection(allAlreadyOwned = false) {
         ? "Già presente in libreria"
         : `${selected.length} selezionate`;
   }
-  acceptBtn.disabled = selected.length === 0;
-  acceptBtn.textContent =
-    choices.length === 0 && allAlreadyOwned ? "Già presente" : "Conferma download";
+  if (acceptBtn) {
+    if (choices.length === 0 && allAlreadyOwned) {
+      acceptBtn.disabled = true;
+      acceptBtn.textContent = "✓";
+      acceptBtn.classList.add("is-owned");
+      acceptBtn.setAttribute("aria-label", "Già presente in libreria");
+    } else {
+      acceptBtn.disabled = selected.length === 0;
+      acceptBtn.textContent = "+";
+      acceptBtn.classList.remove("is-owned");
+      acceptBtn.setAttribute("aria-label", "Conferma download");
+    }
+  }
 }
 
 /** ---------- Search Results & Tracklist Preview ---------- */
@@ -988,14 +1196,14 @@ function closeConfirmModal() {
     }
     confirmDialog.classList.remove("is-leaving");
     unlockBodyScroll();
-  }, 320);
+  }, 600);
 }
 
 /** Prepare the confirmation dialog using the exact candidate and track list. */
 function openConfirmation(row) {
   const panel = row.querySelector(".preview-panel");
   if (!panel) return;
-  confirmIsInteractiveAlbum = false;
+  confirmIsInteractiveAlbum = true;
   confirmCandidate = row.dataset.candidate;
   const preview = JSON.parse(panel.dataset.preview);
   confirmTrackNumbers = [...panel.querySelectorAll(".track-choice:checked")].map((choice) => Number(choice.value));
@@ -1003,16 +1211,24 @@ function openConfirmation(row) {
     showToast("Seleziona almeno una traccia.");
     return;
   }
-  const selectedTracks = preview.tracks.filter((track) => confirmTrackNumbers.includes(track.number));
-  const allSelected = confirmTrackNumbers.length === preview.available_count;
   const countLabel = confirmTrackNumbers.length === 1 ? "traccia" : "tracce";
-  document.querySelector("#confirmTitle").textContent = preview.kind === "album"
-    ? (allSelected ? `Scaricare tutto “${preview.title}”?` : `Scaricare ${confirmTrackNumbers.length} ${countLabel}?`)
-    : `Scaricare “${preview.title}”?`;
-  document.querySelector("#confirmSubtitle").textContent = `${preview.artist}${preview.album ? ` · ${preview.album}` : ""} · ${confirmTrackNumbers.length} ${countLabel} selezionate`;
-  document.querySelector("#confirmTracks").innerHTML = `${collectionArtworkMarkup(preview, true)}${trackListMarkup(selectedTracks)}`;
-  document.querySelector("#acceptDownload").disabled = false;
+  const artUrl = preview.artwork_url || "";
+  confirmDialog.style.setProperty("--sheet-bg", "#1c1c1e");
+  renderConfirmSheet({
+    title: preview.title,
+    artist: preview.artist,
+    meta: `${preview.album ? `${preview.album} · ` : ""}${confirmTrackNumbers.length} ${countLabel} selezionate`,
+    artworkUrl: artUrl,
+    tracks: preview.tracks,
+    selectedNumbers: confirmTrackNumbers,
+    allAlreadyOwned: Boolean(preview.already_downloaded),
+  });
   openConfirmModal();
+  extractArtworkColor(artUrl).then((color) => {
+    if (confirmCandidate === row.dataset.candidate) {
+      confirmDialog.style.setProperty("--sheet-bg", color);
+    }
+  });
   syncPlayButtonsUI();
 }
 
@@ -1024,8 +1240,10 @@ async function startDownload() {
     return;
   }
   const button = document.querySelector("#acceptDownload");
-  button.disabled = true;
-  button.textContent = "Avvio...";
+  if (button) {
+    button.disabled = true;
+    button.textContent = "…";
+  }
   try {
     const result = await request(`/api/candidates/${confirmCandidate}/download`, {
       method: "POST",
@@ -1039,8 +1257,10 @@ async function startDownload() {
   } catch (error) {
     showToast(error.message);
   } finally {
-    button.disabled = false;
-    button.textContent = "Conferma download";
+    if (button) {
+      button.disabled = false;
+      button.textContent = "+";
+    }
   }
 }
 
@@ -1236,15 +1456,52 @@ function bindEvents() {
   document.querySelector("#topbarPrepareBtn").addEventListener("click", prepareAccess);
   document.querySelector("#bannerPrepareBtn").addEventListener("click", prepareAccess);
 
-  document.querySelector("#rejectDownload").addEventListener("click", closeConfirmModal);
-  document.querySelector("#acceptDownload").addEventListener("click", startDownload);
   confirmDialog.addEventListener("cancel", (event) => {
     event.preventDefault();
     closeConfirmModal();
   });
   confirmDialog.addEventListener("click", (event) => {
-    if (event.target === confirmDialog) {
+    if (event.target === confirmDialog || event.target.closest("#rejectDownload")) {
       closeConfirmModal();
+      return;
+    }
+    if (event.target.closest("#acceptDownload")) {
+      startDownload();
+      return;
+    }
+    const heroPlayBtn = event.target.closest("#sheetHeroPlay");
+    if (heroPlayBtn) {
+      toggleAudioPreview({
+        key: `sheet:${heroPlayBtn.dataset.title}:${heroPlayBtn.dataset.artist}`,
+        title: heroPlayBtn.dataset.title,
+        artist: heroPlayBtn.dataset.artist,
+        artwork_url: heroPlayBtn.dataset.artwork,
+        preview_url: heroPlayBtn.dataset.previewUrl,
+      });
+      return;
+    }
+    const playBtn = event.target.closest(".track-mini-play");
+    if (playBtn) {
+      event.preventDefault();
+      event.stopPropagation();
+      toggleAudioPreview({
+        key: playBtn.dataset.previewKey,
+        title: playBtn.dataset.title,
+        artist: playBtn.dataset.artist,
+        artwork_url: playBtn.dataset.artwork,
+        preview_url: playBtn.dataset.previewUrl,
+      });
+    }
+  });
+  confirmDialog.addEventListener("change", (event) => {
+    if (!confirmIsInteractiveAlbum) return;
+    if (event.target.matches(".modal-select-all")) {
+      confirmDialog.querySelectorAll(".track-choice:not(:disabled)").forEach((c) => {
+        c.checked = event.target.checked;
+      });
+    }
+    if (event.target.matches(".modal-select-all, .track-choice")) {
+      syncModalTrackSelection(confirmDialog.dataset.allOwned === "true");
     }
   });
   confirmDialog.addEventListener("close", () => {
@@ -1303,31 +1560,98 @@ function bindEvents() {
   });
 
   // Interactive touch drag on artist carousel following the finger in real time
+  const CAROUSEL_STEP_WIDTH = 188;
+  const CAROUSEL_SNAP_MS = 220;
   let touchStartX = null;
   let touchStartY = null;
   let touchDeltaX = 0;
   let isDraggingCarousel = false;
+  let isSnapAnimating = false;
+
+  const getCardStyleForOffset = (offset) => {
+    const absOffset = Math.abs(offset);
+    let translateX;
+    if (absOffset <= 1) {
+      translateX = offset * CAROUSEL_STEP_WIDTH;
+    } else {
+      translateX = Math.sign(offset) * (CAROUSEL_STEP_WIDTH + (absOffset - 1) * (330 - CAROUSEL_STEP_WIDTH));
+    }
+    const scale = absOffset <= 1
+      ? 1 - absOffset * 0.22
+      : Math.max(0.62, 0.78 - (absOffset - 1) * 0.16);
+    const opacity = absOffset <= 1
+      ? 1 - absOffset * 0.36
+      : Math.max(0, 0.64 * (1 - (absOffset - 1)));
+    const zIndex = absOffset < 0.5 ? 4 : absOffset < 1.5 ? 2 : 1;
+    return {
+      transform: `translate3d(${translateX.toFixed(2)}px, 0, 0) scale(${scale.toFixed(4)})`,
+      opacity: opacity.toFixed(3),
+      zIndex: String(zIndex),
+    };
+  };
+
+  const applyCarouselProgress = (progress) => {
+    artistStageEl.querySelectorAll(".artist-card").forEach((card) => {
+      const slotOffset = Number(card.dataset.slotOffset || 0);
+      const style = getCardStyleForOffset(slotOffset + progress);
+      card.style.transform = style.transform;
+      card.style.opacity = style.opacity;
+      card.style.zIndex = style.zIndex;
+    });
+  };
+
+  const clearCarouselInlineStyles = () => {
+    artistStageEl.querySelectorAll(".artist-card").forEach((card) => {
+      card.style.transform = "";
+      card.style.opacity = "";
+      card.style.zIndex = "";
+    });
+  };
 
   const finishCarouselDrag = () => {
     if (touchStartX === null) return;
-    artistStageEl.classList.remove("is-dragging");
-    artistStageEl.style.transform = "translate3d(0, 0, 0)";
-    if (isDraggingCarousel && Math.abs(touchDeltaX) > 45) {
+    touchStartX = null;
+    touchStartY = null;
+    if (!isDraggingCarousel) {
+      scheduleResumeArtistCarousel(4000);
+      return;
+    }
+    isDraggingCarousel = false;
+    const progress = Math.max(-1, Math.min(1, touchDeltaX / CAROUSEL_STEP_WIDTH));
+    let targetProgress = 0;
+    if (progress > 0.24 || touchDeltaX > 45) {
+      targetProgress = 1;
+    } else if (progress < -0.24 || touchDeltaX < -45) {
+      targetProgress = -1;
+    }
+    touchDeltaX = 0;
+
+    if (targetProgress !== 0) {
       suppressCarouselClick = true;
       setTimeout(() => {
         suppressCarouselClick = false;
-      }, 250);
-      selectArtist(touchDeltaX > 0 ? activeArtistIndex - 1 : activeArtistIndex + 1);
+      }, CAROUSEL_SNAP_MS + 40);
     }
-    touchStartX = null;
-    touchStartY = null;
-    touchDeltaX = 0;
-    isDraggingCarousel = false;
-    scheduleResumeArtistCarousel(4000);
+
+    isSnapAnimating = true;
+    artistStageEl.classList.remove("is-dragging");
+    artistStageEl.classList.add("is-snapping");
+    applyCarouselProgress(targetProgress);
+
+    setTimeout(() => {
+      artistStageEl.classList.remove("is-snapping");
+      isSnapAnimating = false;
+      if (targetProgress !== 0) {
+        selectArtist(targetProgress > 0 ? activeArtistIndex - 1 : activeArtistIndex + 1);
+      } else {
+        clearCarouselInlineStyles();
+      }
+      scheduleResumeArtistCarousel(4000);
+    }, CAROUSEL_SNAP_MS);
   };
 
   artistStageEl.addEventListener("touchstart", (event) => {
-    if (event.touches.length !== 1) return;
+    if (event.touches.length !== 1 || isSnapAnimating) return;
     pauseArtistCarousel();
     touchStartX = event.touches[0].clientX;
     touchStartY = event.touches[0].clientY;
@@ -1352,8 +1676,9 @@ function bindEvents() {
       }
     }
     if (event.cancelable) event.preventDefault();
-    touchDeltaX = Math.max(-220, Math.min(220, dx));
-    artistStageEl.style.transform = `translate3d(${touchDeltaX}px, 0, 0)`;
+    touchDeltaX = dx;
+    const progress = Math.max(-1, Math.min(1, touchDeltaX / CAROUSEL_STEP_WIDTH));
+    applyCarouselProgress(progress);
   }, { passive: false });
 
   artistStageEl.addEventListener("touchend", finishCarouselDrag, { passive: true });
@@ -1472,35 +1797,6 @@ function bindEvents() {
       });
     }
     if (event.target.matches(".select-all, .track-choice")) updateTrackSelection(row);
-  });
-
-  // Modal tracklist click & change delegation (audio preview + selection)
-  const confirmTracksEl = document.querySelector("#confirmTracks");
-  confirmTracksEl.addEventListener("click", (event) => {
-    const playBtn = event.target.closest(".track-mini-play");
-    if (playBtn) {
-      event.preventDefault();
-      event.stopPropagation();
-      toggleAudioPreview({
-        key: playBtn.dataset.previewKey,
-        title: playBtn.dataset.title,
-        artist: playBtn.dataset.artist,
-        artwork_url: playBtn.dataset.artwork,
-        preview_url: playBtn.dataset.previewUrl,
-      });
-    }
-  });
-
-  confirmTracksEl.addEventListener("change", (event) => {
-    if (!confirmIsInteractiveAlbum) return;
-    if (event.target.matches(".modal-select-all")) {
-      confirmTracksEl.querySelectorAll(".track-choice:not(:disabled)").forEach((c) => {
-        c.checked = event.target.checked;
-      });
-    }
-    if (event.target.matches(".modal-select-all, .track-choice")) {
-      syncModalTrackSelection();
-    }
   });
 
   // Mini-player controls & audio element listeners
