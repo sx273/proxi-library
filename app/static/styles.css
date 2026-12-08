@@ -156,8 +156,16 @@ button {
   filter: blur(24px);
   opacity: 0;
   transform: scale(1.04);
-  transition: 0.7s cubic-bezier(0.22, 1, 0.36, 1);
+  will-change: opacity, filter, transform;
+  transition:
+    opacity 1.3s cubic-bezier(0.22, 1, 0.36, 1),
+    filter 1.3s cubic-bezier(0.22, 1, 0.36, 1),
+    transform 1.3s cubic-bezier(0.22, 1, 0.36, 1);
   pointer-events: none;
+}
+
+.splash-overlay.is-leaving.is-leaving-fast {
+  transition-duration: 0.3s;
 }
 
 @keyframes splashNoteSequence {
@@ -205,8 +213,8 @@ button {
 
 .glass-card {
   background: var(--glass-bg);
-  backdrop-filter: blur(28px) saturate(180%);
-  -webkit-backdrop-filter: blur(28px) saturate(180%);
+  backdrop-filter: blur(16px) saturate(160%);
+  -webkit-backdrop-filter: blur(16px) saturate(160%);
   border: 1px solid var(--glass-border);
   box-shadow: var(--glass-shadow);
   border-radius: 22px;
@@ -214,8 +222,8 @@ button {
 
 .glass-pill {
   background: var(--glass-bg);
-  backdrop-filter: blur(28px) saturate(180%);
-  -webkit-backdrop-filter: blur(28px) saturate(180%);
+  backdrop-filter: blur(14px) saturate(160%);
+  -webkit-backdrop-filter: blur(14px) saturate(160%);
   border: 1px solid var(--glass-border);
   box-shadow: var(--glass-shadow);
   border-radius: 999px;
@@ -243,8 +251,8 @@ button {
   text-decoration: none;
   color: var(--ink);
   background: var(--glass-bg);
-  backdrop-filter: blur(28px) saturate(180%);
-  -webkit-backdrop-filter: blur(28px) saturate(180%);
+  backdrop-filter: blur(14px) saturate(160%);
+  -webkit-backdrop-filter: blur(14px) saturate(160%);
   border: 1px solid var(--glass-border);
   box-shadow: var(--glass-shadow);
   border-radius: 999px;
@@ -285,6 +293,31 @@ button {
   font-size: 12px;
   font-weight: 600;
   color: var(--muted);
+  transition: background 0.2s ease, border-color 0.2s ease, color 0.2s ease;
+}
+
+.access-indicator.pending,
+.access-indicator.error {
+  color: #d97706;
+  background: rgba(255, 159, 10, 0.14);
+  border-color: rgba(255, 159, 10, 0.42);
+}
+
+.access-indicator.ready {
+  color: #1f9d4c;
+  background: rgba(48, 209, 88, 0.14);
+  border-color: rgba(48, 209, 88, 0.42);
+}
+
+@media (prefers-color-scheme: dark) {
+  .access-indicator.pending,
+  .access-indicator.error {
+    color: #ffb340;
+  }
+
+  .access-indicator.ready {
+    color: #30d158;
+  }
 }
 
 .status-dot {
@@ -301,8 +334,8 @@ button {
 }
 
 .access-indicator.error .status-dot {
-  background: var(--accent);
-  box-shadow: 0 0 0 3px rgba(250, 36, 60, 0.2);
+  background: #ff9f0a;
+  box-shadow: 0 0 0 3px rgba(255, 159, 10, 0.22);
 }
 
 .action-pill {
@@ -783,12 +816,38 @@ p {
   flex-direction: column;
   padding: 10px;
   border-radius: 18px;
-  background: var(--glass-bg);
-  backdrop-filter: blur(28px) saturate(180%);
-  -webkit-backdrop-filter: blur(28px) saturate(180%);
+  background: var(--surface-subtle);
   border: 1px solid var(--glass-border);
   box-shadow: var(--glass-shadow);
   transition: transform 0.2s ease;
+}
+
+@keyframes storeCardReveal {
+  0% {
+    opacity: 0;
+    transform: translateY(10px) scale(0.96);
+    filter: blur(8px);
+  }
+  99% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+    filter: blur(0px);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+    filter: none;
+  }
+}
+
+body.splash-active .store-card {
+  opacity: 0;
+  transform: translateY(10px) scale(0.96);
+}
+
+body.cards-reveal-ready .store-card {
+  animation: storeCardReveal 0.48s cubic-bezier(0.22, 1, 0.36, 1) both;
+  animation-delay: calc(var(--card-i, 0) * 60ms);
 }
 
 .store-card:hover {
@@ -817,8 +876,7 @@ p {
   top: 8px;
   padding: 3px 8px;
   border-radius: 999px;
-  background: rgba(0, 0, 0, 0.58);
-  backdrop-filter: blur(12px);
+  background: rgba(0, 0, 0, 0.72);
   color: #ffffff;
   font-size: 10px;
   font-weight: 700;
@@ -834,8 +892,7 @@ p {
   height: 30px;
   border: 0;
   border-radius: 50%;
-  background: rgba(0, 0, 0, 0.62);
-  backdrop-filter: blur(12px);
+  background: rgba(0, 0, 0, 0.74);
   color: #ffffff;
   display: grid;
   place-items: center;
@@ -1723,8 +1780,8 @@ p {
   transform: translateY(0);
 }
 
-/* ---------- Responsive (Mobile 2x3 Grid & Compact Carousel) ---------- */
-@media (max-width: 720px) {
+/* ---------- Responsive (Mobile 3x2 Grid & Compact Carousel) ---------- */
+@media (max-width: 768px) {
   .topbar {
     padding: 12px 16px;
   }
@@ -1760,13 +1817,65 @@ p {
     transform: translateX(146px) scale(0.78);
   }
 
-  .recommended-page {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 10px;
+  .recommended-page,
+  .latest-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    grid-template-rows: repeat(2, auto);
+    gap: 8px;
   }
 
-  .latest-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
+  .recommended-page > .store-card:nth-child(n + 7),
+  .latest-grid > .store-card:nth-child(n + 7) {
+    display: none;
+  }
+
+  .store-card {
+    padding: 6px;
+    border-radius: 14px;
+  }
+
+  .store-card-media,
+  .store-card-media .artwork-frame {
+    border-radius: 10px;
+  }
+
+  .store-card-kind {
+    left: 5px;
+    top: 5px;
+    padding: 2px 6px;
+    font-size: 9px;
+  }
+
+  .card-quick-add {
+    right: 5px;
+    top: 5px;
+    width: 24px;
+    height: 24px;
+    font-size: 15px;
+  }
+
+  .card-play-btn {
+    right: 5px;
+    bottom: 5px;
+    width: 28px;
+    height: 28px;
+  }
+
+  .card-play-btn svg {
+    width: 12px;
+    height: 12px;
+  }
+
+  .store-card-body {
+    padding: 6px 2px 2px;
+  }
+
+  .store-card-title {
+    font-size: 11px;
+  }
+
+  .store-card-artist {
+    font-size: 10px;
   }
 
   .access-indicator {

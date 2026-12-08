@@ -149,7 +149,7 @@ async def _startup_checks() -> None:
         logger.warning("⚠  Settings                 : %s", exc)
 
     logger.info("-" * 56)
-    logger.info("  Dashboard available at http://0.0.0.0:6067")
+    logger.info("  Dashboard available at http://0.0.0.0:%s", os.environ.get("PORT", "6067"))
     logger.info("=" * 56)
 
 _candidates: dict[str, dict[str, Any]] = {}
@@ -1267,22 +1267,45 @@ async def _run_access_prepare() -> None:
             _mark_profile_cleanly_exited()
 
 
-@app.get("/api/access")
-async def access_status() -> dict[str, Any]:
-    """Report whether lucidadl has a saved browser session and live prepare state."""
+async def _build_session_status() -> dict[str, Any]:
+    """Verify lucidadl session/cookie files in LUCIDADL_HOME and return live prepare state."""
+    lucidadl_home = Path(os.environ.get("LUCIDADL_HOME", "/data/lucidadl"))
+    clearance_path = Path(paths.CLEARANCE_PATH)
+    session_exists = False
+    try:
+        session_exists = clearance_path.is_file() and clearance_path.stat().st_size > 0
+    except OSError:
+        session_exists = False
+
     _clearance, user_agent = load_clearance()
-    ready = bool(user_agent)
+    ready = bool(user_agent) and session_exists
     if ready and not _access_state["running"]:
         if not await _has_internet():
             _invalidate_clearance()
             ready = False
+            session_exists = False
     return {
         "ready": ready,
+        "valid": ready,
+        "session_exists": session_exists,
         "running": _access_state["running"],
         "vnc_ready": _access_state["vnc_ready"],
         "status": _access_state["status"],
         "message": _access_state["message"],
+        "lucidadl_home": str(lucidadl_home),
     }
+
+
+@app.get("/api/session-status")
+async def session_status() -> dict[str, Any]:
+    """Verify whether lucidadl session/cookie files exist and are valid."""
+    return await _build_session_status()
+
+
+@app.get("/api/access")
+async def access_status() -> dict[str, Any]:
+    """Report whether lucidadl has a saved browser session and live prepare state."""
+    return await _build_session_status()
 
 
 @app.get("/api/artwork")

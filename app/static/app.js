@@ -43,7 +43,11 @@ const PAUSE_ICON_SVG = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7.
 /** Initialize the Apple Music style animated splash screen with click-to-skip. */
 function initSplash() {
   const overlay = document.querySelector("#splashOverlay");
-  if (!overlay) return;
+  if (!overlay) {
+    document.body.classList.add("cards-reveal-ready");
+    return;
+  }
+  document.body.classList.add("splash-active");
   const note = overlay.querySelector(".splash-note");
   const wordmark = overlay.querySelector(".splash-wordmark");
 
@@ -56,18 +60,36 @@ function initSplash() {
 
   let finished = false;
   let leaveTimer = null;
+  let revealTimer = null;
   let hideTimer = null;
+
+  const enableCardsReveal = () => {
+    document.body.classList.remove("splash-active");
+    document.body.classList.add("cards-reveal-ready");
+  };
 
   const dismiss = (immediate = false) => {
     if (finished) return;
     finished = true;
     clearTimeout(leaveTimer);
+    clearTimeout(revealTimer);
     clearTimeout(hideTimer);
+    if (immediate) {
+      overlay.classList.add("is-leaving", "is-leaving-fast");
+      enableCardsReveal();
+      setTimeout(() => {
+        overlay.hidden = true;
+        overlay.remove();
+      }, 320);
+      return;
+    }
     overlay.classList.add("is-leaving");
+    // Trigger card cascade during the final phase of the 1.3s splash blur-out.
+    revealTimer = setTimeout(enableCardsReveal, 920);
     setTimeout(() => {
       overlay.hidden = true;
       overlay.remove();
-    }, immediate ? 260 : 720);
+    }, 1360);
   };
 
   if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
@@ -77,11 +99,12 @@ function initSplash() {
 
   leaveTimer = setTimeout(() => dismiss(false), 2500);
   hideTimer = setTimeout(() => {
+    enableCardsReveal();
     if (!overlay.hidden) {
       overlay.hidden = true;
       overlay.remove();
     }
-  }, 3300);
+  }, 3950);
 
   overlay.addEventListener("click", () => dismiss(true));
   overlay.addEventListener("keydown", (event) => {
@@ -180,7 +203,32 @@ async function switchSource(service) {
   }
 }
 
-/** Update topbar, banner, and modal controls from /api/access state. */
+/** Build a dynamic noVNC URL matching the active host, port, and protocol. */
+function buildRemoteBrowserUrl() {
+  const isHttps = window.location.protocol === "https:";
+  const port = window.location.port || (isHttps ? "443" : "80");
+  const params = new URLSearchParams({
+    host: window.location.hostname,
+    port,
+    encrypt: isHttps ? "1" : "0",
+    autoconnect: "true",
+    resize: "scale",
+    path: "vnc/websockify",
+  });
+  return `/vnc/vnc.html?${params.toString()}`;
+}
+
+/** Keep all remote browser buttons pointed at the active host and port. */
+function syncRemoteBrowserLinks() {
+  const url = buildRemoteBrowserUrl();
+  document
+    .querySelectorAll("#topbarRemoteLink, #bannerRemoteLink, #openRemoteBrowser")
+    .forEach((link) => {
+      link.setAttribute("href", url);
+    });
+}
+
+/** Update topbar, banner, and modal controls from /api/session-status state. */
 function applyAccessState(status) {
   const indicator = document.querySelector("#accessIndicator");
   const label = document.querySelector("#accessLabel");
@@ -191,13 +239,15 @@ function applyAccessState(status) {
   const bannerPrepareBtn = document.querySelector("#bannerPrepareBtn");
   const bannerRemoteLink = document.querySelector("#bannerRemoteLink");
 
-  indicator.classList.toggle("ready", Boolean(status.ready));
-  indicator.classList.toggle("error", !status.ready && status.status === "error");
+  const isReady = Boolean(status.ready);
+  indicator.classList.toggle("ready", isReady);
+  indicator.classList.toggle("pending", !isReady);
+  indicator.classList.toggle("error", !isReady && status.status === "error");
 
   if (status.running) {
     label.textContent = "Preparazione...";
   } else {
-    label.textContent = status.ready ? "Sessione pronta" : "Sessione da preparare";
+    label.textContent = isReady ? "Sessione pronta" : "Preparazione richiesta";
   }
 
   topbarPrepareBtn.hidden = Boolean(status.ready || status.running);
@@ -230,7 +280,7 @@ async function loadAccessStatus() {
     return;
   }
   try {
-    const status = await request("/api/access");
+    const status = await request("/api/session-status");
     applyAccessState(status);
   } catch {
     applyAccessState({
@@ -456,7 +506,7 @@ async function loadArtistReleases(artistName) {
       return;
     }
     items.forEach((item) => storeItemMap.set(item.id, item));
-    grid.innerHTML = items.map((item) => storeCardMarkup(item)).join("");
+    grid.innerHTML = items.map((item, idx) => storeCardMarkup(item, idx % 6)).join("");
     syncPlayButtonsUI();
   } catch (error) {
     grid.innerHTML = `<p class="empty-state">${escapeHtml(error.message)}</p>`;
@@ -464,14 +514,14 @@ async function loadArtistReleases(artistName) {
 }
 
 /** ---------- Store Cards, Consigliati per te (3x6) & Brani casuali ---------- */
-function storeCardMarkup(item) {
+function storeCardMarkup(item, index = 0) {
   const isTrack = item.kind === "track";
   const badge = isTrack ? "Brano" : "Album";
   const previewKey = `store:${item.id}`;
   const playBtn = isTrack
     ? `<button class="card-play-btn" type="button" data-action="play" data-item-id="${escapeHtml(item.id)}" data-preview-key="${escapeHtml(previewKey)}" aria-label="Anteprima ${escapeHtml(item.title)}">${PLAY_ICON_SVG}</button>`
     : "";
-  return `<article class="store-card" data-item-id="${escapeHtml(item.id)}">
+  return `<article class="store-card" data-item-id="${escapeHtml(item.id)}" style="--card-i:${index}">
     <div class="store-card-media" data-action="inspect" data-item-id="${escapeHtml(item.id)}">
       ${artworkMarkup(item.artwork_url, item.title)}
       <span class="store-card-kind">${badge}</span>
@@ -501,7 +551,7 @@ function renderRecommended(items) {
   pagesEl.innerHTML = pages
     .map(
       (chunk) =>
-        `<div class="recommended-page">${chunk.map((item) => storeCardMarkup(item)).join("")}</div>`
+        `<div class="recommended-page">${chunk.map((item, idx) => storeCardMarkup(item, idx)).join("")}</div>`
     )
     .join("");
 
@@ -592,7 +642,7 @@ async function loadStoreDiscover({ refresh = false } = {}) {
       payload.active_artist || storeArtists[activeArtistIndex]?.name || "Artista";
     if (latest.length) {
       latest.forEach((item) => storeItemMap.set(item.id, item));
-      latestGrid.innerHTML = latest.map((item) => storeCardMarkup(item)).join("");
+      latestGrid.innerHTML = latest.map((item, idx) => storeCardMarkup(item, idx % 6)).join("");
     } else {
       latestGrid.innerHTML = '<p class="empty-state">Nessuna uscita recente trovata su questa sorgente.</p>';
     }
@@ -1013,11 +1063,11 @@ function renderPrepareState(state) {
   }
 }
 
-/** Poll /api/access while Chromium + noVNC preparation is running. */
+/** Poll /api/session-status while Chromium + noVNC preparation is running. */
 async function syncPrepareStatus() {
   clearTimeout(accessPollTimer);
   try {
-    const state = await request("/api/access");
+    const state = await request("/api/session-status");
     applyAccessState(state);
     if (state.running) {
       accessPollTimer = setTimeout(syncPrepareStatus, 1200);
@@ -1314,6 +1364,7 @@ function bindEvents() {
 /** Initialize dashboard data and Store discovery. */
 async function initialize() {
   initSplash();
+  syncRemoteBrowserLinks();
   bindEvents();
   window.addEventListener("online", loadAccessStatus);
   window.addEventListener("offline", loadAccessStatus);
