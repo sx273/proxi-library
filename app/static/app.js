@@ -560,13 +560,17 @@ async function selectArtist(index, { fetchReleases = true } = {}) {
 
 function pauseArtistCarousel() {
   artistUserPaused = true;
+  clearInterval(artistAutoTimer);
+  artistAutoTimer = null;
   clearTimeout(artistResumeTimer);
+  artistResumeTimer = null;
 }
 
 function scheduleResumeArtistCarousel(delayMs = 3200) {
   clearTimeout(artistResumeTimer);
   artistResumeTimer = setTimeout(() => {
     artistUserPaused = false;
+    startArtistAutoAdvance();
   }, delayMs);
 }
 
@@ -1560,21 +1564,30 @@ function bindEvents() {
   });
 
   // Interactive touch drag on artist carousel following the finger in real time
-  const CAROUSEL_STEP_WIDTH = 188;
   const CAROUSEL_SNAP_MS = 220;
+  const getCarouselStepWidth = () => (window.innerWidth <= 768 ? 146 : 188);
+  const getCarouselFarWidth = () => (window.innerWidth <= 768 ? 270 : 330);
   let touchStartX = null;
   let touchStartY = null;
+  let touchStartTime = 0;
+  let lastTouchX = 0;
+  let lastTouchTime = 0;
+  let touchVelocity = 0;
   let touchDeltaX = 0;
+  let touchProgress = 0;
   let isDraggingCarousel = false;
   let isSnapAnimating = false;
+  let snapFinishTimer = null;
 
   const getCardStyleForOffset = (offset) => {
+    const stepW = getCarouselStepWidth();
+    const farW = getCarouselFarWidth();
     const absOffset = Math.abs(offset);
     let translateX;
     if (absOffset <= 1) {
-      translateX = offset * CAROUSEL_STEP_WIDTH;
+      translateX = offset * stepW;
     } else {
-      translateX = Math.sign(offset) * (CAROUSEL_STEP_WIDTH + (absOffset - 1) * (330 - CAROUSEL_STEP_WIDTH));
+      translateX = Math.sign(offset) * (stepW + (absOffset - 1) * (farW - stepW));
     }
     const scale = absOffset <= 1
       ? 1 - absOffset * 0.22
@@ -1610,21 +1623,29 @@ function bindEvents() {
 
   const finishCarouselDrag = () => {
     if (touchStartX === null) return;
+    const totalDt = Math.max(1, performance.now() - touchStartTime);
+    const finalVelocity = touchVelocity !== 0 ? touchVelocity : touchDeltaX / totalDt;
+    const finalDeltaX = touchDeltaX;
+    const finalProgress = touchProgress;
     touchStartX = null;
     touchStartY = null;
+    touchDeltaX = 0;
+    touchProgress = 0;
+    touchVelocity = 0;
+
     if (!isDraggingCarousel) {
       scheduleResumeArtistCarousel(4000);
       return;
     }
     isDraggingCarousel = false;
-    const progress = Math.max(-1, Math.min(1, touchDeltaX / CAROUSEL_STEP_WIDTH));
+
+    const isFastFlick = Math.abs(finalVelocity) > 0.25 && Math.abs(finalDeltaX) > 12;
     let targetProgress = 0;
-    if (progress > 0.24 || touchDeltaX > 45) {
-      targetProgress = 1;
-    } else if (progress < -0.24 || touchDeltaX < -45) {
-      targetProgress = -1;
+    if (finalProgress < -0.18 || (isFastFlick && finalVelocity < 0)) {
+      targetProgress = -1; // Drag left -> next artist (+1)
+    } else if (finalProgress > 0.18 || (isFastFlick && finalVelocity > 0)) {
+      targetProgress = 1; // Drag right -> previous artist (-1)
     }
-    touchDeltaX = 0;
 
     if (targetProgress !== 0) {
       suppressCarouselClick = true;
@@ -1638,11 +1659,20 @@ function bindEvents() {
     artistStageEl.classList.add("is-snapping");
     applyCarouselProgress(targetProgress);
 
-    setTimeout(() => {
+    clearTimeout(snapFinishTimer);
+    snapFinishTimer = setTimeout(() => {
       artistStageEl.classList.remove("is-snapping");
       isSnapAnimating = false;
-      if (targetProgress !== 0) {
-        selectArtist(targetProgress > 0 ? activeArtistIndex - 1 : activeArtistIndex + 1);
+      if (targetProgress !== 0 && storeArtists.length > 0) {
+        const total = storeArtists.length;
+        const step = targetProgress < 0 ? 1 : -1;
+        activeArtistIndex = ((activeArtistIndex + step) % total + total) % total;
+        renderArtistCarousel();
+        const nextArtist = storeArtists[activeArtistIndex];
+        if (nextArtist) {
+          document.querySelector("#latestArtistName").textContent = nextArtist.name;
+          loadArtistReleases(nextArtist.name);
+        }
       } else {
         clearCarouselInlineStyles();
       }
@@ -1651,18 +1681,26 @@ function bindEvents() {
   };
 
   artistStageEl.addEventListener("touchstart", (event) => {
-    if (event.touches.length !== 1 || isSnapAnimating) return;
     pauseArtistCarousel();
+    if (event.touches.length !== 1 || isSnapAnimating) return;
+    const now = performance.now();
     touchStartX = event.touches[0].clientX;
     touchStartY = event.touches[0].clientY;
+    touchStartTime = now;
+    lastTouchX = touchStartX;
+    lastTouchTime = now;
+    touchVelocity = 0;
     touchDeltaX = 0;
+    touchProgress = 0;
     isDraggingCarousel = false;
   }, { passive: true });
 
   artistStageEl.addEventListener("touchmove", (event) => {
     if (touchStartX === null || touchStartY === null || event.touches.length !== 1) return;
-    const dx = event.touches[0].clientX - touchStartX;
-    const dy = event.touches[0].clientY - touchStartY;
+    const currentX = event.touches[0].clientX;
+    const currentY = event.touches[0].clientY;
+    const dx = currentX - touchStartX;
+    const dy = currentY - touchStartY;
     if (!isDraggingCarousel) {
       if (Math.abs(dx) > 6 && Math.abs(dx) > Math.abs(dy)) {
         isDraggingCarousel = true;
@@ -1676,9 +1714,16 @@ function bindEvents() {
       }
     }
     if (event.cancelable) event.preventDefault();
+    const now = performance.now();
+    const dt = now - lastTouchTime;
+    if (dt > 0) {
+      touchVelocity = (currentX - lastTouchX) / dt;
+    }
+    lastTouchX = currentX;
+    lastTouchTime = now;
     touchDeltaX = dx;
-    const progress = Math.max(-1, Math.min(1, touchDeltaX / CAROUSEL_STEP_WIDTH));
-    applyCarouselProgress(progress);
+    touchProgress = Math.max(-1, Math.min(1, touchDeltaX / getCarouselStepWidth()));
+    applyCarouselProgress(touchProgress);
   }, { passive: false });
 
   artistStageEl.addEventListener("touchend", finishCarouselDrag, { passive: true });
@@ -1686,12 +1731,16 @@ function bindEvents() {
 
   [carouselEl, latestSectionEl].forEach((zone) => {
     zone.addEventListener("pointerenter", pauseArtistCarousel);
-    zone.addEventListener("pointerleave", () => scheduleResumeArtistCarousel(1800));
+    zone.addEventListener("pointerleave", () => {
+      if (!isDraggingCarousel && !isSnapAnimating) scheduleResumeArtistCarousel(1800);
+    });
     zone.addEventListener("touchstart", pauseArtistCarousel, { passive: true });
-    zone.addEventListener("touchend", () => scheduleResumeArtistCarousel(3800), { passive: true });
+    zone.addEventListener("touchend", () => {
+      if (!isDraggingCarousel && !isSnapAnimating) scheduleResumeArtistCarousel(3800);
+    }, { passive: true });
     zone.addEventListener("scroll", () => {
       pauseArtistCarousel();
-      scheduleResumeArtistCarousel(3500);
+      if (!isDraggingCarousel && !isSnapAnimating) scheduleResumeArtistCarousel(3500);
     }, { passive: true });
   });
 
