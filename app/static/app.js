@@ -1,3 +1,13 @@
+["gesturestart", "gesturechange", "gestureend"].forEach((eventName) => {
+  document.addEventListener(
+    eventName,
+    (e) => {
+      e.preventDefault();
+    },
+    { passive: false }
+  );
+});
+
 const searchForm = document.querySelector("#searchForm");
 const searchInput = document.querySelector("#searchInput");
 const searchButton = document.querySelector(".search-submit");

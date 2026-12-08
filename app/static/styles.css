@@ -66,6 +66,8 @@ body {
   background: linear-gradient(180deg, var(--bg) 0%, var(--bg-tint) 100%);
   color: var(--ink);
   overflow-x: hidden;
+  touch-action: manipulation;
+  overscroll-behavior-y: none;
 }
 
 button,
@@ -73,6 +75,12 @@ input,
 select {
   font: inherit;
   color: inherit;
+}
+
+input,
+select,
+textarea {
+  font-size: 16px !important;
 }
 
 button {
