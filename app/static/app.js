@@ -20,6 +20,9 @@ const miniClose = document.querySelector("#miniClose");
 let confirmCandidate = null;
 let confirmTrackNumbers = [];
 let confirmIsInteractiveAlbum = false;
+let confirmCloseTimer = null;
+let lockedScrollY = 0;
+let suppressCarouselClick = false;
 let toastTimer = null;
 let accessPollTimer = null;
 let currentSettings = { service: "amazon", music_folder: "" };
@@ -751,7 +754,7 @@ async function openStoreAlbumModal(item) {
   document.querySelector("#confirmSubtitle").textContent = `${item.artist} · Caricamento tracce da lucida.to...`;
   document.querySelector("#confirmTracks").innerHTML = '<p class="empty-state">Recupero tracce disponibili...</p>';
   document.querySelector("#acceptDownload").disabled = true;
-  confirmDialog.showModal();
+  openConfirmModal();
 
   try {
     const preview = await request(`/api/candidates/${item.id}/preview`, { method: "POST" });
@@ -948,6 +951,46 @@ async function previewCandidate(row) {
   }
 }
 
+function lockBodyScroll() {
+  if (document.body.classList.contains("modal-scroll-lock")) return;
+  lockedScrollY = window.scrollY || window.pageYOffset || 0;
+  document.body.style.top = `-${lockedScrollY}px`;
+  document.body.classList.add("modal-scroll-lock");
+}
+
+function unlockBodyScroll() {
+  if (!document.body.classList.contains("modal-scroll-lock")) return;
+  document.body.classList.remove("modal-scroll-lock");
+  document.body.style.top = "";
+  window.scrollTo(0, lockedScrollY);
+}
+
+function openConfirmModal() {
+  clearTimeout(confirmCloseTimer);
+  confirmDialog.classList.remove("is-leaving");
+  confirmDialog.classList.remove("is-entering");
+  lockBodyScroll();
+  if (!confirmDialog.open) {
+    confirmDialog.showModal();
+  }
+  void confirmDialog.offsetWidth;
+  confirmDialog.classList.add("is-entering");
+}
+
+function closeConfirmModal() {
+  if (!confirmDialog.open || confirmDialog.classList.contains("is-leaving")) return;
+  clearTimeout(confirmCloseTimer);
+  confirmDialog.classList.remove("is-entering");
+  confirmDialog.classList.add("is-leaving");
+  confirmCloseTimer = setTimeout(() => {
+    if (confirmDialog.open) {
+      confirmDialog.close();
+    }
+    confirmDialog.classList.remove("is-leaving");
+    unlockBodyScroll();
+  }, 320);
+}
+
 /** Prepare the confirmation dialog using the exact candidate and track list. */
 function openConfirmation(row) {
   const panel = row.querySelector(".preview-panel");
@@ -969,7 +1012,7 @@ function openConfirmation(row) {
   document.querySelector("#confirmSubtitle").textContent = `${preview.artist}${preview.album ? ` · ${preview.album}` : ""} · ${confirmTrackNumbers.length} ${countLabel} selezionate`;
   document.querySelector("#confirmTracks").innerHTML = `${collectionArtworkMarkup(preview, true)}${trackListMarkup(selectedTracks)}`;
   document.querySelector("#acceptDownload").disabled = false;
-  confirmDialog.showModal();
+  openConfirmModal();
   syncPlayButtonsUI();
 }
 
@@ -988,7 +1031,7 @@ async function startDownload() {
       method: "POST",
       body: JSON.stringify({ track_numbers: confirmTrackNumbers }),
     });
-    confirmDialog.close();
+    closeConfirmModal();
     activeJobs.add(result.id);
     document.querySelector("#activitySection").hidden = false;
     showToast("Download avviato sul server.");
@@ -1193,11 +1236,25 @@ function bindEvents() {
   document.querySelector("#topbarPrepareBtn").addEventListener("click", prepareAccess);
   document.querySelector("#bannerPrepareBtn").addEventListener("click", prepareAccess);
 
-  document.querySelector("#rejectDownload").addEventListener("click", () => confirmDialog.close());
+  document.querySelector("#rejectDownload").addEventListener("click", closeConfirmModal);
   document.querySelector("#acceptDownload").addEventListener("click", startDownload);
+  confirmDialog.addEventListener("cancel", (event) => {
+    event.preventDefault();
+    closeConfirmModal();
+  });
+  confirmDialog.addEventListener("click", (event) => {
+    if (event.target === confirmDialog) {
+      closeConfirmModal();
+    }
+  });
+  confirmDialog.addEventListener("close", () => {
+    confirmDialog.classList.remove("is-entering", "is-leaving");
+    unlockBodyScroll();
+  });
 
   // Artist carousel manual navigation + auto-advance pause on interaction
   const carouselEl = document.querySelector("#artistCarousel");
+  const artistStageEl = document.querySelector("#artistStage");
   const latestSectionEl = document.querySelector("#latestReleasesSection");
 
   document.querySelector("#artistPrev").addEventListener("click", () => {
@@ -1212,6 +1269,10 @@ function bindEvents() {
   });
 
   carouselEl.addEventListener("click", (event) => {
+    if (suppressCarouselClick) {
+      suppressCarouselClick = false;
+      return;
+    }
     const card = event.target.closest(".artist-card");
     if (!card) return;
     pauseArtistCarousel();
@@ -1241,23 +1302,62 @@ function bindEvents() {
     }
   });
 
-  // Touch/swipe support on artist carousel
+  // Interactive touch drag on artist carousel following the finger in real time
   let touchStartX = null;
-  carouselEl.addEventListener("touchstart", (event) => {
-    pauseArtistCarousel();
-    touchStartX = event.touches[0]?.clientX ?? null;
-  }, { passive: true });
-  carouselEl.addEventListener("touchend", (event) => {
-    const endX = event.changedTouches[0]?.clientX ?? null;
-    if (touchStartX !== null && endX !== null) {
-      const delta = endX - touchStartX;
-      if (Math.abs(delta) > 36) {
-        selectArtist(delta > 0 ? activeArtistIndex - 1 : activeArtistIndex + 1);
-      }
+  let touchStartY = null;
+  let touchDeltaX = 0;
+  let isDraggingCarousel = false;
+
+  const finishCarouselDrag = () => {
+    if (touchStartX === null) return;
+    artistStageEl.classList.remove("is-dragging");
+    artistStageEl.style.transform = "translate3d(0, 0, 0)";
+    if (isDraggingCarousel && Math.abs(touchDeltaX) > 45) {
+      suppressCarouselClick = true;
+      setTimeout(() => {
+        suppressCarouselClick = false;
+      }, 250);
+      selectArtist(touchDeltaX > 0 ? activeArtistIndex - 1 : activeArtistIndex + 1);
     }
     touchStartX = null;
+    touchStartY = null;
+    touchDeltaX = 0;
+    isDraggingCarousel = false;
     scheduleResumeArtistCarousel(4000);
+  };
+
+  artistStageEl.addEventListener("touchstart", (event) => {
+    if (event.touches.length !== 1) return;
+    pauseArtistCarousel();
+    touchStartX = event.touches[0].clientX;
+    touchStartY = event.touches[0].clientY;
+    touchDeltaX = 0;
+    isDraggingCarousel = false;
   }, { passive: true });
+
+  artistStageEl.addEventListener("touchmove", (event) => {
+    if (touchStartX === null || touchStartY === null || event.touches.length !== 1) return;
+    const dx = event.touches[0].clientX - touchStartX;
+    const dy = event.touches[0].clientY - touchStartY;
+    if (!isDraggingCarousel) {
+      if (Math.abs(dx) > 6 && Math.abs(dx) > Math.abs(dy)) {
+        isDraggingCarousel = true;
+        artistStageEl.classList.add("is-dragging");
+      } else if (Math.abs(dy) > 10) {
+        touchStartX = null;
+        touchStartY = null;
+        return;
+      } else {
+        return;
+      }
+    }
+    if (event.cancelable) event.preventDefault();
+    touchDeltaX = Math.max(-220, Math.min(220, dx));
+    artistStageEl.style.transform = `translate3d(${touchDeltaX}px, 0, 0)`;
+  }, { passive: false });
+
+  artistStageEl.addEventListener("touchend", finishCarouselDrag, { passive: true });
+  artistStageEl.addEventListener("touchcancel", finishCarouselDrag, { passive: true });
 
   [carouselEl, latestSectionEl].forEach((zone) => {
     zone.addEventListener("pointerenter", pauseArtistCarousel);

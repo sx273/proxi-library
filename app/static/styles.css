@@ -637,6 +637,13 @@ p {
   align-items: center;
   justify-content: center;
   overflow: hidden;
+  touch-action: pan-y;
+  transition: transform 0.35s cubic-bezier(0.22, 1, 0.36, 1);
+  will-change: transform;
+}
+
+.artist-stage.is-dragging {
+  transition: none !important;
 }
 
 .artist-card {
@@ -1617,11 +1624,57 @@ body.cards-reveal-ready .store-card {
   box-shadow: 0 28px 90px rgba(0, 0, 0, 0.35);
 }
 
+body.modal-scroll-lock {
+  overflow: hidden;
+  position: fixed;
+  width: 100%;
+  left: 0;
+  right: 0;
+}
+
+@keyframes modalBlurIn {
+  0% {
+    opacity: 0;
+    transform: scale(0.96);
+    filter: blur(10px);
+  }
+  99% {
+    opacity: 1;
+    transform: scale(1);
+    filter: blur(0px);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1);
+    filter: none;
+  }
+}
+
 .confirm-dialog[open] {
   display: flex;
   flex-direction: column;
   max-height: min(88dvh, 780px);
   overflow: hidden;
+}
+
+.confirm-dialog.is-entering {
+  animation: modalBlurIn 0.32s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.confirm-dialog.is-leaving {
+  opacity: 0;
+  transform: scale(0.96);
+  filter: blur(10px);
+  transition:
+    opacity 0.32s cubic-bezier(0.22, 1, 0.36, 1),
+    transform 0.32s cubic-bezier(0.22, 1, 0.36, 1),
+    filter 0.32s cubic-bezier(0.22, 1, 0.36, 1);
+  pointer-events: none;
+}
+
+.confirm-dialog.is-leaving::backdrop {
+  opacity: 0;
+  transition: opacity 0.32s ease;
 }
 
 .settings-dialog::backdrop,
