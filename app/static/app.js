@@ -6,11 +6,91 @@ const resultList = document.querySelector("#resultList");
 const settingsDialog = document.querySelector("#settingsDialog");
 const confirmDialog = document.querySelector("#confirmDialog");
 const toast = document.querySelector("#toast");
+
+const previewAudio = document.querySelector("#previewAudio");
+const miniPlayer = document.querySelector("#miniPlayer");
+const miniPlayerArt = document.querySelector("#miniPlayerArt");
+const miniPlayerTitle = document.querySelector("#miniPlayerTitle");
+const miniPlayerArtist = document.querySelector("#miniPlayerArtist");
+const miniProgressBar = document.querySelector("#miniProgressBar");
+const miniPlayerTime = document.querySelector("#miniPlayerTime");
+const miniPlayPause = document.querySelector("#miniPlayPause");
+const miniClose = document.querySelector("#miniClose");
+
 let confirmCandidate = null;
 let confirmTrackNumbers = [];
+let confirmIsInteractiveAlbum = false;
 let toastTimer = null;
 let accessPollTimer = null;
+let currentSettings = { service: "amazon", music_folder: "" };
 const activeJobs = new Set();
+
+// Store state
+let storeMode = "taste";
+let storeArtists = [];
+let activeArtistIndex = 0;
+let artistAutoTimer = null;
+let artistResumeTimer = null;
+let artistUserPaused = false;
+const storeItemMap = new Map();
+
+// Audio preview state
+let currentPreview = null; // { key, title, artist, artwork_url, preview_url, retried }
+
+const PLAY_ICON_SVG = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5.5v13l10.5-6.5z"/></svg>';
+const PAUSE_ICON_SVG = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7.5 5.5h3.5v13H7.5zM13.5 5.5H17v13h-3.5z"/></svg>';
+
+/** Initialize the Apple Music style animated splash screen with click-to-skip. */
+function initSplash() {
+  const overlay = document.querySelector("#splashOverlay");
+  if (!overlay) return;
+  const note = overlay.querySelector(".splash-note");
+  const wordmark = overlay.querySelector(".splash-wordmark");
+
+  if (note && wordmark) {
+    const offset = Math.round(wordmark.getBoundingClientRect().width / 2 + 7);
+    if (offset > 20) {
+      note.style.setProperty("--note-offset", `${offset}px`);
+    }
+  }
+
+  let finished = false;
+  let leaveTimer = null;
+  let hideTimer = null;
+
+  const dismiss = (immediate = false) => {
+    if (finished) return;
+    finished = true;
+    clearTimeout(leaveTimer);
+    clearTimeout(hideTimer);
+    overlay.classList.add("is-leaving");
+    setTimeout(() => {
+      overlay.hidden = true;
+      overlay.remove();
+    }, immediate ? 260 : 720);
+  };
+
+  if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+    dismiss(true);
+    return;
+  }
+
+  leaveTimer = setTimeout(() => dismiss(false), 2500);
+  hideTimer = setTimeout(() => {
+    if (!overlay.hidden) {
+      overlay.hidden = true;
+      overlay.remove();
+    }
+  }, 3300);
+
+  overlay.addEventListener("click", () => dismiss(true));
+  overlay.addEventListener("keydown", (event) => {
+    if (event.key === "Enter" || event.key === " " || event.key === "Escape") {
+      event.preventDefault();
+      dismiss(true);
+    }
+  });
+}
 
 /** Send a JSON request and turn API errors into readable messages. */
 async function request(path, options = {}) {
@@ -41,7 +121,7 @@ function escapeHtml(value) {
 /** Render an artwork image with a musical fallback if no cover is available. */
 function artworkMarkup(url, alt = "") {
   const image = url
-    ? `<img class="artwork-image" src="/api/artwork?url=${encodeURIComponent(url)}" alt="${escapeHtml(alt)}" loading="eager" decoding="async"><span class="artwork-fallback" aria-hidden="true" hidden>♫</span>`
+    ? `<img class="artwork-image" src="/api/artwork?url=${encodeURIComponent(url)}" alt="${escapeHtml(alt)}" loading="lazy" decoding="async"><span class="artwork-fallback" aria-hidden="true" hidden>♫</span>`
     : '<span class="artwork-fallback" aria-hidden="true">♫</span>';
   return `<span class="artwork-frame">${image}</span>`;
 }
@@ -59,46 +139,584 @@ function serviceName(service) {
   return ({ amazon: "Amazon Music", qobuz: "Qobuz", grilledcheese: "GrilledCheese" })[service] || service;
 }
 
+/** Sync the quick source pills in the search bar with the active provider. */
+function syncSourcePills(service) {
+  document.querySelectorAll(".source-pill").forEach((pill) => {
+    pill.classList.toggle("is-active", pill.dataset.service === service);
+  });
+}
+
 /** Load the configured provider and destination into the page and dialog. */
 async function loadSettings() {
   const settings = await request("/api/settings");
+  currentSettings = settings;
   document.querySelector("#activeService").textContent = serviceName(settings.service);
   document.querySelector("#serviceSelect").value = settings.service;
   document.querySelector("#musicFolder").value = settings.music_folder;
   document.querySelector("#musicRootLabel").textContent = settings.music_root;
   document.querySelector("#folderCaption").textContent = settings.music_directory;
+  syncSourcePills(settings.service);
 }
 
-/** Reflect the persisted lucidadl browser-session state in the header. */
-async function loadAccessStatus() {
+/** Switch provider directly from the search bar source pills. */
+async function switchSource(service) {
+  if (!service || service === currentSettings.service) return;
+  try {
+    const updated = await request("/api/settings", {
+      method: "PUT",
+      body: JSON.stringify({
+        service,
+        music_folder: currentSettings.music_folder || "",
+      }),
+    });
+    currentSettings = updated;
+    document.querySelector("#activeService").textContent = serviceName(updated.service);
+    document.querySelector("#serviceSelect").value = updated.service;
+    syncSourcePills(updated.service);
+    showToast(`Sorgente impostata su ${serviceName(updated.service)}.`);
+    await loadStoreDiscover({ refresh: true });
+  } catch (error) {
+    showToast(error.message);
+  }
+}
+
+/** Update topbar, banner, and modal controls from /api/access state. */
+function applyAccessState(status) {
   const indicator = document.querySelector("#accessIndicator");
   const label = document.querySelector("#accessLabel");
+  const topbarPrepareBtn = document.querySelector("#topbarPrepareBtn");
+  const topbarRemoteLink = document.querySelector("#topbarRemoteLink");
+  const banner = document.querySelector("#sessionBanner");
+  const bannerText = document.querySelector("#sessionBannerText");
+  const bannerPrepareBtn = document.querySelector("#bannerPrepareBtn");
+  const bannerRemoteLink = document.querySelector("#bannerRemoteLink");
+
+  indicator.classList.toggle("ready", Boolean(status.ready));
+  indicator.classList.toggle("error", !status.ready && status.status === "error");
+
+  if (status.running) {
+    label.textContent = "Preparazione...";
+  } else {
+    label.textContent = status.ready ? "Sessione pronta" : "Sessione da preparare";
+  }
+
+  topbarPrepareBtn.hidden = Boolean(status.ready || status.running);
+  topbarRemoteLink.hidden = !status.vnc_ready;
+
+  const showBanner = !status.ready || status.running || status.vnc_ready;
+  banner.hidden = !showBanner;
+  if (showBanner) {
+    bannerText.textContent =
+      status.message ||
+      "Prepara la sessione lucida.to per visualizzare e scaricare brani dallo Store.";
+    bannerPrepareBtn.disabled = Boolean(status.running);
+    bannerPrepareBtn.textContent = status.running ? "Attendi..." : "Prepara sessione";
+    bannerRemoteLink.hidden = !status.vnc_ready;
+  }
+
+  renderPrepareState(status);
+}
+
+/** Reflect the persisted lucidadl browser-session state in the header and banner. */
+async function loadAccessStatus() {
   if (navigator.onLine === false) {
-    indicator.classList.remove("ready");
-    indicator.classList.add("error");
-    label.textContent = "Sessione da preparare";
+    applyAccessState({
+      ready: false,
+      running: false,
+      vnc_ready: false,
+      status: "error",
+      message: "Connessione offline: verifica la rete.",
+    });
     return;
   }
   try {
     const status = await request("/api/access");
-    indicator.classList.toggle("ready", status.ready);
-    indicator.classList.remove("error");
-    label.textContent = status.ready ? "Sessione pronta" : "Sessione da preparare";
+    applyAccessState(status);
   } catch {
-    indicator.classList.remove("ready");
-    indicator.classList.add("error");
-    label.textContent = "Sessione da preparare";
+    applyAccessState({
+      ready: false,
+      running: false,
+      vnc_ready: false,
+      status: "error",
+      message: "Impossibile verificare lo stato della sessione.",
+    });
   }
 }
 
-/** Create one result row with an explicit button to inspect its metadata. */
+/** ---------- Audio Preview Mini-Player (30s Deezer) ---------- */
+function formatSeconds(sec) {
+  const s = Math.max(0, Math.round(sec));
+  const m = Math.floor(s / 60);
+  const rem = String(s % 60).padStart(2, "0");
+  return `${m}:${rem}`;
+}
+
+function syncPlayButtonsUI() {
+  const playing = currentPreview && !previewAudio.paused && !previewAudio.ended;
+  const activeKey = currentPreview ? currentPreview.key : "";
+
+  document.querySelectorAll("[data-preview-key]").forEach((button) => {
+    const isThis = activeKey && button.dataset.previewKey === activeKey && playing;
+    button.classList.toggle("is-playing", Boolean(isThis));
+    button.innerHTML = isThis ? PAUSE_ICON_SVG : PLAY_ICON_SVG;
+  });
+
+  miniPlayPause.innerHTML = playing ? PAUSE_ICON_SVG : PLAY_ICON_SVG;
+}
+
+function stopAudioPreview() {
+  previewAudio.pause();
+  previewAudio.removeAttribute("src");
+  previewAudio.load();
+  currentPreview = null;
+  miniPlayer.hidden = true;
+  miniProgressBar.style.width = "0%";
+  miniPlayerTime.textContent = "0:30";
+  syncPlayButtonsUI();
+}
+
+async function fetchFreshPreviewUrl(title, artist) {
+  const params = new URLSearchParams({ title: title || "", artist: artist || "" });
+  const payload = await request(`/api/preview-audio?${params.toString()}`);
+  return payload.preview_url || "";
+}
+
+async function toggleAudioPreview(track) {
+  const key = track.key || `${track.title}::${track.artist}`;
+  if (currentPreview && currentPreview.key === key) {
+    if (previewAudio.paused) {
+      try {
+        await previewAudio.play();
+      } catch {
+        showToast("Impossibile riprodurre l'anteprima.");
+      }
+    } else {
+      previewAudio.pause();
+    }
+    syncPlayButtonsUI();
+    return;
+  }
+
+  previewAudio.pause();
+  currentPreview = {
+    key,
+    title: track.title || "Anteprima",
+    artist: track.artist || "",
+    artwork_url: track.artwork_url || "",
+    preview_url: track.preview_url || "",
+    retried: false,
+  };
+
+  miniPlayerArt.innerHTML = artworkMarkup(currentPreview.artwork_url, currentPreview.title);
+  miniPlayerTitle.textContent = currentPreview.title;
+  miniPlayerArtist.textContent = currentPreview.artist || "Anteprima 30s";
+  miniProgressBar.style.width = "0%";
+  miniPlayerTime.textContent = "0:30";
+  miniPlayer.hidden = false;
+  syncPlayButtonsUI();
+
+  let url = currentPreview.preview_url;
+  if (!url) {
+    try {
+      url = await fetchFreshPreviewUrl(currentPreview.title, currentPreview.artist);
+      if (!currentPreview || currentPreview.key !== key) return;
+      currentPreview.preview_url = url;
+    } catch {
+      url = "";
+    }
+  }
+
+  if (!url) {
+    showToast("Anteprima audio 30s non disponibile per questo brano.");
+    stopAudioPreview();
+    return;
+  }
+
+  previewAudio.src = url;
+  try {
+    await previewAudio.play();
+    syncPlayButtonsUI();
+  } catch {
+    await recoverExpiredPreview();
+  }
+}
+
+async function recoverExpiredPreview() {
+  if (!currentPreview || currentPreview.retried) {
+    showToast("Anteprima audio non disponibile.");
+    stopAudioPreview();
+    return;
+  }
+  currentPreview.retried = true;
+  const activeKey = currentPreview.key;
+  try {
+    const freshUrl = await fetchFreshPreviewUrl(currentPreview.title, currentPreview.artist);
+    if (!currentPreview || currentPreview.key !== activeKey) return;
+    if (freshUrl) {
+      currentPreview.preview_url = freshUrl;
+      previewAudio.src = freshUrl;
+      await previewAudio.play();
+      syncPlayButtonsUI();
+      return;
+    }
+  } catch {
+    // Fall through to error toast
+  }
+  showToast("Anteprima audio non disponibile.");
+  stopAudioPreview();
+}
+
+/** ---------- Store: Artists Carousel & Ultime uscite ---------- */
+function getCardPosition(index, activeIndex, total) {
+  if (total <= 1) return "active";
+  if (index === activeIndex) return "active";
+  const prevIdx = (activeIndex - 1 + total) % total;
+  const nextIdx = (activeIndex + 1) % total;
+  if (index === prevIdx) return "prev";
+  if (index === nextIdx) return "next";
+  const diff = (index - activeIndex + total) % total;
+  return diff > total / 2 ? "far-prev" : "far-next";
+}
+
+function renderArtistCarousel() {
+  const stage = document.querySelector("#artistStage");
+  if (!storeArtists.length) {
+    stage.innerHTML = '<p class="empty-state">Nessun artista trovato nella libreria.</p>';
+    return;
+  }
+  const total = storeArtists.length;
+  stage.innerHTML = storeArtists
+    .map((artist, index) => {
+      const pos = getCardPosition(index, activeArtistIndex, total);
+      const subtitle = artist.track_count > 0 ? `${artist.track_count} brani in libreria` : "Artista consigliato";
+      return `<button class="artist-card" type="button" data-artist-index="${index}" data-pos="${pos}" aria-label="${escapeHtml(artist.name)}">
+        ${artworkMarkup(artist.picture_url, artist.name)}
+        <div class="artist-card-overlay">
+          <strong>${escapeHtml(artist.name)}</strong>
+          <span>${escapeHtml(subtitle)}</span>
+        </div>
+      </button>`;
+    })
+    .join("");
+}
+
+function updateArtistPositionsOnly() {
+  const total = storeArtists.length;
+  document.querySelectorAll("#artistStage .artist-card").forEach((card) => {
+    const index = Number(card.dataset.artistIndex);
+    card.dataset.pos = getCardPosition(index, activeArtistIndex, total);
+  });
+}
+
+async function selectArtist(index, { fetchReleases = true } = {}) {
+  if (!storeArtists.length) return;
+  const total = storeArtists.length;
+  activeArtistIndex = ((index % total) + total) % total;
+  updateArtistPositionsOnly();
+  const activeArtist = storeArtists[activeArtistIndex];
+  document.querySelector("#latestArtistName").textContent = activeArtist.name;
+  if (fetchReleases) {
+    await loadArtistReleases(activeArtist.name);
+  }
+}
+
+function pauseArtistCarousel() {
+  artistUserPaused = true;
+  clearTimeout(artistResumeTimer);
+}
+
+function scheduleResumeArtistCarousel(delayMs = 3200) {
+  clearTimeout(artistResumeTimer);
+  artistResumeTimer = setTimeout(() => {
+    artistUserPaused = false;
+  }, delayMs);
+}
+
+function startArtistAutoAdvance() {
+  clearInterval(artistAutoTimer);
+  artistAutoTimer = setInterval(() => {
+    if (artistUserPaused || storeArtists.length <= 1 || document.hidden) return;
+    selectArtist(activeArtistIndex + 1);
+  }, 4500);
+}
+
+async function loadArtistReleases(artistName) {
+  const grid = document.querySelector("#latestReleasesGrid");
+  document.querySelector("#latestArtistName").textContent = artistName;
+  grid.innerHTML = '<p class="empty-state">Verifica uscite su lucida.to...</p>';
+  try {
+    const payload = await request(`/api/store/artist-releases?artist=${encodeURIComponent(artistName)}`);
+    if (!payload.lucida_ready) {
+      grid.innerHTML = '<p class="empty-state">Prepara la sessione lucida.to per caricare le ultime uscite.</p>';
+      return;
+    }
+    const items = payload.releases || [];
+    if (!items.length) {
+      grid.innerHTML = '<p class="empty-state">Nessuna uscita trovata su questa sorgente.</p>';
+      return;
+    }
+    items.forEach((item) => storeItemMap.set(item.id, item));
+    grid.innerHTML = items.map((item) => storeCardMarkup(item)).join("");
+    syncPlayButtonsUI();
+  } catch (error) {
+    grid.innerHTML = `<p class="empty-state">${escapeHtml(error.message)}</p>`;
+  }
+}
+
+/** ---------- Store Cards, Consigliati per te (3x6) & Brani casuali ---------- */
+function storeCardMarkup(item) {
+  const isTrack = item.kind === "track";
+  const badge = isTrack ? "Brano" : "Album";
+  const previewKey = `store:${item.id}`;
+  const playBtn = isTrack
+    ? `<button class="card-play-btn" type="button" data-action="play" data-item-id="${escapeHtml(item.id)}" data-preview-key="${escapeHtml(previewKey)}" aria-label="Anteprima ${escapeHtml(item.title)}">${PLAY_ICON_SVG}</button>`
+    : "";
+  return `<article class="store-card" data-item-id="${escapeHtml(item.id)}">
+    <div class="store-card-media" data-action="inspect" data-item-id="${escapeHtml(item.id)}">
+      ${artworkMarkup(item.artwork_url, item.title)}
+      <span class="store-card-kind">${badge}</span>
+      <button class="card-quick-add" type="button" data-action="quick-add" data-item-id="${escapeHtml(item.id)}" aria-label="Scarica ${escapeHtml(item.title)}" title="Scarica">+</button>
+      ${playBtn}
+    </div>
+    <div class="store-card-body" data-action="inspect" data-item-id="${escapeHtml(item.id)}">
+      <p class="store-card-title">${escapeHtml(item.title)}</p>
+      <p class="store-card-artist">${escapeHtml(item.artist)}</p>
+    </div>
+  </article>`;
+}
+
+function renderRecommended(items) {
+  const pagesEl = document.querySelector("#recommendedPages");
+  const dotsEl = document.querySelector("#recommendedDots");
+  if (!items.length) {
+    pagesEl.innerHTML = '<p class="empty-state">Nessun elemento disponibile su lucida.to al momento.</p>';
+    dotsEl.innerHTML = "";
+    return;
+  }
+  items.forEach((item) => storeItemMap.set(item.id, item));
+  const pages = [];
+  for (let i = 0; i < Math.min(items.length, 18); i += 6) {
+    pages.push(items.slice(i, i + 6));
+  }
+  pagesEl.innerHTML = pages
+    .map(
+      (chunk) =>
+        `<div class="recommended-page">${chunk.map((item) => storeCardMarkup(item)).join("")}</div>`
+    )
+    .join("");
+
+  dotsEl.innerHTML = pages
+    .map(
+      (_, idx) =>
+        `<button class="page-dot ${idx === 0 ? "is-active" : ""}" type="button" data-page="${idx}" aria-label="Pagina ${idx + 1}"></button>`
+    )
+    .join("");
+  document.querySelector("#recommendedScroller").scrollLeft = 0;
+}
+
+function renderRandomTracks(items) {
+  const list = document.querySelector("#randomTracksList");
+  if (!items.length) {
+    list.innerHTML = '<p class="empty-state">Nessun brano extra trovato al momento.</p>';
+    return;
+  }
+  items.forEach((item) => storeItemMap.set(item.id, item));
+  list.innerHTML = items
+    .map((item) => {
+      const previewKey = `store:${item.id}`;
+      return `<article class="random-track-row" data-item-id="${escapeHtml(item.id)}">
+        ${artworkMarkup(item.artwork_url, item.title)}
+        <div class="track-row-meta">
+          <p class="track-row-title">${escapeHtml(item.title)}</p>
+          <p class="track-row-artist">${escapeHtml(item.artist)}${item.album ? ` · ${escapeHtml(item.album)}` : ""}</p>
+        </div>
+        <button class="row-play-btn" type="button" data-action="play" data-item-id="${escapeHtml(item.id)}" data-preview-key="${escapeHtml(previewKey)}" aria-label="Anteprima ${escapeHtml(item.title)}">${PLAY_ICON_SVG}</button>
+        <button class="row-add-btn" type="button" data-action="quick-add" data-item-id="${escapeHtml(item.id)}" aria-label="Scarica ${escapeHtml(item.title)}" title="Scarica">+</button>
+      </article>`;
+    })
+    .join("");
+}
+
+/** Load Store artists, latest releases, 3x6 recommendations, and random tracks. */
+async function loadStoreDiscover({ refresh = false } = {}) {
+  const refreshBtn = document.querySelector("#refreshStoreBtn");
+  const pagesEl = document.querySelector("#recommendedPages");
+  const latestGrid = document.querySelector("#latestReleasesGrid");
+  const randomList = document.querySelector("#randomTracksList");
+
+  if (refreshBtn) refreshBtn.disabled = true;
+  if (refresh) {
+    pagesEl.innerHTML = '<p class="empty-state">Ricerca consigliati verificati su lucida.to...</p>';
+    randomList.innerHTML = '<p class="empty-state">Aggiornamento brani casuali...</p>';
+  }
+
+  try {
+    const activeArtist = storeArtists[activeArtistIndex]?.name || "";
+    const params = new URLSearchParams({
+      mode: storeMode,
+      refresh: refresh ? "true" : "false",
+    });
+    if (activeArtist && !refresh) {
+      params.set("artist", activeArtist);
+    }
+    const payload = await request(`/api/store/discover?${params.toString()}`);
+
+    storeArtists = payload.artists || [];
+    activeArtistIndex = 0;
+    if (payload.active_artist && storeArtists.length) {
+      const idx = storeArtists.findIndex(
+        (a) => a.name.toLowerCase() === payload.active_artist.toLowerCase()
+      );
+      if (idx >= 0) activeArtistIndex = idx;
+    }
+    renderArtistCarousel();
+    startArtistAutoAdvance();
+
+    const stats = payload.library_stats || {};
+    document.querySelector("#artistsSubtitle").textContent =
+      stats.files > 0
+        ? `${stats.artists || storeArtists.length} artisti · ${stats.files} file indicizzati in Navidrome`
+        : "Artisti suggeriti per iniziare la libreria";
+
+    if (!payload.lucida_ready) {
+      latestGrid.innerHTML = `<p class="empty-state">${escapeHtml(payload.message || "Prepara la sessione lucida.to per caricare il catalogo.")}</p>`;
+      pagesEl.innerHTML = `<p class="empty-state">${escapeHtml(payload.message || "Sessione lucida.to non pronta.")}</p>`;
+      document.querySelector("#recommendedDots").innerHTML = "";
+      randomList.innerHTML = '<p class="empty-state">Prepara la sessione lucida.to per sbloccare i brani casuali.</p>';
+      await loadAccessStatus();
+      return;
+    }
+
+    const latest = payload.latest_releases || [];
+    document.querySelector("#latestArtistName").textContent =
+      payload.active_artist || storeArtists[activeArtistIndex]?.name || "Artista";
+    if (latest.length) {
+      latest.forEach((item) => storeItemMap.set(item.id, item));
+      latestGrid.innerHTML = latest.map((item) => storeCardMarkup(item)).join("");
+    } else {
+      latestGrid.innerHTML = '<p class="empty-state">Nessuna uscita recente trovata su questa sorgente.</p>';
+    }
+
+    renderRecommended(payload.recommended || []);
+    renderRandomTracks(payload.random_tracks || []);
+    syncPlayButtonsUI();
+  } catch (error) {
+    showToast(error.message);
+    pagesEl.innerHTML = `<p class="empty-state">${escapeHtml(error.message)}</p>`;
+  } finally {
+    if (refreshBtn) refreshBtn.disabled = false;
+  }
+}
+
+/** ---------- Quick Download (+) & Store Album Preview Modal ---------- */
+async function quickDownloadItem(item, triggerButton) {
+  if (!item) return;
+  if (item.kind === "album") {
+    await openStoreAlbumModal(item);
+    return;
+  }
+
+  const originalLabel = triggerButton ? triggerButton.textContent : "+";
+  if (triggerButton) {
+    triggerButton.disabled = true;
+    triggerButton.textContent = "…";
+  }
+
+  try {
+    const preview = await request(`/api/candidates/${item.id}/preview`, { method: "POST" });
+    const numbers = (preview.tracks || [])
+      .filter((t) => t.available)
+      .map((t) => t.number);
+    if (!numbers.length) {
+      throw new Error("Nessuna traccia scaricabile trovata per questo brano.");
+    }
+    const job = await request(`/api/candidates/${item.id}/download`, {
+      method: "POST",
+      body: JSON.stringify({ track_numbers: numbers }),
+    });
+    activeJobs.add(job.id);
+    document.querySelector("#activitySection").hidden = false;
+    showToast(`Download avviato: ${item.title}`);
+    pollJob(job.id);
+  } catch (error) {
+    showToast(error.message);
+    loadAccessStatus();
+  } finally {
+    if (triggerButton) {
+      triggerButton.disabled = false;
+      triggerButton.textContent = originalLabel;
+    }
+  }
+}
+
+async function openStoreAlbumModal(item) {
+  if (!item) return;
+  confirmIsInteractiveAlbum = true;
+  confirmCandidate = item.id;
+  confirmTrackNumbers = [];
+
+  document.querySelector("#confirmTitle").textContent = item.title;
+  document.querySelector("#confirmSubtitle").textContent = `${item.artist} · Caricamento tracce da lucida.to...`;
+  document.querySelector("#confirmTracks").innerHTML = '<p class="empty-state">Recupero tracce disponibili...</p>';
+  document.querySelector("#acceptDownload").disabled = true;
+  confirmDialog.showModal();
+
+  try {
+    const preview = await request(`/api/candidates/${item.id}/preview`, { method: "POST" });
+    const availableCount = preview.available_count || 0;
+    const label = preview.tracks.length === 1 ? "traccia" : "tracce";
+    document.querySelector("#confirmTitle").textContent =
+      preview.kind === "album" ? `Scaricare “${preview.title}”?` : `Scaricare “${preview.title}”?`;
+    document.querySelector("#confirmSubtitle").textContent =
+      `${preview.artist} · ${preview.tracks.length} ${label} (${availableCount} disponibili)`;
+
+    document.querySelector("#confirmTracks").innerHTML = `
+      ${collectionArtworkMarkup(preview, true)}
+      <div class="preview-actions" style="margin-bottom:10px">
+        <label class="select-all-label"><input class="select-all modal-select-all" type="checkbox" checked> Tutte</label>
+        <span class="selection-count modal-selection-count"></span>
+      </div>
+      ${trackListMarkup(preview.tracks, true)}`;
+
+    syncModalTrackSelection();
+    syncPlayButtonsUI();
+  } catch (error) {
+    document.querySelector("#confirmTracks").innerHTML = `<p class="empty-state">${escapeHtml(error.message)}</p>`;
+    showToast(error.message);
+    loadAccessStatus();
+  }
+}
+
+function syncModalTrackSelection() {
+  const container = document.querySelector("#confirmTracks");
+  const choices = [...container.querySelectorAll(".track-choice:not(:disabled)")];
+  const selected = choices.filter((c) => c.checked);
+  confirmTrackNumbers = selected.map((c) => Number(c.value));
+  const selectAll = container.querySelector(".modal-select-all");
+  const count = container.querySelector(".modal-selection-count");
+  const acceptBtn = document.querySelector("#acceptDownload");
+  if (selectAll) selectAll.checked = choices.length > 0 && selected.length === choices.length;
+  if (count) count.textContent = `${selected.length} selezionate`;
+  acceptBtn.disabled = selected.length === 0;
+}
+
+/** ---------- Search Results & Tracklist Preview ---------- */
 function resultMarkup(result, index) {
   const album = result.kind === "album";
-  return `<article class="result-row" data-candidate="${escapeHtml(result.id)}" style="animation-delay:${Math.min(index * 35, 280)}ms">
+  const previewKey = `search:${result.id}`;
+  const playBtn = !album
+    ? `<button class="row-play-btn" type="button" data-preview-key="${escapeHtml(previewKey)}" data-title="${escapeHtml(result.title)}" data-artist="${escapeHtml(result.artist)}" data-artwork="${escapeHtml(result.artwork_url || "")}" data-preview-url="${escapeHtml(result.preview_url || "")}" aria-label="Anteprima ${escapeHtml(result.title)}">${PLAY_ICON_SVG}</button>`
+    : "";
+  return `<article class="result-row" data-candidate="${escapeHtml(result.id)}" style="animation-delay:${Math.min(index * 30, 240)}ms">
     ${artworkMarkup(result.artwork_url, result.title)}
-    <div><p class="result-title"><span class="result-kind">${album ? "Album" : "Brano"}</span>${escapeHtml(result.title)}</p>
-      <p class="result-meta">${escapeHtml(result.artist)}${result.album && !album ? ` · ${escapeHtml(result.album)}` : ""}</p></div>
-    <button class="text-button preview-button" type="button">Apri</button>
+    <div>
+      <p class="result-title"><span class="result-kind">${album ? "Album" : "Brano"}</span>${escapeHtml(result.title)}</p>
+      <p class="result-meta">${escapeHtml(result.artist)}${result.album && !album ? ` · ${escapeHtml(result.album)}` : ""}</p>
+    </div>
+    <div class="result-actions">
+      ${playBtn}
+      <button class="text-button preview-button" type="button">Apri</button>
+    </div>
   </article>`;
 }
 
@@ -118,11 +736,12 @@ async function searchMusic(query) {
     resultList.innerHTML = payload.results.length
       ? payload.results.map(resultMarkup).join("")
       : '<p class="empty-state">Nessun risultato. Prova con un’altra ricerca.</p>';
+    syncPlayButtonsUI();
     resultsSection.scrollIntoView({ behavior: "smooth", block: "start" });
   } catch (error) {
     const needsSession = error.message.toLocaleLowerCase().includes("sessione");
     const message = needsSession
-      ? "Prepara la sessione lucida.to nelle impostazioni prima di cercare."
+      ? "Prepara la sessione lucida.to prima di cercare."
       : error.message;
     resultList.innerHTML = `<div class="empty-state">${escapeHtml(message)}${needsSession ? ' <button class="text-button" id="openSearchSettings" type="button">Apri impostazioni</button>' : ""}</div>`;
     resultList.querySelector("#openSearchSettings")?.addEventListener("click", openSettings);
@@ -134,14 +753,28 @@ async function searchMusic(query) {
   }
 }
 
-/** Render the track list returned by the selected result's preview. */
+/** Render the track list returned by the selected result's preview (with 30s audio play button). */
 function trackMarkup(track, selectable) {
   const number = String(track.number).padStart(2, "0");
   const title = `${escapeHtml(track.title)}${track.available ? "" : ' <span class="track-unavailable">non disponibile</span>'}`;
+  const previewKey = `track:${track.number}:${track.title}`;
+  const playBtn = `<button class="track-mini-play" type="button" data-preview-key="${escapeHtml(previewKey)}" data-title="${escapeHtml(track.title)}" data-artist="${escapeHtml(track.artist)}" data-artwork="${escapeHtml(track.artwork_url || "")}" data-preview-url="${escapeHtml(track.preview_url || "")}" aria-label="Anteprima ${escapeHtml(track.title)}">${PLAY_ICON_SVG}</button>`;
+
   if (selectable) {
-    return `<li><label class="track-pick"><input class="track-choice" type="checkbox" value="${track.number}" ${track.available ? "checked" : "disabled"}><span class="track-number">${number}</span><span class="track-copy"><span class="track-title">${title}</span><span class="track-artist">${escapeHtml(track.artist)}</span></span></label></li>`;
+    return `<li>
+      <div class="track-pick">
+        <input class="track-choice" type="checkbox" value="${track.number}" ${track.available ? "checked" : "disabled"}>
+        <span class="track-number">${number}</span>
+        <span class="track-copy"><span class="track-title">${title}</span><span class="track-artist">${escapeHtml(track.artist)}</span></span>
+        ${playBtn}
+      </div>
+    </li>`;
   }
-  return `<li class="track-static"><span class="track-number">${number}</span><span class="track-copy"><span class="track-title">${title}</span><span class="track-artist">${escapeHtml(track.artist)}</span></span></li>`;
+  return `<li class="track-static">
+    <span class="track-number">${number}</span>
+    <span class="track-copy"><span class="track-title">${title}</span><span class="track-artist">${escapeHtml(track.artist)}</span></span>
+    ${playBtn}
+  </li>`;
 }
 
 /** Render a numbered track list, optionally making each title selectable. */
@@ -184,13 +817,14 @@ async function previewCandidate(row) {
     const panel = document.createElement("div");
     panel.className = "preview-panel";
     const trackLabel = preview.tracks.length === 1 ? "traccia" : "tracce";
-    panel.innerHTML = `${collectionArtworkMarkup(preview)}<div class="preview-summary"><span>${preview.tracks.length} ${trackLabel} · ${preview.available_count} disponibili</span><span>${escapeHtml(serviceName((await request("/api/settings")).service))}</span></div>
+    panel.innerHTML = `${collectionArtworkMarkup(preview)}<div class="preview-summary"><span>${preview.tracks.length} ${trackLabel} · ${preview.available_count} disponibili</span><span>${escapeHtml(serviceName(currentSettings.service))}</span></div>
       ${trackListMarkup(preview.tracks, true)}
-      <div class="preview-actions"><label class="select-all-label"><input class="select-all" type="checkbox" checked> Tutte</label><span class="selection-count"></span><button class="button-primary confirm-start" type="button">Scarica tutte</button><button class="button-secondary reject-start" type="button">Rifiuta</button></div>`;
+      <div class="preview-actions"><label class="select-all-label"><input class="select-all" type="checkbox" checked> Tutte</label><span class="selection-count"></span><button class="button-primary confirm-start" type="button">Scarica tutte</button><button class="button-secondary reject-start" type="button">Chiudi</button></div>`;
     row.append(panel);
     button.textContent = "Nascondi";
     panel.dataset.preview = JSON.stringify(preview);
     updateTrackSelection(row);
+    syncPlayButtonsUI();
   } catch (error) {
     showToast(error.message);
     button.textContent = "Riprova";
@@ -204,6 +838,7 @@ async function previewCandidate(row) {
 function openConfirmation(row) {
   const panel = row.querySelector(".preview-panel");
   if (!panel) return;
+  confirmIsInteractiveAlbum = false;
   confirmCandidate = row.dataset.candidate;
   const preview = JSON.parse(panel.dataset.preview);
   confirmTrackNumbers = [...panel.querySelectorAll(".track-choice:checked")].map((choice) => Number(choice.value));
@@ -219,12 +854,18 @@ function openConfirmation(row) {
     : `Scaricare “${preview.title}”?`;
   document.querySelector("#confirmSubtitle").textContent = `${preview.artist}${preview.album ? ` · ${preview.album}` : ""} · ${confirmTrackNumbers.length} ${countLabel} selezionate`;
   document.querySelector("#confirmTracks").innerHTML = `${collectionArtworkMarkup(preview, true)}${trackListMarkup(selectedTracks)}`;
+  document.querySelector("#acceptDownload").disabled = false;
   confirmDialog.showModal();
+  syncPlayButtonsUI();
 }
 
 /** Submit the user's explicit confirmation and start polling the new download. */
 async function startDownload() {
   if (!confirmCandidate) return;
+  if (!confirmTrackNumbers.length) {
+    showToast("Seleziona almeno una traccia.");
+    return;
+  }
   const button = document.querySelector("#acceptDownload");
   button.disabled = true;
   button.textContent = "Avvio...";
@@ -254,7 +895,7 @@ async function pollJob(jobId) {
     if (["complete", "error"].includes(job.status)) {
       activeJobs.delete(jobId);
       if (job.status === "complete") {
-        await loadRecent();
+        await Promise.all([loadRecent(), loadStoreDiscover({ refresh: false })]);
         showToast("Download completato.");
       } else {
         showToast(job.error || "Download non riuscito.");
@@ -337,6 +978,7 @@ async function openSettings() {
 async function saveSettings(event) {
   event.preventDefault();
   const message = document.querySelector("#settingsMessage");
+  const previousService = currentSettings.service;
   message.textContent = "Salvataggio...";
   try {
     await request("/api/settings", {
@@ -349,6 +991,9 @@ async function saveSettings(event) {
     await loadSettings();
     settingsDialog.close();
     showToast("Impostazioni salvate.");
+    if (currentSettings.service !== previousService) {
+      await loadStoreDiscover({ refresh: true });
+    }
   } catch (error) {
     message.textContent = error.message;
   }
@@ -359,6 +1004,7 @@ function renderPrepareState(state) {
   const button = document.querySelector("#prepareAccess");
   const message = document.querySelector("#settingsMessage");
   const remoteBox = document.querySelector("#remoteBrowserBox");
+  if (!button) return;
   button.disabled = Boolean(state.running);
   button.textContent = state.running ? "Attendi..." : "Prepara";
   remoteBox.hidden = !state.vnc_ready;
@@ -372,11 +1018,11 @@ async function syncPrepareStatus() {
   clearTimeout(accessPollTimer);
   try {
     const state = await request("/api/access");
-    renderPrepareState(state);
+    applyAccessState(state);
     if (state.running) {
       accessPollTimer = setTimeout(syncPrepareStatus, 1200);
-    } else if (state.status === "ready") {
-      await loadAccessStatus();
+    } else if (state.status === "ready" || state.ready) {
+      await loadStoreDiscover({ refresh: false });
     }
   } catch (error) {
     document.querySelector("#settingsMessage").textContent = error.message;
@@ -394,11 +1040,11 @@ async function prepareAccess() {
   message.textContent = "Avvio del browser remoto in corso...";
   try {
     const state = await request("/api/access/prepare", { method: "POST" });
-    renderPrepareState(state);
+    applyAccessState(state);
     if (state.running) {
       accessPollTimer = setTimeout(syncPrepareStatus, 800);
-    } else {
-      await loadAccessStatus();
+    } else if (state.ready) {
+      await loadStoreDiscover({ refresh: false });
     }
   } catch (error) {
     message.textContent = error.message;
@@ -407,21 +1053,187 @@ async function prepareAccess() {
   }
 }
 
-/** Bind dashboard actions once the document has loaded. */
+/** Bind dashboard, Store, carousel, and audio mini-player events. */
 function bindEvents() {
   document.addEventListener("error", handleArtworkFailure, true);
+
   searchForm.addEventListener("submit", (event) => {
     event.preventDefault();
     searchMusic(searchInput.value.trim());
   });
+
+  document.querySelector("#clearSearchBtn").addEventListener("click", () => {
+    resultsSection.hidden = true;
+    resultList.innerHTML = "";
+  });
+
+  document.querySelectorAll(".source-pill").forEach((pill) => {
+    pill.addEventListener("click", () => switchSource(pill.dataset.service));
+  });
+
   document.querySelector("#settingsOpen").addEventListener("click", openSettings);
   document.querySelector("#settingsClose").addEventListener("click", () => settingsDialog.close());
   document.querySelector("#settingsCancel").addEventListener("click", () => settingsDialog.close());
   document.querySelector("#settingsForm").addEventListener("submit", saveSettings);
   document.querySelector("#prepareAccess").addEventListener("click", prepareAccess);
+  document.querySelector("#topbarPrepareBtn").addEventListener("click", prepareAccess);
+  document.querySelector("#bannerPrepareBtn").addEventListener("click", prepareAccess);
+
   document.querySelector("#rejectDownload").addEventListener("click", () => confirmDialog.close());
   document.querySelector("#acceptDownload").addEventListener("click", startDownload);
+
+  // Artist carousel manual navigation + auto-advance pause on interaction
+  const carouselEl = document.querySelector("#artistCarousel");
+  const latestSectionEl = document.querySelector("#latestReleasesSection");
+
+  document.querySelector("#artistPrev").addEventListener("click", () => {
+    pauseArtistCarousel();
+    selectArtist(activeArtistIndex - 1);
+    scheduleResumeArtistCarousel(4000);
+  });
+  document.querySelector("#artistNext").addEventListener("click", () => {
+    pauseArtistCarousel();
+    selectArtist(activeArtistIndex + 1);
+    scheduleResumeArtistCarousel(4000);
+  });
+
+  carouselEl.addEventListener("click", (event) => {
+    const card = event.target.closest(".artist-card");
+    if (!card) return;
+    pauseArtistCarousel();
+    const idx = Number(card.dataset.artistIndex);
+    if (idx !== activeArtistIndex) {
+      selectArtist(idx);
+    }
+    scheduleResumeArtistCarousel(4000);
+  });
+
+  carouselEl.addEventListener("keydown", (event) => {
+    if (event.key === "ArrowLeft") {
+      event.preventDefault();
+      pauseArtistCarousel();
+      selectArtist(activeArtistIndex - 1);
+      scheduleResumeArtistCarousel(4000);
+    } else if (event.key === "ArrowRight") {
+      event.preventDefault();
+      pauseArtistCarousel();
+      selectArtist(activeArtistIndex + 1);
+      scheduleResumeArtistCarousel(4000);
+    }
+  });
+
+  // Touch/swipe support on artist carousel
+  let touchStartX = null;
+  carouselEl.addEventListener("touchstart", (event) => {
+    pauseArtistCarousel();
+    touchStartX = event.touches[0]?.clientX ?? null;
+  }, { passive: true });
+  carouselEl.addEventListener("touchend", (event) => {
+    const endX = event.changedTouches[0]?.clientX ?? null;
+    if (touchStartX !== null && endX !== null) {
+      const delta = endX - touchStartX;
+      if (Math.abs(delta) > 36) {
+        selectArtist(delta > 0 ? activeArtistIndex - 1 : activeArtistIndex + 1);
+      }
+    }
+    touchStartX = null;
+    scheduleResumeArtistCarousel(4000);
+  }, { passive: true });
+
+  [carouselEl, latestSectionEl].forEach((zone) => {
+    zone.addEventListener("pointerenter", pauseArtistCarousel);
+    zone.addEventListener("pointerleave", () => scheduleResumeArtistCarousel(1800));
+    zone.addEventListener("touchstart", pauseArtistCarousel, { passive: true });
+    zone.addEventListener("touchend", () => scheduleResumeArtistCarousel(3800), { passive: true });
+    zone.addEventListener("scroll", () => {
+      pauseArtistCarousel();
+      scheduleResumeArtistCarousel(3500);
+    }, { passive: true });
+  });
+
+  // Recommended mode toggle + refresh + 3-page scroll dots
+  document.querySelectorAll(".mode-pill").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const nextMode = btn.dataset.mode === "random" ? "random" : "taste";
+      if (nextMode === storeMode) return;
+      storeMode = nextMode;
+      document.querySelectorAll(".mode-pill").forEach((b) =>
+        b.classList.toggle("is-active", b.dataset.mode === storeMode)
+      );
+      loadStoreDiscover({ refresh: true });
+    });
+  });
+
+  document.querySelector("#refreshStoreBtn").addEventListener("click", () => {
+    loadStoreDiscover({ refresh: true });
+  });
+
+  const recScroller = document.querySelector("#recommendedScroller");
+  recScroller.addEventListener("scroll", () => {
+    const width = recScroller.clientWidth || 1;
+    const page = Math.round(recScroller.scrollLeft / width);
+    document.querySelectorAll("#recommendedDots .page-dot").forEach((dot, idx) => {
+      dot.classList.toggle("is-active", idx === page);
+    });
+  }, { passive: true });
+
+  document.querySelector("#recommendedDots").addEventListener("click", (event) => {
+    const dot = event.target.closest(".page-dot");
+    if (!dot) return;
+    const page = Number(dot.dataset.page);
+    recScroller.scrollTo({
+      left: page * recScroller.clientWidth,
+      behavior: "smooth",
+    });
+  });
+
+  // Store-wide click delegation (latest releases, recommended, random tracks)
+  document.querySelector("main.layout").addEventListener("click", (event) => {
+    const playBtn = event.target.closest("[data-action='play']");
+    if (playBtn) {
+      event.stopPropagation();
+      const item = storeItemMap.get(playBtn.dataset.itemId);
+      if (item) {
+        toggleAudioPreview({
+          key: playBtn.dataset.previewKey,
+          title: item.title,
+          artist: item.artist,
+          artwork_url: item.artwork_url,
+          preview_url: item.preview_url,
+        });
+      }
+      return;
+    }
+
+    const addBtn = event.target.closest("[data-action='quick-add']");
+    if (addBtn) {
+      event.stopPropagation();
+      const item = storeItemMap.get(addBtn.dataset.itemId);
+      if (item) quickDownloadItem(item, addBtn);
+      return;
+    }
+
+    const inspectEl = event.target.closest("[data-action='inspect']");
+    if (inspectEl) {
+      const item = storeItemMap.get(inspectEl.dataset.itemId);
+      if (item) openStoreAlbumModal(item);
+    }
+  });
+
+  // Search results click & change delegation
   resultList.addEventListener("click", (event) => {
+    const playBtn = event.target.closest(".row-play-btn, .track-mini-play");
+    if (playBtn) {
+      event.stopPropagation();
+      toggleAudioPreview({
+        key: playBtn.dataset.previewKey,
+        title: playBtn.dataset.title,
+        artist: playBtn.dataset.artist,
+        artwork_url: playBtn.dataset.artwork,
+        preview_url: playBtn.dataset.previewUrl,
+      });
+      return;
+    }
     const row = event.target.closest(".result-row");
     if (!row) return;
     if (event.target.closest(".preview-button")) {
@@ -431,6 +1243,7 @@ function bindEvents() {
     if (event.target.closest(".confirm-start")) openConfirmation(row);
     if (event.target.closest(".reject-start")) row.querySelector(".preview-panel")?.remove();
   });
+
   resultList.addEventListener("change", (event) => {
     const row = event.target.closest(".result-row");
     if (!row) return;
@@ -441,16 +1254,73 @@ function bindEvents() {
     }
     if (event.target.matches(".select-all, .track-choice")) updateTrackSelection(row);
   });
+
+  // Modal tracklist click & change delegation (audio preview + selection)
+  const confirmTracksEl = document.querySelector("#confirmTracks");
+  confirmTracksEl.addEventListener("click", (event) => {
+    const playBtn = event.target.closest(".track-mini-play");
+    if (playBtn) {
+      event.preventDefault();
+      event.stopPropagation();
+      toggleAudioPreview({
+        key: playBtn.dataset.previewKey,
+        title: playBtn.dataset.title,
+        artist: playBtn.dataset.artist,
+        artwork_url: playBtn.dataset.artwork,
+        preview_url: playBtn.dataset.previewUrl,
+      });
+    }
+  });
+
+  confirmTracksEl.addEventListener("change", (event) => {
+    if (!confirmIsInteractiveAlbum) return;
+    if (event.target.matches(".modal-select-all")) {
+      confirmTracksEl.querySelectorAll(".track-choice:not(:disabled)").forEach((c) => {
+        c.checked = event.target.checked;
+      });
+    }
+    if (event.target.matches(".modal-select-all, .track-choice")) {
+      syncModalTrackSelection();
+    }
+  });
+
+  // Mini-player controls & audio element listeners
+  miniPlayPause.addEventListener("click", () => {
+    if (!currentPreview) return;
+    if (previewAudio.paused) previewAudio.play().catch(() => {});
+    else previewAudio.pause();
+    syncPlayButtonsUI();
+  });
+  miniClose.addEventListener("click", stopAudioPreview);
+
+  previewAudio.addEventListener("play", syncPlayButtonsUI);
+  previewAudio.addEventListener("pause", syncPlayButtonsUI);
+  previewAudio.addEventListener("ended", () => {
+    miniProgressBar.style.width = "0%";
+    miniPlayerTime.textContent = "0:30";
+    syncPlayButtonsUI();
+  });
+  previewAudio.addEventListener("timeupdate", () => {
+    const duration = Number.isFinite(previewAudio.duration) && previewAudio.duration > 0 ? previewAudio.duration : 30;
+    const pct = Math.min(100, Math.max(0, (previewAudio.currentTime / duration) * 100));
+    miniProgressBar.style.width = `${pct}%`;
+    miniPlayerTime.textContent = formatSeconds(Math.max(0, duration - previewAudio.currentTime));
+  });
+  previewAudio.addEventListener("error", () => {
+    if (currentPreview) recoverExpiredPreview();
+  });
 }
 
-/** Initialize dashboard data and show a useful message if the API is offline. */
+/** Initialize dashboard data and Store discovery. */
 async function initialize() {
+  initSplash();
   bindEvents();
   window.addEventListener("online", loadAccessStatus);
   window.addEventListener("offline", loadAccessStatus);
   setInterval(loadAccessStatus, 20000);
   try {
     await Promise.all([loadSettings(), loadRecent(), loadAccessStatus()]);
+    await loadStoreDiscover({ refresh: false });
   } catch (error) {
     showToast(error.message);
   }

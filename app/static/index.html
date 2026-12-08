@@ -2,76 +2,269 @@
 <html lang="it">
   <head>
     <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <meta name="theme-color" content="#f2e7fb" />
-    <title>Proxi Library</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#000000" media="(prefers-color-scheme: dark)" />
+    <title>Proxy-Library</title>
+    <link
+      rel="icon"
+      type="image/svg+xml"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 84 84'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0%25' y1='0%25' x2='100%25' y2='100%25'%3E%3Cstop offset='0%25' stop-color='%23fa243c'/%3E%3Cstop offset='100%25' stop-color='%23fc3c44'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='84' height='84' rx='20' fill='%23000000'/%3E%3Cellipse cx='22.5' cy='65' rx='11.5' ry='8.8' transform='rotate(-18 22.5 65)' fill='url(%23g)'/%3E%3Cellipse cx='55.5' cy='57.5' rx='11.5' ry='8.8' transform='rotate(-18 55.5 57.5)' fill='url(%23g)'/%3E%3Cpath fill='url(%23g)' d='M27 21.5C27 19.2 28.6 17.3 30.8 16.8L61.5 9.6C64.1 9 66.5 11 66.5 13.7V55.5H60.5V23.8L33 30.2V63H27Z'/%3E%3C/svg%3E"
+    />
+    <link
+      rel="apple-touch-icon"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 84 84'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0%25' y1='0%25' x2='100%25' y2='100%25'%3E%3Cstop offset='0%25' stop-color='%23fa243c'/%3E%3Cstop offset='100%25' stop-color='%23fc3c44'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='84' height='84' rx='20' fill='%23000000'/%3E%3Cellipse cx='22.5' cy='65' rx='11.5' ry='8.8' transform='rotate(-18 22.5 65)' fill='url(%23g)'/%3E%3Cellipse cx='55.5' cy='57.5' rx='11.5' ry='8.8' transform='rotate(-18 55.5 57.5)' fill='url(%23g)'/%3E%3Cpath fill='url(%23g)' d='M27 21.5C27 19.2 28.6 17.3 30.8 16.8L61.5 9.6C64.1 9 66.5 11 66.5 13.7V55.5H60.5V23.8L33 30.2V63H27Z'/%3E%3C/svg%3E"
+    />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-    <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Playfair+Display:wght@500;600;700&display=swap" rel="stylesheet" />
-    <link rel="stylesheet" href="/static/styles.css?v=4" />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap"
+      rel="stylesheet"
+    />
+    <link rel="stylesheet" href="/static/styles.css?v=5" />
   </head>
   <body>
-    <div class="page-wash" aria-hidden="true"></div>
+    <div id="splashOverlay" class="splash-overlay" role="button" tabindex="0" aria-label="Salta animazione iniziale">
+      <div class="splash-aura" aria-hidden="true"></div>
+      <div class="splash-stage">
+        <div class="splash-note" aria-hidden="true">
+          <svg viewBox="0 0 84 84" width="84" height="84" xmlns="http://www.w3.org/2000/svg">
+            <defs>
+              <linearGradient id="splashNoteGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+                <stop offset="0%" stop-color="#fa243c" />
+                <stop offset="100%" stop-color="#fc3c44" />
+              </linearGradient>
+            </defs>
+            <ellipse cx="22.5" cy="65" rx="11.5" ry="8.8" transform="rotate(-18 22.5 65)" fill="url(#splashNoteGrad)" />
+            <ellipse cx="55.5" cy="57.5" rx="11.5" ry="8.8" transform="rotate(-18 55.5 57.5)" fill="url(#splashNoteGrad)" />
+            <path fill="url(#splashNoteGrad)" d="M27 21.5C27 19.2 28.6 17.3 30.8 16.8L61.5 9.6C64.1 9 66.5 11 66.5 13.7V55.5H60.5V23.8L33 30.2V63H27Z" />
+          </svg>
+        </div>
+        <div class="splash-wordmark" aria-label="Proxy-Library">
+          <span class="splash-char" style="--i:0">P</span><span class="splash-char" style="--i:1">r</span><span class="splash-char" style="--i:2">o</span><span class="splash-char" style="--i:3">x</span><span class="splash-char" style="--i:4">y</span><span class="splash-char" style="--i:5">-</span><span class="splash-char" style="--i:6">L</span><span class="splash-char" style="--i:7">i</span><span class="splash-char" style="--i:8">b</span><span class="splash-char" style="--i:9">r</span><span class="splash-char" style="--i:10">a</span><span class="splash-char" style="--i:11">r</span><span class="splash-char" style="--i:12">y</span>
+        </div>
+      </div>
+    </div>
+
+    <div class="ambient-bg" aria-hidden="true"></div>
+
     <header class="topbar">
-      <a class="brand" href="/" aria-label="Proxi Library, home">
-        <span class="brand-mark">L</span>
-        <span class="brand-name">proxi<span>library</span></span>
+      <a class="brand" href="/" aria-label="Proxy-Library, home">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 84 84" xmlns="http://www.w3.org/2000/svg">
+            <defs>
+              <linearGradient id="topbarNoteGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+                <stop offset="0%" stop-color="#fa243c" />
+                <stop offset="100%" stop-color="#fc3c44" />
+              </linearGradient>
+            </defs>
+            <ellipse cx="22.5" cy="65" rx="11.5" ry="8.8" transform="rotate(-18 22.5 65)" fill="url(#topbarNoteGrad)" />
+            <ellipse cx="55.5" cy="57.5" rx="11.5" ry="8.8" transform="rotate(-18 55.5 57.5)" fill="url(#topbarNoteGrad)" />
+            <path fill="url(#topbarNoteGrad)" d="M27 21.5C27 19.2 28.6 17.3 30.8 16.8L61.5 9.6C64.1 9 66.5 11 66.5 13.7V55.5H60.5V23.8L33 30.2V63H27Z" />
+          </svg>
+        </span>
+        <span class="brand-name">Proxy-Library</span>
       </a>
+
       <div class="topbar-actions">
-        <div class="access-indicator" id="accessIndicator" aria-live="polite">
+        <div class="access-indicator glass-pill" id="accessIndicator" aria-live="polite">
           <span class="status-dot"></span>
           <span id="accessLabel">Controllo sessione</span>
         </div>
-        <button class="icon-button" id="settingsOpen" type="button" aria-label="Apri impostazioni" title="Impostazioni">
-          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 8.5a3.5 3.5 0 1 0 0 7 3.5 3.5 0 0 0 0-7Z"/><path d="m19.4 15 .1.1a1.7 1.7 0 0 1-2.4 2.4l-.1-.1a1.7 1.7 0 0 0-2.9 1.2v.2a1.7 1.7 0 0 1-3.4 0v-.2a1.7 1.7 0 0 0-2.9-1.2l-.1.1a1.7 1.7 0 1 1-2.4-2.4l.1-.1a1.7 1.7 0 0 0-1.2-2.9H4a1.7 1.7 0 0 1 0-3.4h.2a1.7 1.7 0 0 0 1.2-2.9l-.1-.1a1.7 1.7 0 0 1 2.4-2.4l.1.1a1.7 1.7 0 0 0 2.9-1.2V2a1.7 1.7 0 0 1 3.4 0v.2a1.7 1.7 0 0 0 2.9 1.2l.1-.1a1.7 1.7 0 1 1 2.4 2.4l-.1.1a1.7 1.7 0 0 0 1.2 2.9h.2a1.7 1.7 0 0 1 0 3.4h-.2a1.7 1.7 0 0 0-1.2 2.9Z"/></svg>
+        <button class="glass-pill action-pill" id="topbarPrepareBtn" type="button" hidden>
+          Prepara sessione
+        </button>
+        <a
+          class="glass-pill action-pill accent-pill"
+          id="topbarRemoteLink"
+          href="/vnc/vnc.html?autoconnect=true&amp;resize=scale&amp;path=websockify"
+          target="_blank"
+          rel="noopener"
+          hidden
+        >
+          Browser noVNC
+        </a>
+        <button class="icon-button glass-pill" id="settingsOpen" type="button" aria-label="Apri impostazioni" title="Impostazioni">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M12 8.5a3.5 3.5 0 1 0 0 7 3.5 3.5 0 0 0 0-7Z" />
+            <path d="m19.4 15 .1.1a1.7 1.7 0 0 1-2.4 2.4l-.1-.1a1.7 1.7 0 0 0-2.9 1.2v.2a1.7 1.7 0 0 1-3.4 0v-.2a1.7 1.7 0 0 0-2.9-1.2l-.1.1a1.7 1.7 0 1 1-2.4-2.4l.1-.1a1.7 1.7 0 0 0-1.2-2.9H4a1.7 1.7 0 0 1 0-3.4h.2a1.7 1.7 0 0 0 1.2-2.9l-.1-.1a1.7 1.7 0 0 1 2.4-2.4l.1.1a1.7 1.7 0 0 0 2.9-1.2V2a1.7 1.7 0 0 1 3.4 0v.2a1.7 1.7 0 0 0 2.9 1.2l.1-.1a1.7 1.7 0 1 1 2.4 2.4l-.1.1a1.7 1.7 0 0 0 1.2 2.9h.2a1.7 1.7 0 0 1 0 3.4h-.2a1.7 1.7 0 0 0-1.2 2.9Z" />
+          </svg>
         </button>
       </div>
     </header>
 
     <main class="layout">
-      <section class="intro" aria-labelledby="pageTitle">
-        <div class="intro-copy">
-          <p class="eyebrow"><span class="eyebrow-line"></span> LA TUA LIBRERIA, DIRETTAMENTE SUL SERVER</p>
-          <h1 id="pageTitle">La musica trova<br /><em>casa qui.</em></h1>
-          <p class="intro-description">Cerca un brano o un album, controlla ogni traccia e scegli tu cosa aggiungere alla raccolta.</p>
+      <section class="store-hero" aria-labelledby="pageTitle">
+        <div class="hero-header">
+          <h1 id="pageTitle">Store</h1>
+          <span class="source-badge glass-pill">Sorgente: <strong id="activeService">Amazon Music</strong></span>
         </div>
-        <div class="vinyl-art" aria-hidden="true">
-          <div class="vinyl-disc"><div class="vinyl-label"><span>LL</span></div></div>
-          <span class="vinyl-caption">SIDE A&nbsp; / &nbsp;YOUR LIBRARY</span>
-        </div>
-      </section>
 
-      <section class="search-section" aria-label="Ricerca musicale">
-        <form class="search-form" id="searchForm">
-          <label class="search-label" for="searchInput">Cerca musica</label>
-          <div class="search-control">
-            <svg class="search-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.8" cy="10.8" r="6.8"/><path d="m16 16 4.5 4.5"/></svg>
-            <input id="searchInput" name="query" type="search" placeholder="Artista, canzone o album..." autocomplete="off" required minlength="2" maxlength="200" />
-            <button class="search-submit" type="submit"><span>Cerca</span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14M13 6l6 6-6 6"/></svg></button>
+        <div class="session-banner glass-card" id="sessionBanner" hidden>
+          <div class="session-banner-copy">
+            <strong>Sessione lucida.to non pronta</strong>
+            <p id="sessionBannerText">Prepara la sessione per sbloccare il catalogo Store e i download.</p>
           </div>
-          <p class="search-note">Risultati dalla sorgente <strong id="activeService">Amazon Music</strong></p>
+          <div class="session-banner-actions">
+            <button class="button-primary" id="bannerPrepareBtn" type="button">Prepara sessione</button>
+            <a
+              class="button-secondary"
+              id="bannerRemoteLink"
+              href="/vnc/vnc.html?autoconnect=true&amp;resize=scale&amp;path=websockify"
+              target="_blank"
+              rel="noopener"
+              hidden
+            >
+              Apri browser remoto
+            </a>
+          </div>
+        </div>
+
+        <form class="search-form glass-card" id="searchForm" aria-label="Ricerca musicale">
+          <div class="search-control">
+            <svg class="search-icon" viewBox="0 0 24 24" aria-hidden="true">
+              <circle cx="10.8" cy="10.8" r="6.8" />
+              <path d="m16 16 4.5 4.5" />
+            </svg>
+            <input
+              id="searchInput"
+              name="query"
+              type="search"
+              placeholder="Cerca artista, brano o album su lucida.to..."
+              autocomplete="off"
+              required
+              minlength="2"
+              maxlength="200"
+            />
+            <button class="search-submit" type="submit">
+              <span>Cerca</span>
+            </button>
+          </div>
+          <div class="source-switch" role="group" aria-label="Selettore sorgente">
+            <button class="source-pill is-active" type="button" data-service="amazon">Amazon Music</button>
+            <button class="source-pill" type="button" data-service="qobuz">Qobuz</button>
+            <button class="source-pill" type="button" data-service="grilledcheese">GrilledCheese</button>
+          </div>
         </form>
       </section>
 
-      <section class="activity-section" id="activitySection" aria-live="polite">
-        <div class="section-heading"><div><p class="eyebrow">IN CORSO</p><h2>Download in corso</h2></div></div>
-        <div class="job-list" id="jobList"><p class="empty-state">Tutto vuoto qui!</p></div>
-      </section>
-
-      <section class="results-section" id="resultsSection" hidden>
+      <section class="results-section glass-card" id="resultsSection" hidden>
         <div class="section-heading">
-          <div><p class="eyebrow">LA RICERCA</p><h2 id="resultsTitle">Risultati</h2></div>
-          <span class="result-count" id="resultCount"></span>
+          <div>
+            <p class="eyebrow">RICERCA</p>
+            <h2 id="resultsTitle">Risultati</h2>
+          </div>
+          <div class="section-tools">
+            <span class="result-count" id="resultCount"></span>
+            <button class="glass-pill small-pill" id="clearSearchBtn" type="button">Chiudi</button>
+          </div>
         </div>
         <div class="result-list" id="resultList"></div>
       </section>
 
-      <section class="recent-section">
+      <section class="store-section" id="storeArtistsSection" aria-label="Artisti della libreria">
+        <div class="section-heading">
+          <div>
+            <h2>Artisti più ascoltati</h2>
+            <p class="section-subtitle" id="artistsSubtitle">Dalla tua libreria Navidrome</p>
+          </div>
+          <div class="carousel-controls">
+            <button class="icon-circle glass-pill" id="artistPrev" type="button" aria-label="Artista precedente">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m15 18-6-6 6-6" /></svg>
+            </button>
+            <button class="icon-circle glass-pill" id="artistNext" type="button" aria-label="Artista successivo">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 18 6-6-6-6" /></svg>
+            </button>
+          </div>
+        </div>
+
+        <div class="artist-carousel" id="artistCarousel" tabindex="0" aria-roledescription="carousel">
+          <div class="artist-stage" id="artistStage">
+            <p class="empty-state">Caricamento artisti...</p>
+          </div>
+        </div>
+
+        <div class="latest-releases glass-card" id="latestReleasesSection">
+          <div class="latest-header">
+            <div>
+              <p class="eyebrow">ULTIME USCITE</p>
+              <h3 id="latestArtistName">Seleziona un artista</h3>
+            </div>
+            <span class="verified-chip">Verificati su lucida.to</span>
+          </div>
+          <div class="latest-grid" id="latestReleasesGrid">
+            <p class="empty-state">Caricamento uscite...</p>
+          </div>
+        </div>
+      </section>
+
+      <section class="store-section" id="recommendedSection" aria-label="Consigliati per te">
+        <div class="section-heading">
+          <div>
+            <h2>Consigliati per te</h2>
+            <p class="section-subtitle" id="recommendedSubtitle">Scelte verificate pronte al download</p>
+          </div>
+          <div class="recommended-controls">
+            <div class="mode-switch glass-pill" role="group" aria-label="Modalità consigliati">
+              <button class="mode-pill is-active" id="modeTasteBtn" type="button" data-mode="taste">Gusti</button>
+              <button class="mode-pill" id="modeRandomBtn" type="button" data-mode="random">Casuale</button>
+            </div>
+            <button class="icon-circle glass-pill" id="refreshStoreBtn" type="button" aria-label="Aggiorna consigliati" title="Aggiorna">
+              <svg viewBox="0 0 24 24" aria-hidden="true">
+                <path d="M21 12a9 9 0 1 1-2.64-6.36" />
+                <path d="M21 3v6h-6" />
+              </svg>
+            </button>
+          </div>
+        </div>
+
+        <div class="recommended-scroller" id="recommendedScroller">
+          <div class="recommended-pages" id="recommendedPages">
+            <p class="empty-state">Ricerca brani e album su lucida.to in corso...</p>
+          </div>
+        </div>
+        <div class="page-dots" id="recommendedDots" aria-label="Pagine consigliati">
+          <button class="page-dot is-active" type="button" data-page="0" aria-label="Pagina 1"></button>
+          <button class="page-dot" type="button" data-page="1" aria-label="Pagina 2"></button>
+          <button class="page-dot" type="button" data-page="2" aria-label="Pagina 3"></button>
+        </div>
+      </section>
+
+      <section class="store-section" id="randomTracksSection" aria-label="Brani casuali">
+        <div class="section-heading">
+          <div>
+            <h2>Brani casuali</h2>
+            <p class="section-subtitle">Brani non presenti in libreria</p>
+          </div>
+        </div>
+        <div class="random-track-list glass-card" id="randomTracksList">
+          <p class="empty-state">Caricamento brani non presenti in libreria...</p>
+        </div>
+      </section>
+
+      <section class="activity-section glass-card" id="activitySection" aria-live="polite">
+        <div class="section-heading">
+          <div>
+            <p class="eyebrow">IN CORSO</p>
+            <h2>Download in corso</h2>
+          </div>
+        </div>
+        <div class="job-list" id="jobList">
+          <p class="empty-state">Tutto vuoto qui!</p>
+        </div>
+      </section>
+
+      <section class="recent-section glass-card">
         <div class="section-heading recent-heading">
-          <div><p class="eyebrow">APPENA AGGIUNTE</p><h2>Scaricate di recente</h2></div>
+          <div>
+            <p class="eyebrow">APPENA AGGIUNTE</p>
+            <h2>Download recenti</h2>
+          </div>
           <span class="recent-mark">ULTIMI 12</span>
         </div>
-        <div class="recent-list" id="recentList"><p class="empty-state">La raccolta è pronta per il primo ascolto.</p></div>
+        <div class="recent-list" id="recentList">
+          <p class="empty-state">La raccolta è pronta per il primo ascolto.</p>
+        </div>
       </section>
 
       <footer class="footer-note">
@@ -80,10 +273,30 @@
       </footer>
     </main>
 
+    <div class="mini-player glass-card" id="miniPlayer" hidden aria-live="polite">
+      <div class="mini-player-art" id="miniPlayerArt"></div>
+      <div class="mini-player-info">
+        <strong id="miniPlayerTitle">Anteprima</strong>
+        <small id="miniPlayerArtist">30s Deezer</small>
+        <div class="mini-progress-track"><span id="miniProgressBar"></span></div>
+      </div>
+      <span class="mini-time" id="miniPlayerTime">0:30</span>
+      <button class="icon-circle mini-play-btn" id="miniPlayPause" type="button" aria-label="Pausa o riprendi anteprima">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 6h3v12H8zM13 6h3v12h-3z" /></svg>
+      </button>
+      <button class="icon-circle mini-close-btn" id="miniClose" type="button" aria-label="Chiudi anteprima">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18" /></svg>
+      </button>
+    </div>
+    <audio id="previewAudio" preload="none"></audio>
+
     <dialog class="settings-dialog" id="settingsDialog">
       <form class="dialog-inner" id="settingsForm" method="dialog">
         <div class="dialog-heading">
-          <div><p class="eyebrow">PREFERENZE</p><h2>Impostazioni</h2></div>
+          <div>
+            <p class="eyebrow">PREFERENZE</p>
+            <h2>Impostazioni</h2>
+          </div>
           <button class="icon-button dialog-close" id="settingsClose" type="button" aria-label="Chiudi impostazioni">×</button>
         </div>
         <label class="field-label" for="serviceSelect">Sorgente di ricerca</label>
@@ -93,15 +306,32 @@
           <option value="grilledcheese">GrilledCheese</option>
         </select>
         <label class="field-label" for="musicFolder">Cartella nella libreria</label>
-        <div class="path-field"><span id="musicRootLabel">/music</span><input id="musicFolder" name="music_folder" type="text" placeholder="Es. Rock/Jazz (vuoto = principale)" maxlength="400" /></div>
+        <div class="path-field">
+          <span id="musicRootLabel">/music</span>
+          <input id="musicFolder" name="music_folder" type="text" placeholder="Es. Rock/Jazz (vuoto = principale)" maxlength="400" />
+        </div>
         <p class="field-hint">La cartella deve trovarsi nel volume musicale montato su Docker. Le sottocartelle artista/album vengono create automaticamente.</p>
         <div class="session-box">
-          <div class="session-copy"><span class="session-icon">↗</span><div><strong>Sessione lucida.to</strong><small>Verifica tecnica richiesta dal downloader, separata dal login Google.</small></div></div>
+          <div class="session-copy">
+            <span class="session-icon">↗</span>
+            <div>
+              <strong>Sessione lucida.to</strong>
+              <small>Verifica tecnica richiesta dal downloader, separata dal login Google.</small>
+            </div>
+          </div>
           <button class="text-button" id="prepareAccess" type="button">Prepara</button>
         </div>
         <div class="session-remote" id="remoteBrowserBox" hidden>
           <p class="session-remote-note">Se Cloudflare richiede una verifica manuale, apri il browser remoto e completala nella finestra di Chromium.</p>
-          <a class="text-button remote-browser-link" id="openRemoteBrowser" href="/vnc/vnc.html?autoconnect=true&amp;resize=scale&amp;path=websockify" target="_blank" rel="noopener">Apri browser remoto</a>
+          <a
+            class="text-button remote-browser-link"
+            id="openRemoteBrowser"
+            href="/vnc/vnc.html?autoconnect=true&amp;resize=scale&amp;path=websockify"
+            target="_blank"
+            rel="noopener"
+          >
+            Apri browser remoto
+          </a>
         </div>
         <p class="form-message" id="settingsMessage" role="status"></p>
         <div class="dialog-actions">
@@ -113,18 +343,18 @@
 
     <dialog class="confirm-dialog" id="confirmDialog">
       <div class="confirm-inner">
-        <p class="eyebrow">ULTIMO CONTROLLO</p>
+        <p class="eyebrow">ANTEPRIMA &amp; DOWNLOAD</p>
         <h2 id="confirmTitle">Aggiungere alla raccolta?</h2>
         <p class="confirm-subtitle" id="confirmSubtitle"></p>
         <div class="confirm-track-preview" id="confirmTracks"></div>
         <div class="dialog-actions">
-          <button class="button-secondary" id="rejectDownload" type="button">Rifiuta</button>
+          <button class="button-secondary" id="rejectDownload" type="button">Annulla</button>
           <button class="button-primary" id="acceptDownload" type="button">Conferma download</button>
         </div>
       </div>
     </dialog>
 
     <div class="toast" id="toast" role="status" aria-live="polite"></div>
-    <script src="/static/app.js?v=3" defer></script>
+    <script src="/static/app.js?v=5" defer></script>
   </body>
 </html>

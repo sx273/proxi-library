@@ -7,6 +7,7 @@ import difflib
 import json
 import logging
 import os
+import random
 import re
 import shutil
 import sqlite3
@@ -37,12 +38,17 @@ from lucidadl.session import (
 APP_DIR = Path(__file__).resolve().parent
 DATA_DIR = Path(os.environ.get("DASHBOARD_DATA", "/data/dashboard"))
 MUSIC_ROOT = Path(os.environ.get("MUSIC_ROOT", "/music")).resolve()
+NAVIDROME_MUSIC_ROOT = os.environ.get("NAVIDROME_MUSIC_ROOT", "").strip()
 SETTINGS_FILE = DATA_DIR / "settings.json"
 DATABASE_FILE = DATA_DIR / "dashboard.sqlite3"
 ALLOWED_SERVICES = {"amazon", "qobuz", "grilledcheese"}
+AUDIO_EXTENSIONS = {".flac", ".mp3", ".m4a", ".aac", ".ogg", ".opus", ".wav", ".alac"}
 # lucidadl defaults Qobuz to "NL", which returns empty search results on lucida.to.
 lucida_api.COUNTRY_DEFAULTS["qobuz"] = "US"
 CANDIDATE_TTL_SECONDS = 15 * 60
+LIBRARY_CACHE_TTL_SECONDS = 180
+PREVIEW_CACHE_TTL_SECONDS = 30 * 60
+STORE_CACHE_TTL_SECONDS = 5 * 60
 NOVNC_DIR = Path(os.environ.get("NOVNC_DIR", "/usr/share/novnc"))
 VNC_HOST = "127.0.0.1"
 VNC_PORT = 5900
@@ -159,6 +165,36 @@ _access_state: dict[str, Any] = {
 }
 _connectivity_cache: dict[str, Any] = {"checked_at": 0.0, "online": True}
 _artwork_cache: dict[tuple[str, str], list[dict[str, Any]]] = {}
+_preview_cache: dict[tuple[str, str], tuple[float, str]] = {}
+_library_cache: dict[str, Any] = {"checked_at": 0.0, "data": None}
+_artist_info_cache: dict[str, tuple[float, dict[str, Any]]] = {}
+_store_cache: dict[tuple[str, str, str], tuple[float, dict[str, Any]]] = {}
+_artist_releases_cache: dict[tuple[str, str], tuple[float, list[dict[str, Any]]]] = {}
+
+FALLBACK_ARTISTS = [
+    "Lazza",
+    "tha Supreme",
+    "Marracash",
+    "Blanco",
+    "Sfera Ebbasta",
+    "Fred again..",
+    "Daft Punk",
+    "The Weeknd",
+]
+RANDOM_DISCOVERY_QUERIES = [
+    "pop hits",
+    "electronic dance",
+    "indie alternative",
+    "hip hop",
+    "italian rap",
+    "rock classics",
+    "r&b soul",
+    "synthwave",
+    "lo-fi beats",
+    "jazz fusion",
+    "nu disco",
+    "ambient electronic",
+]
 
 
 class SearchRequest(BaseModel):
@@ -475,9 +511,478 @@ def _is_artwork_url(url: str) -> bool:
     approved_host = (
         host == "mzstatic.com"
         or host.endswith(".mzstatic.com")
-        or host == "cdn-images.dzcdn.net"
+        or host == "dzcdn.net"
+        or host.endswith(".dzcdn.net")
     )
     return parsed.scheme == "https" and approved_host
+
+
+_IGNORED_FOLDER_NAMES = {
+    "music",
+    "musica",
+    "downloads",
+    "download",
+    "library",
+    "navidrome",
+    "unknown artist",
+    "unknown",
+    "various artists",
+    "compilations",
+    "flac",
+    "mp3",
+    "alac",
+    "m4a",
+}
+_DISC_FOLDER_RE = re.compile(r"^(?:disc|cd|disk)\s*[-_.]?\s*\d+$", re.IGNORECASE)
+_TRACK_PREFIX_RE = re.compile(
+    r"^\s*(?:(?:\d{1,2}[-.])?\d{1,3}\s*[-._)\]]+\s+|0\d\s+(?=[A-Za-zÀ-ÿ(\[]))"
+)
+_EDITION_SUFFIX_RE = re.compile(
+    r"\s*[\(\[]\s*(?:feat\.?|ft\.?|remaster(?:ed)?|deluxe|explicit|clean|bonus track|live|radio edit|version).*?[\)\]]",
+    re.IGNORECASE,
+)
+
+
+def _strip_track_prefix(stem: str) -> str:
+    """Remove leading track numbers like '01 - ' or '1-02.' from a filename stem."""
+    cleaned = _TRACK_PREFIX_RE.sub("", stem).strip()
+    return cleaned or stem.strip()
+
+
+def _core_title(value: str) -> str:
+    """Strip common featured/edition annotations for resilient library matching."""
+    stripped = _EDITION_SUFFIX_RE.sub("", value).strip()
+    return stripped or value.strip()
+
+
+def _invalidate_library_cache() -> None:
+    """Clear cached Navidrome library and store discovery results after downloads."""
+    _library_cache["checked_at"] = 0.0
+    _library_cache["data"] = None
+    _store_cache.clear()
+
+
+def _library_scan_roots() -> list[Path]:
+    """Build the ordered list of Navidrome library roots to scan recursively."""
+    candidates: list[Path] = [MUSIC_ROOT]
+    if NAVIDROME_MUSIC_ROOT:
+        candidates.append(Path(NAVIDROME_MUSIC_ROOT).expanduser().resolve())
+    parent = MUSIC_ROOT.parent
+    if parent != Path("/") and len(parent.parts) > 1 and parent.is_dir():
+        candidates.append(parent)
+    unique: list[Path] = []
+    for root in candidates:
+        try:
+            resolved = root.resolve()
+        except OSError:
+            continue
+        if resolved.is_dir() and not any(
+            resolved == existing or existing in resolved.parents for existing in unique
+        ):
+            # If parent precedes child, replace child; if child came first, keep both deduplicated via visited dirs.
+            unique.append(resolved)
+    return unique
+
+
+def _parse_audio_path(
+    rel_parts: tuple[str, ...],
+) -> tuple[str, str, str]:
+    """Extract (artist, album, title) hints from a relative audio file path."""
+    if not rel_parts:
+        return "", "", ""
+    parts = list(rel_parts)
+    if len(parts) > 2 and parts[0].lower() in {"music", "musica", "downloads"}:
+        parts = parts[1:]
+    stem = Path(parts[-1]).stem
+    title = _strip_track_prefix(stem)
+    dir_parts = parts[:-1]
+    while dir_parts and _DISC_FOLDER_RE.match(dir_parts[-1]):
+        dir_parts.pop()
+    while dir_parts and dir_parts[0].lower() in _IGNORED_FOLDER_NAMES:
+        dir_parts.pop(0)
+
+    artist = ""
+    album = ""
+    if len(dir_parts) >= 2:
+        artist = dir_parts[-2].strip()
+        album = dir_parts[-1].strip()
+    elif len(dir_parts) == 1:
+        artist = dir_parts[0].strip()
+
+    if not artist and " - " in title:
+        maybe_artist, maybe_title = title.split(" - ", 1)
+        if maybe_artist.strip() and maybe_title.strip():
+            artist = maybe_artist.strip()
+            title = _strip_track_prefix(maybe_title.strip())
+    if artist.lower() in _IGNORED_FOLDER_NAMES:
+        artist = ""
+    return artist, album, title
+
+
+def _scan_navidrome_library(force: bool = False) -> dict[str, Any]:
+    """Recursively index Navidrome audio files and SQLite download history."""
+    now = time.monotonic()
+    if (
+        not force
+        and _library_cache["data"] is not None
+        and (now - _library_cache["checked_at"]) < LIBRARY_CACHE_TTL_SECONDS
+    ):
+        return _library_cache["data"]
+
+    artist_counts: dict[str, int] = {}
+    artist_display: dict[str, str] = {}
+    track_keys: set[tuple[str, str]] = set()
+    track_titles_no_artist: set[str] = set()
+    all_track_titles: set[str] = set()
+    album_keys: set[tuple[str, str]] = set()
+    scanned_files = 0
+    seen_files: set[Path] = set()
+    skip_dirs = {".git", "__pycache__", "node_modules", ".venv", "venv", "@eaDir", "#recycle"}
+
+    def record_entry(artist: str, album: str, title: str, kind: str = "track") -> None:
+        norm_a = _normalized_text(artist)
+        norm_t = _normalized_text(title)
+        norm_core_t = _normalized_text(_core_title(title))
+        norm_alb = _normalized_text(album)
+        norm_core_alb = _normalized_text(_core_title(album))
+        if norm_a and artist.strip().lower() not in _IGNORED_FOLDER_NAMES:
+            artist_counts[norm_a] = artist_counts.get(norm_a, 0) + 1
+            artist_display.setdefault(norm_a, artist.strip())
+        if kind == "album":
+            target_alb = norm_alb or norm_t
+            target_core_alb = norm_core_alb or norm_core_t
+            if target_alb:
+                album_keys.add((norm_a, target_alb))
+            if target_core_alb:
+                album_keys.add((norm_a, target_core_alb))
+            return
+        if norm_t:
+            all_track_titles.add(norm_t)
+            if norm_a:
+                track_keys.add((norm_a, norm_t))
+            else:
+                track_titles_no_artist.add(norm_t)
+        if norm_core_t:
+            all_track_titles.add(norm_core_t)
+            if norm_a:
+                track_keys.add((norm_a, norm_core_t))
+            else:
+                track_titles_no_artist.add(norm_core_t)
+        if norm_alb:
+            album_keys.add((norm_a, norm_alb))
+        if norm_core_alb:
+            album_keys.add((norm_a, norm_core_alb))
+
+    for root in _library_scan_roots():
+        try:
+            for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+                dirnames[:] = [
+                    d for d in dirnames if not d.startswith(".") and d not in skip_dirs
+                ]
+                current_dir = Path(dirpath)
+                for filename in filenames:
+                    if Path(filename).suffix.lower() not in AUDIO_EXTENSIONS:
+                        continue
+                    file_path = current_dir / filename
+                    try:
+                        resolved_file = file_path.resolve()
+                    except OSError:
+                        resolved_file = file_path
+                    if resolved_file in seen_files:
+                        continue
+                    seen_files.add(resolved_file)
+                    scanned_files += 1
+                    try:
+                        rel = file_path.relative_to(root)
+                    except ValueError:
+                        rel = Path(filename)
+                    artist, album, title = _parse_audio_path(rel.parts)
+                    record_entry(artist, album, title, kind="track")
+        except OSError as exc:
+            logger.debug("Library scan skipped %s: %s", root, exc)
+
+    if DATABASE_FILE.is_file():
+        try:
+            with sqlite3.connect(DATABASE_FILE) as connection:
+                connection.row_factory = sqlite3.Row
+                rows = connection.execute(
+                    "SELECT title, artist, album, kind, files FROM downloads"
+                ).fetchall()
+            for row in rows:
+                row_artist = str(row["artist"] or "")
+                row_title = str(row["title"] or "")
+                row_album = str(row["album"] or "")
+                row_kind = str(row["kind"] or "track")
+                primary_artist = row_artist.split(",")[0].strip() if row_artist else ""
+                record_entry(primary_artist, row_album, row_title, kind=row_kind)
+                try:
+                    files = json.loads(row["files"] or "[]")
+                except (ValueError, TypeError):
+                    files = []
+                if isinstance(files, list):
+                    for saved in files:
+                        saved_path = Path(str(saved))
+                        f_artist, f_album, f_title = _parse_audio_path(saved_path.parts[-3:])
+                        record_entry(f_artist or primary_artist, f_album or row_album, f_title, kind="track")
+        except sqlite3.Error as exc:
+            logger.debug("SQLite library scan error: %s", exc)
+
+    artists = [
+        {"name": artist_display[norm_a], "norm": norm_a, "count": count}
+        for norm_a, count in sorted(
+            artist_counts.items(), key=lambda entry: (-entry[1], artist_display[entry[0]].lower())
+        )
+    ]
+    data = {
+        "artists": artists,
+        "artist_names": [entry["name"] for entry in artists],
+        "track_keys": track_keys,
+        "track_titles_no_artist": track_titles_no_artist,
+        "all_track_titles": all_track_titles,
+        "album_keys": album_keys,
+        "scanned_files": scanned_files,
+    }
+    _library_cache["checked_at"] = now
+    _library_cache["data"] = data
+    return data
+
+
+def _artists_match(norm_a: str, norm_b: str) -> bool:
+    """Return True if two normalized artist strings refer to the same artist."""
+    if not norm_a or not norm_b:
+        return False
+    if norm_a == norm_b or norm_a in norm_b or norm_b in norm_a:
+        return True
+    return difflib.SequenceMatcher(None, norm_a, norm_b).ratio() >= 0.86
+
+
+def _is_owned(
+    library: dict[str, Any],
+    title: str,
+    artist: str = "",
+    album: str = "",
+    kind: str = "track",
+) -> bool:
+    """Return True if the track or album already exists in Navidrome or SQLite."""
+    norm_t = _normalized_text(title)
+    norm_core_t = _normalized_text(_core_title(title))
+    norm_a = _normalized_text(artist)
+    norm_alb = _normalized_text(album)
+    if not norm_t and not norm_alb:
+        return False
+
+    if kind == "album":
+        if (norm_a, norm_t) in library["album_keys"] or (norm_a, norm_core_t) in library["album_keys"]:
+            return True
+        for lib_a, lib_alb in library["album_keys"]:
+            if not lib_alb:
+                continue
+            if norm_a and lib_a and not _artists_match(norm_a, lib_a):
+                continue
+            if difflib.SequenceMatcher(None, norm_core_t or norm_t, lib_alb).ratio() >= 0.88:
+                return True
+        return False
+
+    if (norm_a, norm_t) in library["track_keys"] or (norm_a, norm_core_t) in library["track_keys"]:
+        return True
+    if norm_t in library["track_titles_no_artist"] or norm_core_t in library["track_titles_no_artist"]:
+        return True
+    for lib_a, lib_t in library["track_keys"]:
+        if norm_a and lib_a and not _artists_match(norm_a, lib_a):
+            continue
+        if (
+            lib_t == norm_t
+            or lib_t == norm_core_t
+            or difflib.SequenceMatcher(None, norm_core_t or norm_t, lib_t).ratio() >= 0.90
+        ):
+            return True
+    return False
+
+
+async def _fetch_deezer_preview(
+    title: str, artist: str = "", force_refresh: bool = False
+) -> str:
+    """Query Deezer's public API for a 30-second MP3 preview URL and cache it."""
+    norm_title = _normalized_text(title)
+    norm_artist = _normalized_text(artist)
+    if not norm_title:
+        return ""
+    cache_key = (norm_title, norm_artist)
+    now = time.monotonic()
+    if not force_refresh and cache_key in _preview_cache:
+        cached_at, cached_url = _preview_cache[cache_key]
+        if (now - cached_at) < PREVIEW_CACHE_TTL_SECONDS:
+            return cached_url
+
+    query = " ".join(part for part in (title.strip(), artist.strip()) if part)
+    preview_url = ""
+    try:
+        async with httpx.AsyncClient(timeout=8) as client:
+            response = await client.get(
+                "https://api.deezer.com/search/track",
+                params={"q": query, "limit": 12},
+            )
+            response.raise_for_status()
+            items = response.json().get("data", [])
+    except (httpx.HTTPError, ValueError, AttributeError):
+        items = []
+
+    if isinstance(items, list):
+        best_score = 0.0
+        core_target = _normalized_text(_core_title(title))
+        for item in items:
+            candidate_preview = str(item.get("preview") or "").strip()
+            if not candidate_preview.startswith("https://"):
+                continue
+            item_title = _normalized_text(str(item.get("title") or ""))
+            item_core = _normalized_text(_core_title(str(item.get("title") or "")))
+            artist_obj = item.get("artist") if isinstance(item.get("artist"), dict) else {}
+            item_artist = _normalized_text(str(artist_obj.get("name") or ""))
+            title_score = max(
+                difflib.SequenceMatcher(None, norm_title, item_title).ratio(),
+                difflib.SequenceMatcher(None, core_target, item_core).ratio(),
+            )
+            artist_score = 1.0
+            if norm_artist:
+                artist_score = difflib.SequenceMatcher(None, norm_artist, item_artist).ratio()
+                if norm_artist in item_artist or item_artist in norm_artist:
+                    artist_score = max(artist_score, 0.95)
+            if title_score < 0.72 or (norm_artist and artist_score < 0.62):
+                continue
+            score = title_score * 0.65 + artist_score * 0.35
+            if score > best_score:
+                best_score = score
+                preview_url = candidate_preview
+
+    if len(_preview_cache) >= 400:
+        _preview_cache.pop(next(iter(_preview_cache)))
+    _preview_cache[cache_key] = (now, preview_url)
+    return preview_url
+
+
+async def _fetch_deezer_artist_info(artist_name: str) -> dict[str, Any]:
+    """Fetch artist portrait, recent albums, top tracks, and related artists from Deezer."""
+    norm_key = _normalized_text(artist_name)
+    now = time.monotonic()
+    if norm_key in _artist_info_cache:
+        cached_at, cached_data = _artist_info_cache[norm_key]
+        if (now - cached_at) < STORE_CACHE_TTL_SECONDS * 4:
+            return cached_data
+
+    info: dict[str, Any] = {
+        "id": None,
+        "name": artist_name,
+        "picture_url": "",
+        "albums": [],
+        "tracks": [],
+        "related": [],
+    }
+    try:
+        async with httpx.AsyncClient(timeout=8) as client:
+            search_resp = await client.get(
+                "https://api.deezer.com/search/artist",
+                params={"q": artist_name, "limit": 5},
+            )
+            search_resp.raise_for_status()
+            artists = search_resp.json().get("data", [])
+            chosen = None
+            for entry in artists if isinstance(artists, list) else []:
+                entry_name = _normalized_text(str(entry.get("name") or ""))
+                if entry_name == norm_key or difflib.SequenceMatcher(None, norm_key, entry_name).ratio() >= 0.8:
+                    chosen = entry
+                    break
+            if not chosen and isinstance(artists, list) and artists:
+                chosen = artists[0]
+            if chosen:
+                artist_id = chosen.get("id")
+                picture = str(chosen.get("picture_xl") or chosen.get("picture_big") or "")
+                info["id"] = artist_id
+                info["name"] = str(chosen.get("name") or artist_name)
+                if _is_artwork_url(picture):
+                    info["picture_url"] = picture
+                if artist_id:
+                    albums_resp, top_resp, related_resp = await asyncio.gather(
+                        client.get(f"https://api.deezer.com/artist/{artist_id}/albums", params={"limit": 12}),
+                        client.get(f"https://api.deezer.com/artist/{artist_id}/top", params={"limit": 10}),
+                        client.get(f"https://api.deezer.com/artist/{artist_id}/related", params={"limit": 8}),
+                        return_exceptions=True,
+                    )
+                    if isinstance(albums_resp, httpx.Response) and albums_resp.status_code == 200:
+                        albums = albums_resp.json().get("data", [])
+                        if isinstance(albums, list):
+                            albums.sort(key=lambda a: str(a.get("release_date") or ""), reverse=True)
+                            info["albums"] = [
+                                {
+                                    "title": str(a.get("title") or ""),
+                                    "release_date": str(a.get("release_date") or ""),
+                                    "cover": str(a.get("cover_xl") or a.get("cover_big") or ""),
+                                }
+                                for a in albums
+                                if a.get("title")
+                            ]
+                    if isinstance(top_resp, httpx.Response) and top_resp.status_code == 200:
+                        tracks = top_resp.json().get("data", [])
+                        if isinstance(tracks, list):
+                            info["tracks"] = [
+                                {
+                                    "title": str(t.get("title") or ""),
+                                    "preview": str(t.get("preview") or ""),
+                                }
+                                for t in tracks
+                                if t.get("title")
+                            ]
+                    if isinstance(related_resp, httpx.Response) and related_resp.status_code == 200:
+                        related = related_resp.json().get("data", [])
+                        if isinstance(related, list):
+                            info["related"] = [
+                                str(r.get("name") or "")
+                                for r in related
+                                if r.get("name")
+                            ]
+    except (httpx.HTTPError, ValueError, AttributeError):
+        pass
+
+    if not info["picture_url"]:
+        itunes_albums = await _fetch_artwork_catalog(artist_name, "album")
+        if itunes_albums:
+            art = str(itunes_albums[0].get("artworkUrl100") or "")
+            if _is_artwork_url(art):
+                info["picture_url"] = re.sub(r"/\d+x\d+bb(?=\.)", "/400x400bb", art)
+
+    if len(_artist_info_cache) >= 200:
+        _artist_info_cache.pop(next(iter(_artist_info_cache)))
+    _artist_info_cache[norm_key] = (now, info)
+    return info
+
+
+async def _fetch_deezer_charts() -> dict[str, list[dict[str, str]]]:
+    """Fetch public Deezer chart tracks and albums to seed random store discovery."""
+    tracks_out: list[dict[str, str]] = []
+    albums_out: list[dict[str, str]] = []
+    try:
+        async with httpx.AsyncClient(timeout=8) as client:
+            t_resp, a_resp = await asyncio.gather(
+                client.get("https://api.deezer.com/chart/0/tracks", params={"limit": 30}),
+                client.get("https://api.deezer.com/chart/0/albums", params={"limit": 25}),
+                return_exceptions=True,
+            )
+            if isinstance(t_resp, httpx.Response) and t_resp.status_code == 200:
+                for item in t_resp.json().get("data", []) or []:
+                    artist = item.get("artist") if isinstance(item.get("artist"), dict) else {}
+                    if item.get("title") and artist.get("name"):
+                        tracks_out.append(
+                            {"title": str(item["title"]), "artist": str(artist["name"])}
+                        )
+            if isinstance(a_resp, httpx.Response) and a_resp.status_code == 200:
+                for item in a_resp.json().get("data", []) or []:
+                    artist = item.get("artist") if isinstance(item.get("artist"), dict) else {}
+                    if item.get("title") and artist.get("name"):
+                        albums_out.append(
+                            {"title": str(item["title"]), "artist": str(artist["name"])}
+                        )
+    except (httpx.HTTPError, ValueError, AttributeError):
+        pass
+    return {"tracks": tracks_out, "albums": albums_out}
 
 
 def _save_download(
@@ -583,6 +1088,9 @@ async def update_settings(body: SettingsRequest) -> dict[str, str]:
         raise HTTPException(status_code=422, detail=f"Cartella non scrivibile: {exc}") from exc
     settings = {"service": body.service, "music_folder": folder}
     _write_settings(settings)
+    _store_cache.clear()
+    _artist_releases_cache.clear()
+    _invalidate_library_cache()
     return await get_settings()
 
 
@@ -879,6 +1387,478 @@ if NOVNC_DIR.is_dir():
     app.mount("/vnc", StaticFiles(directory=NOVNC_DIR), name="novnc")
 
 
+def _register_candidate(
+    kind: str,
+    item: dict[str, Any],
+    service: str,
+    artwork_url: str = "",
+    preview_url: str = "",
+) -> dict[str, Any]:
+    """Store a verified lucida.to item in _candidates and return its public card payload."""
+    item_copy = dict(item)
+    if artwork_url:
+        item_copy["artwork_url"] = artwork_url
+    if preview_url:
+        item_copy["preview_url"] = preview_url
+    candidate_id = uuid.uuid4().hex
+    _candidates[candidate_id] = {
+        "id": candidate_id,
+        "kind": kind,
+        "item": item_copy,
+        "service": service,
+        "expires_at": time.time() + CANDIDATE_TTL_SECONDS,
+        "preview": None,
+    }
+    return {
+        "id": candidate_id,
+        "kind": kind,
+        "title": item_copy.get("title") or "Titolo sconosciuto",
+        "artist": item_copy.get("artist") or "Artista sconosciuto",
+        "album": item_copy.get("album") or "",
+        "artwork_url": item_copy.get("artwork_url", ""),
+        "preview_url": item_copy.get("preview_url", ""),
+    }
+
+
+async def _enrich_store_items(
+    pairs: list[tuple[str, dict[str, Any]]],
+    service: str,
+    query_hint: str = "",
+) -> list[dict[str, Any]]:
+    """Enrich lucida.to items with artwork, Deezer 30s previews, and candidate IDs."""
+    if not pairs:
+        return []
+    artwork_albums, artwork_tracks = (
+        await asyncio.gather(
+            _fetch_artwork_catalog(query_hint, "album"),
+            _fetch_artwork_catalog(query_hint, "track"),
+        )
+        if query_hint
+        else ([], [])
+    )
+    art_sem = asyncio.Semaphore(4)
+    prev_sem = asyncio.Semaphore(4)
+
+    async def resolve_art(kind: str, item: dict[str, Any]) -> str:
+        return await _candidate_artwork(
+            item, kind, query_hint, artwork_albums, artwork_tracks, art_sem
+        )
+
+    async def resolve_prev(kind: str, item: dict[str, Any]) -> str:
+        if kind != "track":
+            return ""
+        async with prev_sem:
+            return await _fetch_deezer_preview(
+                str(item.get("title") or ""), str(item.get("artist") or "")
+            )
+
+    artworks, previews = await asyncio.gather(
+        asyncio.gather(*(resolve_art(kind, item) for kind, item in pairs)),
+        asyncio.gather(*(resolve_prev(kind, item) for kind, item in pairs)),
+    )
+    return [
+        _register_candidate(kind, item, service, artwork_url=art, preview_url=prev)
+        for (kind, item), art, prev in zip(pairs, artworks, previews)
+    ]
+
+
+@app.get("/api/preview-audio")
+async def preview_audio(title: str, artist: str = "") -> dict[str, str]:
+    """Fetch a fresh 30-second Deezer preview URL on demand."""
+    clean_title = title.strip()
+    if not clean_title:
+        raise HTTPException(status_code=422, detail="Titolo mancante per l'anteprima audio.")
+    url = await _fetch_deezer_preview(clean_title, artist.strip(), force_refresh=True)
+    return {"preview_url": url}
+
+
+async def _search_lucida_safe(
+    client: LucidaClient,
+    query: str,
+    service: str,
+    sem: asyncio.Semaphore,
+) -> tuple[dict[str, Any] | None, Exception | None]:
+    """Run one bounded lucida.to search and capture errors without crashing discovery."""
+    async with sem:
+        try:
+            res = await client.search(query, service)
+            return res if isinstance(res, dict) else {}, None
+        except Exception as exc:
+            return None, exc
+
+
+async def _build_artist_releases(
+    client: LucidaClient,
+    artist_name: str,
+    service: str,
+    sem: asyncio.Semaphore,
+    force: bool = False,
+) -> tuple[list[dict[str, Any]], bool]:
+    """Find the latest releases for an artist and verify each one on lucida.to."""
+    cache_key = (service, _normalized_text(artist_name))
+    now = time.monotonic()
+    if not force and cache_key in _artist_releases_cache:
+        cached_at, cached_items = _artist_releases_cache[cache_key]
+        if (now - cached_at) < STORE_CACHE_TTL_SECONDS:
+            valid_items = [item for item in cached_items if item["id"] in _candidates]
+            if len(valid_items) == len(cached_items):
+                for item in valid_items:
+                    _candidates[item["id"]]["expires_at"] = time.time() + CANDIDATE_TTL_SECONDS
+                return valid_items, False
+
+    artist_info = await _fetch_deezer_artist_info(artist_name)
+    queries = [f"{artist_name} {alb['title']}" for alb in artist_info.get("albums", [])[:3]]
+    queries.append(artist_name)
+    seen_queries: list[str] = []
+    for q in queries:
+        qn = _normalized_text(q)
+        if qn and qn not in {_normalized_text(x) for x in seen_queries}:
+            seen_queries.append(q)
+
+    responses = await asyncio.gather(
+        *(_search_lucida_safe(client, q, service, sem) for q in seen_queries[:4])
+    )
+    session_error = False
+    norm_target = _normalized_text(artist_name)
+    seen_items: set[tuple[str, str, str]] = set()
+    picked: list[tuple[str, dict[str, Any]]] = []
+
+    for res, exc in responses:
+        if exc is not None:
+            _invalidate_on_session_error(exc)
+            session_error = True
+            continue
+        if not res:
+            continue
+        for kind, key in (("album", "albums"), ("track", "tracks")):
+            for item in (res.get(key) or [])[:8]:
+                item_artist = _normalized_text(str(item.get("artist") or ""))
+                item_title = _normalized_text(str(item.get("title") or ""))
+                if not item_title or not item.get("url"):
+                    continue
+                if item_artist and not _artists_match(norm_target, item_artist):
+                    continue
+                dedup_key = (kind, item_title, item_artist)
+                if dedup_key in seen_items:
+                    continue
+                seen_items.add(dedup_key)
+                picked.append((kind, item))
+                if len(picked) >= 8:
+                    break
+            if len(picked) >= 8:
+                break
+        if len(picked) >= 8:
+            break
+
+    enriched = await _enrich_store_items(picked[:8], service, query_hint=artist_name)
+    if enriched:
+        if len(_artist_releases_cache) >= 80:
+            _artist_releases_cache.pop(next(iter(_artist_releases_cache)))
+        _artist_releases_cache[cache_key] = (now, enriched)
+    return enriched, session_error
+
+
+@app.get("/api/store/artist-releases")
+async def store_artist_releases(artist: str, refresh: bool = False) -> dict[str, Any]:
+    """Return latest releases for a given artist verified as downloadable on lucida.to."""
+    artist_name = artist.strip()
+    if not artist_name:
+        raise HTTPException(status_code=422, detail="Artista mancante.")
+    settings = _read_settings()
+    service = settings["service"]
+    _clearance, user_agent = load_clearance()
+    if not user_agent:
+        return {"lucida_ready": False, "artist": artist_name, "releases": []}
+
+    cache_key = (service, _normalized_text(artist_name))
+    now = time.monotonic()
+    if not refresh and cache_key in _artist_releases_cache:
+        cached_at, cached_items = _artist_releases_cache[cache_key]
+        if (now - cached_at) < STORE_CACHE_TTL_SECONDS and all(
+            item["id"] in _candidates for item in cached_items
+        ):
+            for item in cached_items:
+                _candidates[item["id"]]["expires_at"] = time.time() + CANDIDATE_TTL_SECONDS
+            return {"lucida_ready": True, "artist": artist_name, "releases": cached_items}
+
+    try:
+        client, _country = await _open_client(service)
+    except HTTPException:
+        return {"lucida_ready": False, "artist": artist_name, "releases": []}
+    try:
+        sem = asyncio.Semaphore(3)
+        releases, session_error = await _build_artist_releases(
+            client, artist_name, service, sem, force=refresh
+        )
+        return {
+            "lucida_ready": not (session_error and not releases),
+            "artist": artist_name,
+            "releases": releases,
+        }
+    finally:
+        await client.aclose()
+
+
+@app.get("/api/store/discover")
+async def store_discover(
+    mode: str = "taste",
+    refresh: bool = False,
+    artist: str = "",
+) -> dict[str, Any]:
+    """Build the Store feed from the Navidrome library and verify items on lucida.to."""
+    mode = "random" if mode == "random" else "taste"
+    settings = _read_settings()
+    service = settings["service"]
+    library = await asyncio.to_thread(_scan_navidrome_library, refresh)
+
+    artist_names = list(library["artist_names"])
+    if len(artist_names) < 4:
+        existing_norm = {_normalized_text(name) for name in artist_names}
+        for seed in FALLBACK_ARTISTS:
+            if _normalized_text(seed) not in existing_norm:
+                artist_names.append(seed)
+                existing_norm.add(_normalized_text(seed))
+    carousel_names = artist_names[:8]
+    if refresh and len(artist_names) > 8:
+        top_slice = artist_names[:4]
+        extra_pool = artist_names[4:20]
+        random.shuffle(extra_pool)
+        carousel_names = top_slice + extra_pool[:4]
+
+    active_artist = artist.strip() or (carousel_names[0] if carousel_names else FALLBACK_ARTISTS[0])
+    if _normalized_text(active_artist) not in {_normalized_text(n) for n in carousel_names}:
+        carousel_names = [active_artist] + carousel_names[:7]
+
+    artist_infos = await asyncio.gather(
+        *(_fetch_deezer_artist_info(name) for name in carousel_names)
+    )
+    artist_cards = [
+        {
+            "name": name,
+            "picture_url": info.get("picture_url", ""),
+            "track_count": next(
+                (entry["count"] for entry in library["artists"] if entry["norm"] == _normalized_text(name)),
+                0,
+            ),
+        }
+        for name, info in zip(carousel_names, artist_infos)
+    ]
+
+    _clearance, user_agent = load_clearance()
+    if not user_agent:
+        return {
+            "lucida_ready": False,
+            "service": service,
+            "mode": mode,
+            "library_stats": {
+                "artists": len(library["artists"]),
+                "files": library["scanned_files"],
+            },
+            "artists": artist_cards,
+            "active_artist": active_artist,
+            "latest_releases": [],
+            "recommended": [],
+            "random_tracks": [],
+            "message": "Sessione lucida.to non pronta. Prepara la sessione per esplorare i brani scaricabili.",
+        }
+
+    cache_key = (service, mode, _normalized_text(active_artist))
+    now = time.monotonic()
+    if not refresh and cache_key in _store_cache:
+        cached_at, cached_payload = _store_cache[cache_key]
+        if (now - cached_at) < STORE_CACHE_TTL_SECONDS:
+            all_items = (
+                cached_payload.get("latest_releases", [])
+                + cached_payload.get("recommended", [])
+                + cached_payload.get("random_tracks", [])
+            )
+            if all(item["id"] in _candidates for item in all_items):
+                for item in all_items:
+                    _candidates[item["id"]]["expires_at"] = time.time() + CANDIDATE_TTL_SECONDS
+                return cached_payload
+
+    try:
+        client, _country = await _open_client(service)
+    except HTTPException:
+        return {
+            "lucida_ready": False,
+            "service": service,
+            "mode": mode,
+            "library_stats": {
+                "artists": len(library["artists"]),
+                "files": library["scanned_files"],
+            },
+            "artists": artist_cards,
+            "active_artist": active_artist,
+            "latest_releases": [],
+            "recommended": [],
+            "random_tracks": [],
+            "message": "Sessione lucida.to scaduta o non pronta. Prepara la sessione.",
+        }
+
+    try:
+        _prune_candidates()
+        sem = asyncio.Semaphore(3)
+        latest_releases, latest_session_err = await _build_artist_releases(
+            client, active_artist, service, sem, force=refresh
+        )
+
+        # Build query seeds for Recommended (18 items = 3 pages x 6) and Random Tracks (not in library)
+        rec_queries: list[str] = []
+        if mode == "taste":
+            related_pool: list[str] = []
+            for info in artist_infos[:4]:
+                related_pool.extend(info.get("related", [])[:4])
+            random.shuffle(related_pool)
+            for rel_artist in related_pool:
+                if _normalized_text(rel_artist) not in {_normalized_text(q) for q in rec_queries}:
+                    rec_queries.append(rel_artist)
+                if len(rec_queries) >= 6:
+                    break
+            for info in artist_infos[:3]:
+                for alb in info.get("albums", [])[:3]:
+                    if not _is_owned(library, alb["title"], info["name"], alb["title"], kind="album"):
+                        rec_queries.append(f"{info['name']} {alb['title']}")
+                        break
+        charts = await _fetch_deezer_charts()
+        chart_seeds = [f"{item['artist']} {item['title']}" for item in charts.get("albums", [])[:10]]
+        chart_seeds += [f"{item['artist']} {item['title']}" for item in charts.get("tracks", [])[:12]]
+        random.shuffle(chart_seeds)
+        if mode == "random" or len(rec_queries) < 6:
+            genre_pool = list(RANDOM_DISCOVERY_QUERIES)
+            random.shuffle(genre_pool)
+            for seed in chart_seeds + genre_pool:
+                if _normalized_text(seed) not in {_normalized_text(q) for q in rec_queries}:
+                    rec_queries.append(seed)
+                if len(rec_queries) >= 9:
+                    break
+
+        random_queries = list(chart_seeds[:4]) + random.sample(
+            RANDOM_DISCOVERY_QUERIES, k=min(4, len(RANDOM_DISCOVERY_QUERIES))
+        )
+        # Deduplicate query list to minimize redundant lucida.to calls
+        all_queries: list[str] = []
+        seen_q: set[str] = set()
+        for q in rec_queries[:8] + random_queries:
+            qn = _normalized_text(q)
+            if qn and qn not in seen_q:
+                seen_q.add(qn)
+                all_queries.append(q)
+
+        search_results = await asyncio.gather(
+            *(_search_lucida_safe(client, q, service, sem) for q in all_queries[:10])
+        )
+
+        rec_pairs: list[tuple[str, dict[str, Any]]] = []
+        rec_seen: set[tuple[str, str, str]] = set()
+        random_track_pairs: list[tuple[str, dict[str, Any]]] = []
+        random_seen: set[tuple[str, str]] = set()
+        any_session_err = latest_session_err
+        any_success = bool(latest_releases)
+
+        # Interleave albums and tracks across responses for balanced 18-card variety
+        valid_responses: list[dict[str, Any]] = []
+        for res, exc in search_results:
+            if exc is not None:
+                _invalidate_on_session_error(exc)
+                any_session_err = True
+                continue
+            if res is not None:
+                any_success = True
+                valid_responses.append(res)
+
+        for res in valid_responses:
+            albums = list(res.get("albums") or [])[:4]
+            tracks = list(res.get("tracks") or [])[:6]
+            interleaved: list[tuple[str, dict[str, Any]]] = []
+            for idx in range(max(len(albums), len(tracks))):
+                if idx < len(albums):
+                    interleaved.append(("album", albums[idx]))
+                if idx < len(tracks):
+                    interleaved.append(("track", tracks[idx]))
+            for kind, item in interleaved:
+                title = str(item.get("title") or "").strip()
+                item_artist = str(item.get("artist") or "").strip()
+                album_name = str(item.get("album") or "").strip()
+                if not title or not item.get("url"):
+                    continue
+                if _is_owned(library, title, item_artist, album_name, kind=kind):
+                    continue
+                key = (kind, _normalized_text(title), _normalized_text(item_artist))
+                if key not in rec_seen and len(rec_pairs) < 18:
+                    rec_seen.add(key)
+                    rec_pairs.append((kind, item))
+                elif kind == "track":
+                    tkey = (_normalized_text(title), _normalized_text(item_artist))
+                    if tkey not in random_seen and len(random_track_pairs) < 10:
+                        random_seen.add(tkey)
+                        random_track_pairs.append(("track", item))
+
+        # Backfill random_tracks from unused tracks if needed
+        if len(random_track_pairs) < 8:
+            for res in valid_responses:
+                for item in res.get("tracks") or []:
+                    title = str(item.get("title") or "").strip()
+                    item_artist = str(item.get("artist") or "").strip()
+                    album_name = str(item.get("album") or "").strip()
+                    if not title or not item.get("url"):
+                        continue
+                    if _is_owned(library, title, item_artist, album_name, kind="track"):
+                        continue
+                    tkey = (_normalized_text(title), _normalized_text(item_artist))
+                    if tkey not in random_seen:
+                        random_seen.add(tkey)
+                        random_track_pairs.append(("track", item))
+                    if len(random_track_pairs) >= 10:
+                        break
+                if len(random_track_pairs) >= 10:
+                    break
+
+        recommended, random_tracks = await asyncio.gather(
+            _enrich_store_items(rec_pairs[:18], service),
+            _enrich_store_items(random_track_pairs[:10], service),
+        )
+
+        if any_session_err and not any_success:
+            return {
+                "lucida_ready": False,
+                "service": service,
+                "mode": mode,
+                "library_stats": {
+                    "artists": len(library["artists"]),
+                    "files": library["scanned_files"],
+                },
+                "artists": artist_cards,
+                "active_artist": active_artist,
+                "latest_releases": [],
+                "recommended": [],
+                "random_tracks": [],
+                "message": "Sessione lucida.to non valida o scaduta. Prepara nuovamente la sessione.",
+            }
+
+        payload = {
+            "lucida_ready": True,
+            "service": service,
+            "mode": mode,
+            "library_stats": {
+                "artists": len(library["artists"]),
+                "files": library["scanned_files"],
+            },
+            "artists": artist_cards,
+            "active_artist": active_artist,
+            "latest_releases": latest_releases,
+            "recommended": recommended,
+            "random_tracks": random_tracks,
+            "message": "",
+        }
+        if len(_store_cache) >= 24:
+            _store_cache.pop(next(iter(_store_cache)))
+        _store_cache[cache_key] = (now, payload)
+        return payload
+    finally:
+        await client.aclose()
+
+
 @app.post("/api/search")
 async def search(body: SearchRequest) -> dict[str, Any]:
     """Search tracks and albums, returning opaque IDs for safe preview steps."""
@@ -908,36 +1888,37 @@ async def search(body: SearchRequest) -> dict[str, Any]:
         key = "albums" if kind == "album" else "tracks"
         pending.extend((kind, item) for item in (results.get(key) or [])[:15])
     fallback_limit = asyncio.Semaphore(4)
-    artwork_urls = await asyncio.gather(
-        *(
-            _candidate_artwork(
-                item, kind, query, artwork_albums, artwork_tracks, fallback_limit
+    preview_limit = asyncio.Semaphore(4)
+
+    async def lookup_preview(kind: str, item: dict[str, Any]) -> str:
+        if kind != "track":
+            return ""
+        async with preview_limit:
+            return await _fetch_deezer_preview(
+                str(item.get("title") or ""), str(item.get("artist") or "")
             )
-            for kind, item in pending
-        )
+
+    artwork_urls, preview_urls = await asyncio.gather(
+        asyncio.gather(
+            *(
+                _candidate_artwork(
+                    item, kind, query, artwork_albums, artwork_tracks, fallback_limit
+                )
+                for kind, item in pending
+            )
+        ),
+        asyncio.gather(*(lookup_preview(kind, item) for kind, item in pending)),
     )
-    for (kind, item), artwork_url in zip(pending, artwork_urls):
-            item["artwork_url"] = artwork_url
-            candidate_id = uuid.uuid4().hex
-            candidate = {
-                "id": candidate_id,
-                "kind": kind,
-                "item": item,
-                "service": service,
-                "expires_at": time.time() + CANDIDATE_TTL_SECONDS,
-                "preview": None,
-            }
-            _candidates[candidate_id] = candidate
-            entries.append(
-                {
-                    "id": candidate_id,
-                    "kind": kind,
-                    "title": item.get("title") or "Titolo sconosciuto",
-                    "artist": item.get("artist") or "Artista sconosciuto",
-                    "album": item.get("album") or "",
-                    "artwork_url": artwork_url,
-                }
+    for (kind, item), artwork_url, preview_url in zip(pending, artwork_urls, preview_urls):
+        entries.append(
+            _register_candidate(
+                kind,
+                item,
+                service,
+                artwork_url=artwork_url,
+                preview_url=preview_url,
             )
+        )
     return {"results": entries, "query": query}
 
 
@@ -957,6 +1938,7 @@ async def preview_candidate(candidate_id: str) -> dict[str, Any]:
         tracks = client.tracks_from_pd(page)
         preview_tracks = []
         track_urls = {}
+        fallback_artist = _artists(info.get("artists")) or candidate["item"].get("artist", "")
         for number, track in enumerate(tracks, 1):
             available = track.get("producers", "x") is not None and bool(track.get("url"))
             if available:
@@ -965,17 +1947,27 @@ async def preview_candidate(candidate_id: str) -> dict[str, Any]:
                 {
                     "number": number,
                     "title": track.get("title") or "Traccia senza titolo",
-                    "artist": _artists(track.get("artists")) or _artists(info.get("artists")),
+                    "artist": _artists(track.get("artists")) or fallback_artist,
                     "available": available,
                     "artwork_url": candidate["item"].get("artwork_url", ""),
+                    "preview_url": "",
                 }
             )
         if not preview_tracks:
             raise HTTPException(status_code=404, detail="Il risultato non contiene tracce disponibili.")
+
+        prev_sem = asyncio.Semaphore(5)
+
+        async def attach_preview(t: dict[str, Any]) -> None:
+            async with prev_sem:
+                t["preview_url"] = await _fetch_deezer_preview(t["title"], t["artist"])
+
+        await asyncio.gather(*(attach_preview(t) for t in preview_tracks))
+
         candidate["preview"] = {
             "tracks": preview_tracks,
             "title": info.get("title") or candidate["item"].get("title") or "",
-            "artist": _artists(info.get("artists")) or candidate["item"].get("artist", ""),
+            "artist": fallback_artist,
             "album": info.get("title") if info.get("type") == "album" else candidate["item"].get("album", ""),
             "artwork_url": candidate["item"].get("artwork_url", ""),
         }
@@ -1058,6 +2050,7 @@ async def _run_download_serial(job_id: str, candidate_id: str) -> None:
             files=new_files,
             artwork_url=candidate["item"].get("artwork_url", ""),
         )
+        _invalidate_library_cache()
         job.update(status="complete", files=new_files, error=None)
     except Exception as exc:
         _invalidate_on_session_error(exc)
