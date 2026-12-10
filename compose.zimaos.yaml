@@ -1,8 +1,8 @@
-name: proxi-library-beta
+name: proxi-library-mornye
 services:
-  proxi-library-beta:
+  proxi-library-mornye:
     image: ghcr.io/sx273/proxi-library:newengine
-    container_name: proxi-library-beta
+    container_name: proxi-library-mornye
     restart: unless-stopped
     network_mode: bridge
     shm_size: "512m"
@@ -10,23 +10,24 @@ services:
       - "6069:6067"
     environment:
       LUCIDADL_HOME: /data/lucidadl
+      MORNYE_DATA_DIR: /data/mornye
       DASHBOARD_DATA: /data/dashboard
       MUSIC_ROOT: /music
     volumes:
       - /DATA/Media/Music:/music
-      - /DATA/AppData/proxi-library-beta:/data
+      - /DATA/AppData/proxi-library-mornye:/data
 
 x-casaos:
   architectures:
     - amd64
     - arm64
-  main: proxi-library-beta
+  main: proxi-library-mornye
   port_map: "6069"
   scheme: http
   index: /
   icon: https://cdn-icons-png.flaticon.com/512/465/465596.png
   title:
-    en_US: Proxi Library (Beta)
+    en_US: Proxi Library (Mornye)
   tagline:
     en_US: Music search and download dashboard
   category: Media
