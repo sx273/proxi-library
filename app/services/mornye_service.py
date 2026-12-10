@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
 import os
 import re
@@ -31,7 +32,7 @@ SEARCH_SERVICES = [
     "ext:tidal-web",
     "ext:amazon",
 ]
-ATMOS_SERVICES = ["ext:tidal-web", "ext:amazon"]
+ATMOS_SERVICES = ["ext:apple-music", "ext:tidal-web", "ext:amazon"]
 FLAC_SERVICES = ["ext:qobuz-web", "ext:apple-music", "ext:deezer", "ext:tidal-web"]
 AUDIO_EXTENSIONS = {
     ".flac",
@@ -51,16 +52,53 @@ AUDIO_EXTENSIONS = {
 logger = logging.getLogger("proxi-library")
 
 
+def _find_chrome_binary() -> str:
+    """Locate a Chromium/Chrome binary in Playwright directories or PATH."""
+    browser_roots: list[Path] = []
+    pw_env = os.environ.get("PLAYWRIGHT_BROWSERS_PATH", "").strip()
+    if pw_env:
+        browser_roots.append(Path(pw_env))
+    browser_roots.append(Path("/ms-playwright"))
+
+    for root in browser_roots:
+        if not root.is_dir():
+            continue
+        for name in ("chrome", "chromium", "headless_shell"):
+            try:
+                for match in root.rglob(name):
+                    if match.is_file() and os.access(match, os.X_OK):
+                        return str(match)
+            except OSError:
+                continue
+
+    for cmd in ("chromium", "chromium-browser", "google-chrome"):
+        found = shutil.which(cmd)
+        if found:
+            return found
+    return ""
+
+
 def configure_mornye_env() -> None:
+    """Ensure CHROME_PATH, MORNYE_REGISTRIES, MORNYE_DATA_DIR, and registry_settings.json exist."""
     os.environ.setdefault("MORNYE_EXT_ALLOW_ANY_WRITE", "1")
-    """Ensure MORNYE_REGISTRIES, MORNYE_DATA_DIR, and registry_settings.json exist."""
     os.environ.setdefault("MORNYE_REGISTRIES", MORNYE_REGISTRY_URL)
     os.environ.setdefault("MORNYE_DATA_DIR", "/data/mornye")
+    if not os.environ.get("CHROME_PATH"):
+        chrome_path = _find_chrome_binary()
+        if chrome_path:
+            os.environ["CHROME_PATH"] = chrome_path
+
     data_dir = Path(os.environ.get("MORNYE_DATA_DIR", "/data/mornye"))
     reg_settings = data_dir / "registry_settings.json"
     try:
         data_dir.mkdir(parents=True, exist_ok=True)
-        if not reg_settings.exists() or reg_settings.stat().st_size == 0:
+        needs_reset = not reg_settings.exists() or reg_settings.stat().st_size == 0
+        if not needs_reset:
+            try:
+                json.loads(reg_settings.read_text(encoding="utf-8"))
+            except (ValueError, OSError):
+                needs_reset = True
+        if needs_reset:
             reg_settings.write_text("{}", encoding="utf-8")
     except OSError as exc:
         logger.debug("Could not initialize %s: %s", reg_settings, exc)
@@ -471,7 +509,7 @@ def _probe_extension_atmos_sync(
     isrc: str,
     kind: str,
 ) -> bool:
-    """Inspect ext:tidal-web / ext:amazon metadata synchronously for Dolby Atmos support."""
+    """Inspect ext:apple-music / ext:tidal-web / ext:amazon metadata synchronously for Dolby Atmos support."""
     from mornye.extensions.provider import JSExtensionProvider
 
     provider = JSExtensionProvider(ext_id, timeout_s=8, signed_requests=False)
@@ -483,7 +521,10 @@ def _probe_extension_atmos_sync(
                 artist_name=artist,
                 options={},
             )
-            if isinstance(avail, dict) and _has_atmos_marker(avail.get("quality")):
+            if isinstance(avail, dict) and (
+                _has_atmos_marker(avail.get("quality"))
+                or _has_atmos_marker(avail.get("audio_modes"))
+            ):
                 return True
 
         query = " ".join(part for part in (artist, title) if part).strip()
@@ -508,7 +549,9 @@ def _probe_extension_atmos_sync(
             candidates = []
 
         for cand in candidates:
-            if _has_atmos_marker(cand):
+            if _has_atmos_marker(cand) or (
+                isinstance(cand, dict) and _has_atmos_marker(cand.get("audio_modes"))
+            ):
                 return True
 
         if ext_id == "tidal-web" and kind == "track":
@@ -524,7 +567,10 @@ def _probe_extension_atmos_sync(
                     artist_name=str(cand.get("artists") or artist or ""),
                     options={"tidal_id": tid},
                 )
-                if isinstance(avail, dict) and _has_atmos_marker(avail.get("quality")):
+                if isinstance(avail, dict) and (
+                    _has_atmos_marker(avail.get("quality"))
+                    or _has_atmos_marker(avail.get("audio_modes"))
+                ):
                     return True
         return False
     except Exception as exc:
@@ -536,7 +582,7 @@ def _probe_extension_atmos_sync(
 
 
 async def _probe_atmos_availability(item: dict[str, Any], kind: str) -> bool:
-    """Check whether Dolby Atmos is available via metadata and tidal-web / amazon with a safe timeout."""
+    """Check whether Dolby Atmos is available via metadata and apple-music / tidal-web / amazon with a safe timeout."""
     if (
         _has_atmos_marker(item)
         or _has_atmos_marker(item.get("raw"))
@@ -562,8 +608,10 @@ async def _probe_atmos_availability(item: dict[str, Any], kind: str) -> bool:
         except Exception:
             return False
 
-    results = await asyncio.gather(_probe_ext("tidal-web"), _probe_ext("amazon"))
-    return any(results)
+    for ext_id in ("apple-music", "tidal-web", "amazon"):
+        if await _probe_ext(ext_id):
+            return True
+    return False
 
 
 async def preview_mornye(item: dict[str, Any], kind: str) -> dict[str, Any]:
