@@ -16,7 +16,7 @@
       href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap"
       rel="stylesheet"
     />
-    <link rel="stylesheet" href="/static/styles.css?v=8" />
+    <link rel="stylesheet" href="/static/styles.css?v=9" />
   </head>
   <body>
     <div id="splashOverlay" class="splash-overlay" role="button" tabindex="0" aria-label="Salta animazione iniziale">
@@ -347,7 +347,37 @@
       </div>
     </dialog>
 
+    <div
+      class="cloudflare-modal-backdrop"
+      id="cloudflare-modal"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="cloudflareModalTitle"
+      hidden
+    >
+      <div class="cloudflare-modal-card">
+        <p class="eyebrow">VERIFICA RICHIESTA</p>
+        <h2 id="cloudflareModalTitle">Verifica Cloudflare richiesta</h2>
+        <p class="cloudflare-modal-text">
+          Il download è in attesa della verifica umana nel browser remoto. Apri il browser remoto,
+          completa il controllo Cloudflare e torna qui: la finestra si chiuderà automaticamente.
+        </p>
+        <div class="cloudflare-modal-actions">
+          <a
+            class="button-primary cloudflare-modal-cta"
+            id="cloudflareModalLink"
+            href="/vnc/vnc.html?autoconnect=true&amp;resize=scale&amp;path=vnc/websockify"
+            target="_blank"
+            rel="noopener"
+          >
+            Apri browser remoto
+          </a>
+          <button class="button-secondary" id="cloudflareModalClose" type="button">Chiudi</button>
+        </div>
+      </div>
+    </div>
+
     <div class="toast" id="toast" role="status" aria-live="polite"></div>
-    <script src="/static/app.js?v=8" defer></script>
+    <script src="/static/app.js?v=9" defer></script>
   </body>
 </html>

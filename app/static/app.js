@@ -38,6 +38,8 @@ let suppressCarouselClick = false;
 let toastTimer = null;
 let accessPollTimer = null;
 let cloudflarePollTimer = null;
+let previousCloudflareRequired = false;
+let cloudflareModalDismissed = false;
 let currentSettings = { service: "amazon", music_folder: "" };
 let lastAccessStatus = {
   ready: false,
@@ -275,7 +277,7 @@ function buildRemoteBrowserUrl() {
 function syncRemoteBrowserLinks(overrideUrl = "") {
   const url = overrideUrl || buildRemoteBrowserUrl();
   document
-    .querySelectorAll("#topbarRemoteLink, #bannerRemoteLink, #openRemoteBrowser")
+    .querySelectorAll("#topbarRemoteLink, #bannerRemoteLink, #openRemoteBrowser, #cloudflareModalLink")
     .forEach((link) => {
       link.setAttribute("href", url);
     });
@@ -312,6 +314,26 @@ function applyAccessState(status) {
   const remoteUrl =
     status.remote_browser_url || "/vnc/vnc.html?autoconnect=true&resize=scale&path=vnc/websockify";
   syncRemoteBrowserLinks(cloudflareRequired ? remoteUrl : "");
+
+  const cloudflareModal = document.querySelector("#cloudflare-modal");
+  const cloudflareModalLink = document.querySelector("#cloudflareModalLink");
+  if (cloudflareRequired) {
+    if (!previousCloudflareRequired) {
+      cloudflareModalDismissed = false;
+    }
+    if (cloudflareModalLink) {
+      cloudflareModalLink.setAttribute("href", remoteUrl);
+    }
+    if (cloudflareModal && !cloudflareModalDismissed) {
+      cloudflareModal.hidden = false;
+    }
+  } else {
+    cloudflareModalDismissed = false;
+    if (cloudflareModal) {
+      cloudflareModal.hidden = true;
+    }
+  }
+  previousCloudflareRequired = cloudflareRequired;
 
   if (cloudflareRequired) {
     indicator.classList.remove("ready", "error");
@@ -2204,6 +2226,14 @@ async function initialize() {
   ensureStoreStage();
   setStoreLoading(true);
   syncRemoteBrowserLinks();
+  const cloudflareModalClose = document.querySelector("#cloudflareModalClose");
+  const cloudflareModal = document.querySelector("#cloudflare-modal");
+  if (cloudflareModalClose && cloudflareModal) {
+    cloudflareModalClose.addEventListener("click", () => {
+      cloudflareModalDismissed = true;
+      cloudflareModal.hidden = true;
+    });
+  }
   bindEvents();
   window.addEventListener("online", loadAccessStatus);
   window.addEventListener("offline", loadAccessStatus);
