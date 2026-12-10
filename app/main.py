@@ -52,6 +52,7 @@ STORE_CACHE_TTL_SECONDS = 5 * 60
 NOVNC_DIR = Path(os.environ.get("NOVNC_DIR", "/usr/share/novnc"))
 VNC_HOST = "127.0.0.1"
 VNC_PORT = 5900
+REMOTE_BROWSER_URL = "/vnc/vnc.html?autoconnect=true&resize=scale&path=vnc/websockify"
 
 logger = logging.getLogger("proxi-library")
 logger.setLevel(logging.INFO)
@@ -151,6 +152,9 @@ async def _startup_checks() -> None:
     # 9. Mornye-Python extensions
     await mornye_service.ensure_extensions_installed()
 
+    # 10. Virtual DISPLAY Chromium / Cloudflare watcher
+    _ensure_display_watcher()
+
     logger.info("-" * 56)
     logger.info("  Dashboard available at http://0.0.0.0:%s", os.environ.get("PORT", "6067"))
     logger.info("=" * 56)
@@ -163,9 +167,13 @@ _access_lock = asyncio.Lock()
 _access_state: dict[str, Any] = {
     "running": False,
     "vnc_ready": False,
+    "cloudflare_required": False,
+    "remote_browser_url": REMOTE_BROWSER_URL,
     "status": "idle",
     "message": "",
 }
+_display_watcher_task: asyncio.Task[None] | None = None
+_display_vnc_proc: asyncio.subprocess.Process | None = None
 _connectivity_cache: dict[str, Any] = {"checked_at": 0.0, "online": True}
 _artwork_cache: dict[tuple[str, str], list[dict[str, Any]]] = {}
 _preview_cache: dict[tuple[str, str], tuple[float, str]] = {}
@@ -509,7 +517,7 @@ async def _candidate_artwork(
 
 
 def _is_artwork_url(url: str) -> bool:
-    """Allow only HTTPS artwork images hosted by Apple or Deezer image CDNs."""
+    """Allow only HTTPS artwork images hosted by approved catalog image CDNs."""
     parsed = urlparse(url)
     host = (parsed.hostname or "").lower()
     approved_host = (
@@ -517,6 +525,11 @@ def _is_artwork_url(url: str) -> bool:
         or host.endswith(".mzstatic.com")
         or host == "dzcdn.net"
         or host.endswith(".dzcdn.net")
+        or host == "i.scdn.co"
+        or host == "resources.tidal.com"
+        or host == "static.qobuz.com"
+        or host == "media-amazon.com"
+        or host.endswith(".media-amazon.com")
     )
     return parsed.scheme == "https" and approved_host
 
@@ -1229,6 +1242,78 @@ async def _stop_process(proc: asyncio.subprocess.Process | None) -> None:
         await proc.wait()
 
 
+def _has_display_browser_open() -> bool:
+    """Return True if a non-headless Chromium/Chrome window is running on DISPLAY."""
+    if not os.environ.get("DISPLAY"):
+        return False
+    proc_root = Path("/proc")
+    if not proc_root.is_dir():
+        return False
+    for entry in proc_root.iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            raw = (entry / "cmdline").read_bytes()
+        except OSError:
+            continue
+        if not raw:
+            continue
+        args = [part.decode("utf-8", errors="ignore") for part in raw.split(b"\x00") if part]
+        if not args:
+            continue
+        exe_name = Path(args[0]).name.lower()
+        if not any(token in exe_name for token in ("chrome", "chromium")):
+            continue
+        if any(arg.startswith("--type=") or arg.startswith("--headless") for arg in args[1:]):
+            continue
+        return True
+    return False
+
+
+async def _watch_display_browsers() -> None:
+    """Monitor virtual DISPLAY for Chromium windows (e.g. Cloudflare) and expose VNC."""
+    global _display_vnc_proc
+    while True:
+        try:
+            await asyncio.sleep(1.0)
+            if _access_state["running"]:
+                continue
+            browser_open = await asyncio.to_thread(_has_display_browser_open)
+            if browser_open:
+                if _display_vnc_proc is None or _display_vnc_proc.returncode is not None:
+                    port_open = await _wait_for_port(VNC_HOST, VNC_PORT, timeout=0.2)
+                    if not port_open:
+                        _display_vnc_proc = await _start_vnc_server()
+                has_novnc = NOVNC_DIR.is_dir() and (
+                    (_display_vnc_proc is not None and _display_vnc_proc.returncode is None)
+                    or await _wait_for_port(VNC_HOST, VNC_PORT, timeout=0.2)
+                )
+                _access_state["cloudflare_required"] = True
+                _access_state["vnc_ready"] = has_novnc
+                _access_state["remote_browser_url"] = REMOTE_BROWSER_URL
+            else:
+                if _display_vnc_proc is not None:
+                    await _stop_process(_display_vnc_proc)
+                    _display_vnc_proc = None
+                if _access_state.get("cloudflare_required"):
+                    _access_state["cloudflare_required"] = False
+                    _access_state["vnc_ready"] = False
+        except asyncio.CancelledError:
+            if _display_vnc_proc is not None:
+                await _stop_process(_display_vnc_proc)
+                _display_vnc_proc = None
+            raise
+        except Exception as exc:
+            logger.debug("DISPLAY watcher tick failed: %s", exc)
+
+
+def _ensure_display_watcher() -> None:
+    """Start the background Xvfb DISPLAY watcher once."""
+    global _display_watcher_task
+    if _display_watcher_task is None or _display_watcher_task.done():
+        _display_watcher_task = asyncio.create_task(_watch_display_browsers())
+
+
 async def _run_access_prepare() -> None:
     """Launch visible Chromium in Xvfb with on-demand noVNC so the user can clear Cloudflare."""
     vnc_proc: asyncio.subprocess.Process | None = None
@@ -1242,6 +1327,8 @@ async def _run_access_prepare() -> None:
             vnc_proc = await _start_vnc_server()
             has_novnc = vnc_proc is not None and NOVNC_DIR.is_dir()
             _access_state["vnc_ready"] = has_novnc
+            _access_state["cloudflare_required"] = has_novnc
+            _access_state["remote_browser_url"] = REMOTE_BROWSER_URL
             _access_state["message"] = (
                 "Browser aperto: se Cloudflare richiede verifica, clicca 'Apri browser remoto'."
                 if has_novnc
@@ -1251,6 +1338,7 @@ async def _run_access_prepare() -> None:
             _access_state.update(
                 running=False,
                 vnc_ready=False,
+                cloudflare_required=False,
                 status="ready",
                 message="Sessione lucida.to preparata.",
             )
@@ -1259,6 +1347,7 @@ async def _run_access_prepare() -> None:
             _access_state.update(
                 running=False,
                 vnc_ready=False,
+                cloudflare_required=False,
                 status="error",
                 message=f"Preparazione sessione non riuscita: {exc}",
             )
@@ -1266,6 +1355,7 @@ async def _run_access_prepare() -> None:
         finally:
             _access_state["running"] = False
             _access_state["vnc_ready"] = False
+            _access_state["cloudflare_required"] = False
             await _stop_process(vnc_proc)
             _clear_stale_browser_locks()
             _mark_profile_cleanly_exited()
@@ -1294,6 +1384,8 @@ async def _build_session_status() -> dict[str, Any]:
         "session_exists": session_exists,
         "running": _access_state["running"],
         "vnc_ready": _access_state["vnc_ready"],
+        "cloudflare_required": bool(_access_state.get("cloudflare_required")),
+        "remote_browser_url": _access_state.get("remote_browser_url", REMOTE_BROWSER_URL),
         "status": _access_state["status"],
         "message": _access_state["message"],
         "lucidadl_home": str(lucidadl_home),
@@ -1480,6 +1572,9 @@ async def _enrich_store_items(
     prev_sem = asyncio.Semaphore(4)
 
     async def resolve_art(kind: str, item: dict[str, Any]) -> str:
+        existing_art = str(item.get("artwork_url") or item.get("cover_url") or "").strip()
+        if service == "proxi-mornye" and existing_art and _is_artwork_url(existing_art):
+            return existing_art
         return await _candidate_artwork(
             item, kind, query_hint, artwork_albums, artwork_tracks, art_sem
         )
@@ -1554,14 +1649,17 @@ async def _build_artist_releases(
                     _candidates[item["id"]]["expires_at"] = time.time() + CANDIDATE_TTL_SECONDS
                 return valid_items, False
 
-    artist_info = await _fetch_deezer_artist_info(artist_name)
-    queries = [f"{artist_name} {alb['title']}" for alb in artist_info.get("albums", [])[:3]]
-    queries.append(artist_name)
-    seen_queries: list[str] = []
-    for q in queries:
-        qn = _normalized_text(q)
-        if qn and qn not in {_normalized_text(x) for x in seen_queries}:
-            seen_queries.append(q)
+    if service == "proxi-mornye":
+        seen_queries: list[str] = [artist_name]
+    else:
+        artist_info = await _fetch_deezer_artist_info(artist_name)
+        queries = [f"{artist_name} {alb['title']}" for alb in artist_info.get("albums", [])[:3]]
+        queries.append(artist_name)
+        seen_queries = []
+        for q in queries:
+            qn = _normalized_text(q)
+            if qn and qn not in {_normalized_text(x) for x in seen_queries}:
+                seen_queries.append(q)
 
     responses = await asyncio.gather(
         *(_search_lucida_safe(client, q, service, sem) for q in seen_queries[:4])
@@ -1571,32 +1669,45 @@ async def _build_artist_releases(
     seen_items: set[tuple[str, str, str]] = set()
     picked: list[tuple[str, dict[str, Any]]] = []
 
-    for res, exc in responses:
-        if exc is not None:
-            _invalidate_on_session_error(exc)
-            session_error = True
-            continue
-        if not res:
-            continue
-        for kind, key in (("album", "albums"), ("track", "tracks")):
-            for item in (res.get(key) or [])[:8]:
-                item_artist = _normalized_text(str(item.get("artist") or ""))
-                item_title = _normalized_text(str(item.get("title") or ""))
-                if not item_title or not item.get("url"):
-                    continue
-                if item_artist and not _artists_match(norm_target, item_artist):
-                    continue
-                dedup_key = (kind, item_title, item_artist)
-                if dedup_key in seen_items:
-                    continue
-                seen_items.add(dedup_key)
-                picked.append((kind, item))
+    def _collect_releases(res_list: list[tuple[dict[str, Any] | None, Exception | None]]) -> None:
+        nonlocal session_error
+        for res, exc in res_list:
+            if exc is not None:
+                if service != "proxi-mornye":
+                    _invalidate_on_session_error(exc)
+                    session_error = True
+                continue
+            if not res:
+                continue
+            for kind, key in (("album", "albums"), ("track", "tracks")):
+                for item in (res.get(key) or [])[:8]:
+                    item_artist = _normalized_text(str(item.get("artist") or ""))
+                    item_title = _normalized_text(str(item.get("title") or ""))
+                    if not item_title or not item.get("url"):
+                        continue
+                    if item_artist and not _artists_match(norm_target, item_artist):
+                        continue
+                    dedup_key = (kind, item_title, item_artist)
+                    if dedup_key in seen_items:
+                        continue
+                    seen_items.add(dedup_key)
+                    picked.append((kind, item))
+                    if len(picked) >= 8:
+                        break
                 if len(picked) >= 8:
                     break
             if len(picked) >= 8:
                 break
-        if len(picked) >= 8:
-            break
+
+    _collect_releases(responses)
+    if service == "proxi-mornye" and not picked:
+        artist_info = await _fetch_deezer_artist_info(artist_name)
+        fallback_queries = [f"{artist_name} {alb['title']}" for alb in artist_info.get("albums", [])[:3]]
+        if fallback_queries:
+            fallback_responses = await asyncio.gather(
+                *(_search_lucida_safe(client, q, service, sem) for q in fallback_queries)
+            )
+            _collect_releases(fallback_responses)
 
     enriched = await _enrich_store_items(picked[:8], service, query_hint=artist_name)
     if enriched:
@@ -1760,38 +1871,55 @@ async def store_discover(
 
         # Build query seeds for Recommended (18 items = 3 pages x 6) and Random Tracks (not in library)
         rec_queries: list[str] = []
-        if mode == "taste":
-            related_pool: list[str] = []
-            for info in artist_infos[:4]:
-                related_pool.extend(info.get("related", [])[:4])
-            random.shuffle(related_pool)
-            for rel_artist in related_pool:
-                if _normalized_text(rel_artist) not in {_normalized_text(q) for q in rec_queries}:
-                    rec_queries.append(rel_artist)
-                if len(rec_queries) >= 6:
-                    break
-            for info in artist_infos[:3]:
-                for alb in info.get("albums", [])[:3]:
-                    if not _is_owned(library, alb["title"], info["name"], alb["title"], kind="album"):
-                        rec_queries.append(f"{info['name']} {alb['title']}")
-                        break
-        charts = await _fetch_deezer_charts()
-        chart_seeds = [f"{item['artist']} {item['title']}" for item in charts.get("albums", [])[:10]]
-        chart_seeds += [f"{item['artist']} {item['title']}" for item in charts.get("tracks", [])[:12]]
-        random.shuffle(chart_seeds)
-        if mode == "random" or len(rec_queries) < 6:
+        if service == "proxi-mornye":
+            if mode == "taste":
+                for name in carousel_names[:5]:
+                    if _normalized_text(name) not in {_normalized_text(q) for q in rec_queries}:
+                        rec_queries.append(name)
             genre_pool = list(RANDOM_DISCOVERY_QUERIES)
             random.shuffle(genre_pool)
-            for seed in chart_seeds + genre_pool:
+            for seed in genre_pool:
                 if _normalized_text(seed) not in {_normalized_text(q) for q in rec_queries}:
                     rec_queries.append(seed)
                 if len(rec_queries) >= 9:
                     break
+            random_queries = random.sample(
+                RANDOM_DISCOVERY_QUERIES, k=min(5, len(RANDOM_DISCOVERY_QUERIES))
+            )
+        else:
+            if mode == "taste":
+                related_pool: list[str] = []
+                for info in artist_infos[:4]:
+                    related_pool.extend(info.get("related", [])[:4])
+                random.shuffle(related_pool)
+                for rel_artist in related_pool:
+                    if _normalized_text(rel_artist) not in {_normalized_text(q) for q in rec_queries}:
+                        rec_queries.append(rel_artist)
+                    if len(rec_queries) >= 6:
+                        break
+                for info in artist_infos[:3]:
+                    for alb in info.get("albums", [])[:3]:
+                        if not _is_owned(library, alb["title"], info["name"], alb["title"], kind="album"):
+                            rec_queries.append(f"{info['name']} {alb['title']}")
+                            break
+            charts = await _fetch_deezer_charts()
+            chart_seeds = [f"{item['artist']} {item['title']}" for item in charts.get("albums", [])[:10]]
+            chart_seeds += [f"{item['artist']} {item['title']}" for item in charts.get("tracks", [])[:12]]
+            random.shuffle(chart_seeds)
+            if mode == "random" or len(rec_queries) < 6:
+                genre_pool = list(RANDOM_DISCOVERY_QUERIES)
+                random.shuffle(genre_pool)
+                for seed in chart_seeds + genre_pool:
+                    if _normalized_text(seed) not in {_normalized_text(q) for q in rec_queries}:
+                        rec_queries.append(seed)
+                    if len(rec_queries) >= 9:
+                        break
 
-        random_queries = list(chart_seeds[:4]) + random.sample(
-            RANDOM_DISCOVERY_QUERIES, k=min(4, len(RANDOM_DISCOVERY_QUERIES))
-        )
-        # Deduplicate query list to minimize redundant lucida.to calls
+            random_queries = list(chart_seeds[:4]) + random.sample(
+                RANDOM_DISCOVERY_QUERIES, k=min(4, len(RANDOM_DISCOVERY_QUERIES))
+            )
+
+        # Deduplicate query list to minimize redundant calls
         all_queries: list[str] = []
         seen_q: set[str] = set()
         for q in rec_queries[:8] + random_queries:
@@ -1803,6 +1931,14 @@ async def store_discover(
         search_results = await asyncio.gather(
             *(_search_lucida_safe(client, q, service, sem) for q in all_queries[:10])
         )
+        if service == "proxi-mornye" and not any(res for res, _exc in search_results):
+            charts = await _fetch_deezer_charts()
+            deezer_seeds = [f"{item['artist']} {item['title']}" for item in charts.get("albums", [])[:4]]
+            deezer_seeds += [f"{item['artist']} {item['title']}" for item in charts.get("tracks", [])[:4]]
+            if deezer_seeds:
+                search_results = await asyncio.gather(
+                    *(_search_lucida_safe(client, q, service, sem) for q in deezer_seeds[:6])
+                )
 
         rec_pairs: list[tuple[str, dict[str, Any]]] = []
         rec_seen: set[tuple[str, str, str]] = set()
@@ -1960,15 +2096,16 @@ async def search(body: SearchRequest) -> dict[str, Any]:
                 str(item.get("title") or ""), str(item.get("artist") or "")
             )
 
+    async def lookup_artwork(kind: str, item: dict[str, Any]) -> str:
+        existing_art = str(item.get("artwork_url") or item.get("cover_url") or "").strip()
+        if service == "proxi-mornye" and existing_art and _is_artwork_url(existing_art):
+            return existing_art
+        return await _candidate_artwork(
+            item, kind, query, artwork_albums, artwork_tracks, fallback_limit
+        )
+
     artwork_urls, preview_urls = await asyncio.gather(
-        asyncio.gather(
-            *(
-                _candidate_artwork(
-                    item, kind, query, artwork_albums, artwork_tracks, fallback_limit
-                )
-                for kind, item in pending
-            )
-        ),
+        asyncio.gather(*(lookup_artwork(kind, item) for kind, item in pending)),
         asyncio.gather(*(lookup_preview(kind, item) for kind, item in pending)),
     )
     library = _scan_navidrome_library()
@@ -2275,6 +2412,7 @@ async def confirm_download(
     if not requested_numbers or not requested_numbers.issubset(available_numbers):
         raise HTTPException(status_code=422, detail="Seleziona almeno una traccia disponibile.")
 
+    audio_format = "atmos" if (body is not None and body.format == "atmos") else "flac"
     library = _scan_navidrome_library()
     preview = candidate["preview"]
     selected_tracks = [
@@ -2301,7 +2439,7 @@ async def confirm_download(
         )
         for track in selected_tracks
     )
-    if album_already_owned or all_selected_owned:
+    if audio_format != "atmos" and (album_already_owned or all_selected_owned):
         raise HTTPException(
             status_code=409,
             detail="Brano o album già presente in libreria.",
@@ -2309,7 +2447,6 @@ async def confirm_download(
 
     if any(job["status"] in {"queued", "downloading"} for job in _jobs.values()):
         raise HTTPException(status_code=409, detail="È già attivo un download.")
-    audio_format = "atmos" if (body is not None and body.format == "atmos") else "flac"
     job_id = uuid.uuid4().hex
     job = {
         "id": job_id,
@@ -2337,7 +2474,10 @@ async def get_job(job_id: str) -> dict[str, Any]:
     job = _jobs.get(job_id)
     if not job:
         raise HTTPException(status_code=404, detail="Download non trovato.")
-    return dict(job)
+    payload = dict(job)
+    payload["cloudflare_required"] = bool(_access_state.get("cloudflare_required"))
+    payload["remote_browser_url"] = _access_state.get("remote_browser_url", REMOTE_BROWSER_URL)
+    return payload
 
 
 @app.get("/api/recent")

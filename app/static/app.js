@@ -37,7 +37,17 @@ let lockedScrollY = 0;
 let suppressCarouselClick = false;
 let toastTimer = null;
 let accessPollTimer = null;
+let cloudflarePollTimer = null;
 let currentSettings = { service: "amazon", music_folder: "" };
+let lastAccessStatus = {
+  ready: false,
+  running: false,
+  vnc_ready: false,
+  cloudflare_required: false,
+  remote_browser_url: "/vnc/vnc.html?autoconnect=true&resize=scale&path=vnc/websockify",
+  status: "idle",
+  message: "",
+};
 const activeJobs = new Set();
 const searchResultMap = new Map();
 
@@ -187,20 +197,41 @@ function syncSourcePills(service) {
   });
 }
 
+/** Sync search placeholder, verified chip, source pills, and topbar with the active source. */
+function syncSourceUI(service) {
+  const isMornye = service === "proxi-mornye";
+  const activeServiceEl = document.querySelector("#activeService");
+  if (activeServiceEl) activeServiceEl.textContent = serviceName(service);
+  const serviceSelectEl = document.querySelector("#serviceSelect");
+  if (serviceSelectEl) serviceSelectEl.value = service;
+  if (searchInput) {
+    searchInput.placeholder = isMornye
+      ? "Cerca artista, brano o album su Proxi-Mornye..."
+      : "Cerca artista, brano o album su lucida.to...";
+  }
+  const verifiedChip = document.querySelector("#verifiedSourceChip");
+  if (verifiedChip) {
+    verifiedChip.textContent = isMornye ? "Verificati su Proxi-Mornye" : "Verificati su lucida.to";
+  }
+  syncSourcePills(service);
+  applyAccessState(lastAccessStatus);
+}
+
+/** Clear active search results when switching provider. */
+function clearSearchResultsUI() {
+  resultsSection.hidden = true;
+  resultList.innerHTML = "";
+  searchResultMap.clear();
+}
+
 /** Load the configured provider and destination into the page and dialog. */
 async function loadSettings() {
   const settings = await request("/api/settings");
   currentSettings = settings;
-  document.querySelector("#activeService").textContent = serviceName(settings.service);
-  document.querySelector("#serviceSelect").value = settings.service;
   document.querySelector("#musicFolder").value = settings.music_folder;
   document.querySelector("#musicRootLabel").textContent = settings.music_root;
   document.querySelector("#folderCaption").textContent = settings.music_directory;
-  syncSourcePills(settings.service);
-  if (settings.service === "proxi-mornye") {
-    const banner = document.querySelector("#sessionBanner");
-    if (banner) banner.hidden = true;
-  }
+  syncSourceUI(settings.service);
 }
 
 /** Switch provider directly from the search bar source pills. */
@@ -215,15 +246,9 @@ async function switchSource(service) {
       }),
     });
     currentSettings = updated;
-    document.querySelector("#activeService").textContent = serviceName(updated.service);
-    document.querySelector("#serviceSelect").value = updated.service;
-    syncSourcePills(updated.service);
-    if (updated.service === "proxi-mornye") {
-      const banner = document.querySelector("#sessionBanner");
-      if (banner) banner.hidden = true;
-    } else {
-      loadAccessStatus();
-    }
+    clearSearchResultsUI();
+    syncSourceUI(updated.service);
+    await loadAccessStatus();
     showToast(`Sorgente impostata su ${serviceName(updated.service)}.`);
     await loadStoreDiscover({ refresh: true });
   } catch (error) {
@@ -247,8 +272,8 @@ function buildRemoteBrowserUrl() {
 }
 
 /** Keep all remote browser buttons pointed at the active host and port. */
-function syncRemoteBrowserLinks() {
-  const url = buildRemoteBrowserUrl();
+function syncRemoteBrowserLinks(overrideUrl = "") {
+  const url = overrideUrl || buildRemoteBrowserUrl();
   document
     .querySelectorAll("#topbarRemoteLink, #bannerRemoteLink, #openRemoteBrowser")
     .forEach((link) => {
@@ -256,16 +281,72 @@ function syncRemoteBrowserLinks() {
     });
 }
 
+function clearCloudflarePoll() {
+  clearTimeout(cloudflarePollTimer);
+  cloudflarePollTimer = null;
+}
+
+function scheduleCloudflarePoll() {
+  if (cloudflarePollTimer) return;
+  cloudflarePollTimer = setTimeout(async () => {
+    cloudflarePollTimer = null;
+    await loadAccessStatus();
+  }, 1500);
+}
+
 /** Update topbar, banner, and modal controls from /api/session-status state. */
 function applyAccessState(status) {
+  lastAccessStatus = { ...lastAccessStatus, ...status };
   const indicator = document.querySelector("#accessIndicator");
   const label = document.querySelector("#accessLabel");
   const topbarPrepareBtn = document.querySelector("#topbarPrepareBtn");
   const topbarRemoteLink = document.querySelector("#topbarRemoteLink");
   const banner = document.querySelector("#sessionBanner");
+  const bannerTitle = document.querySelector("#sessionBannerTitle");
   const bannerText = document.querySelector("#sessionBannerText");
   const bannerPrepareBtn = document.querySelector("#bannerPrepareBtn");
   const bannerRemoteLink = document.querySelector("#bannerRemoteLink");
+
+  const isMornye = currentSettings.service === "proxi-mornye";
+  const cloudflareRequired = Boolean(status.cloudflare_required);
+  const remoteUrl =
+    status.remote_browser_url || "/vnc/vnc.html?autoconnect=true&resize=scale&path=vnc/websockify";
+  syncRemoteBrowserLinks(cloudflareRequired ? remoteUrl : "");
+
+  if (cloudflareRequired) {
+    indicator.classList.remove("ready", "error");
+    indicator.classList.add("pending");
+    label.textContent = "Verifica Cloudflare";
+    topbarPrepareBtn.hidden = isMornye || Boolean(status.ready || status.running);
+    topbarRemoteLink.hidden = false;
+
+    banner.hidden = false;
+    if (bannerTitle) bannerTitle.textContent = "Verifica Cloudflare richiesta";
+    bannerText.textContent =
+      "Per poter continuare è necessaria la verifica Cloudflare tramite il browser remoto.";
+    bannerPrepareBtn.hidden = isMornye;
+    bannerPrepareBtn.disabled = Boolean(status.running);
+    bannerPrepareBtn.textContent = status.running ? "Attendi..." : "Prepara sessione";
+    bannerRemoteLink.hidden = false;
+    scheduleCloudflarePoll();
+    renderPrepareState(status);
+    return;
+  }
+
+  clearCloudflarePoll();
+  if (bannerTitle) bannerTitle.textContent = "Sessione lucida.to non pronta";
+  if (bannerPrepareBtn) bannerPrepareBtn.hidden = false;
+
+  if (isMornye) {
+    indicator.classList.add("ready");
+    indicator.classList.remove("pending", "error");
+    label.textContent = "Proxi-Mornye pronto";
+    topbarPrepareBtn.hidden = true;
+    topbarRemoteLink.hidden = true;
+    banner.hidden = true;
+    renderPrepareState(status);
+    return;
+  }
 
   const isReady = Boolean(status.ready);
   indicator.classList.toggle("ready", isReady);
@@ -281,9 +362,7 @@ function applyAccessState(status) {
   topbarPrepareBtn.hidden = Boolean(status.ready || status.running);
   topbarRemoteLink.hidden = !status.vnc_ready;
 
-  const showBanner =
-    currentSettings.service !== "proxi-mornye" &&
-    (!status.ready || status.running || status.vnc_ready);
+  const showBanner = !status.ready || status.running || status.vnc_ready;
   banner.hidden = !showBanner;
   if (showBanner) {
     bannerText.textContent =
@@ -662,7 +741,10 @@ function renderRecommended(items) {
   const pagesEl = document.querySelector("#recommendedPages");
   const dotsEl = document.querySelector("#recommendedDots");
   if (!items.length) {
-    pagesEl.innerHTML = '<p class="empty-state">Nessun elemento disponibile su lucida.to al momento.</p>';
+    pagesEl.innerHTML =
+      currentSettings.service === "proxi-mornye"
+        ? '<p class="empty-state">Nessun elemento disponibile su Proxi-Mornye al momento.</p>'
+        : '<p class="empty-state">Nessun elemento disponibile su lucida.to al momento.</p>';
     dotsEl.innerHTML = "";
     return;
   }
@@ -799,7 +881,10 @@ async function loadStoreDiscover({ refresh = false } = {}) {
 
   if (refreshBtn) refreshBtn.disabled = true;
   if (refresh) {
-    pagesEl.innerHTML = '<p class="empty-state">Ricerca consigliati verificati su lucida.to...</p>';
+    pagesEl.innerHTML =
+      currentSettings.service === "proxi-mornye"
+        ? '<p class="empty-state">Ricerca consigliati su Proxi-Mornye...</p>'
+        : '<p class="empty-state">Ricerca consigliati verificati su lucida.to...</p>';
     randomList.innerHTML = '<p class="empty-state">Aggiornamento brani casuali...</p>';
   }
 
@@ -1085,7 +1170,10 @@ async function openStoreAlbumModal(item) {
   renderConfirmSheet({
     title: item.title,
     artist: item.artist,
-    meta: "Caricamento tracce da lucida.to...",
+    meta:
+      currentSettings.service === "proxi-mornye"
+        ? "Caricamento tracce da Proxi-Mornye..."
+        : "Caricamento tracce da lucida.to...",
     artworkUrl: item.artwork_url || "",
   });
   openConfirmModal();
@@ -1248,7 +1336,8 @@ function trackMarkup(track, selectable) {
   const playBtn = `<button class="track-mini-play" type="button" data-preview-key="${escapeHtml(previewKey)}" data-title="${escapeHtml(track.title)}" data-artist="${escapeHtml(track.artist)}" data-artwork="${escapeHtml(track.artwork_url || "")}" data-preview-url="${escapeHtml(track.preview_url || "")}" aria-label="Anteprima ${escapeHtml(track.title)}">${PLAY_ICON_SVG}</button>`;
 
   if (selectable) {
-    const canDownload = track.available && !isOwned;
+    const allowAtmosRedownload = currentSettings.service === "proxi-mornye" && confirmDolbyAtmos;
+    const canDownload = track.available && (!isOwned || allowAtmosRedownload);
     return `<li>
       <div class="track-pick">
         <input class="track-choice" type="checkbox" value="${track.number}" ${canDownload ? "checked" : "disabled"}>
@@ -1445,6 +1534,14 @@ async function startDownload(audioFormat = "flac") {
 async function pollJob(jobId) {
   try {
     const job = await request(`/api/jobs/${jobId}`);
+    if (Boolean(job.cloudflare_required) !== Boolean(lastAccessStatus.cloudflare_required)) {
+      applyAccessState({
+        ...lastAccessStatus,
+        cloudflare_required: Boolean(job.cloudflare_required),
+        vnc_ready: Boolean(job.cloudflare_required || lastAccessStatus.vnc_ready),
+        remote_browser_url: job.remote_browser_url || lastAccessStatus.remote_browser_url,
+      });
+    }
     renderJob(job);
     if (["complete", "error"].includes(job.status)) {
       activeJobs.delete(jobId);
@@ -1546,12 +1643,9 @@ async function saveSettings(event) {
     settingsDialog.close();
     showToast("Impostazioni salvate.");
     if (currentSettings.service !== previousService) {
-      if (currentSettings.service === "proxi-mornye") {
-        const banner = document.querySelector("#sessionBanner");
-        if (banner) banner.hidden = true;
-      } else {
-        loadAccessStatus();
-      }
+      clearSearchResultsUI();
+      syncSourceUI(currentSettings.service);
+      await loadAccessStatus();
       await loadStoreDiscover({ refresh: true });
     }
   } catch (error) {

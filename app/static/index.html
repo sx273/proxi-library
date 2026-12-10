@@ -97,7 +97,7 @@
 
         <div class="session-banner glass-card" id="sessionBanner" hidden>
           <div class="session-banner-copy">
-            <strong>Sessione lucida.to non pronta</strong>
+            <strong id="sessionBannerTitle">Sessione lucida.to non pronta</strong>
             <p id="sessionBannerText">Prepara la sessione per sbloccare il catalogo Store e i download.</p>
           </div>
           <div class="session-banner-actions">
@@ -184,7 +184,7 @@
               <p class="eyebrow">ULTIME USCITE</p>
               <h3 id="latestArtistName">Seleziona un artista</h3>
             </div>
-            <span class="verified-chip">Verificati su lucida.to</span>
+            <span class="verified-chip" id="verifiedSourceChip">Verificati su lucida.to</span>
           </div>
           <div class="latest-grid" id="latestReleasesGrid">
             <p class="empty-state">Caricamento uscite...</p>
@@ -348,6 +348,6 @@
     </dialog>
 
     <div class="toast" id="toast" role="status" aria-live="polite"></div>
-    <script src="/static/app.js?v=5" defer></script>
+    <script src="/static/app.js?v=6" defer></script>
   </body>
 </html>

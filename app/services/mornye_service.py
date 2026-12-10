@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-import inspect
+import contextlib
 import logging
 import os
 import re
@@ -33,14 +33,36 @@ SEARCH_SERVICES = [
 ]
 ATMOS_SERVICES = ["ext:tidal-web", "ext:amazon"]
 FLAC_SERVICES = ["ext:qobuz-web", "ext:apple-music", "ext:deezer", "ext:tidal-web"]
+AUDIO_EXTENSIONS = {
+    ".flac",
+    ".m4a",
+    ".mp4",
+    ".mp3",
+    ".aac",
+    ".opus",
+    ".ogg",
+    ".wav",
+    ".ec3",
+    ".eac3",
+    ".ac4",
+    ".ac3",
+}
 
 logger = logging.getLogger("proxi-library")
 
 
 def configure_mornye_env() -> None:
-    """Ensure MORNYE_REGISTRIES and MORNYE_DATA_DIR are configured."""
+    """Ensure MORNYE_REGISTRIES, MORNYE_DATA_DIR, and registry_settings.json exist."""
     os.environ.setdefault("MORNYE_REGISTRIES", MORNYE_REGISTRY_URL)
     os.environ.setdefault("MORNYE_DATA_DIR", "/data/mornye")
+    data_dir = Path(os.environ.get("MORNYE_DATA_DIR", "/data/mornye"))
+    reg_settings = data_dir / "registry_settings.json"
+    try:
+        data_dir.mkdir(parents=True, exist_ok=True)
+        if not reg_settings.exists() or reg_settings.stat().st_size == 0:
+            reg_settings.write_text("{}", encoding="utf-8")
+    except OSError as exc:
+        logger.debug("Could not initialize %s: %s", reg_settings, exc)
 
 
 def _safe_filename(value: str, fallback: str = "Unknown") -> str:
@@ -61,6 +83,19 @@ def _extract_attr(obj: Any, *names: str, default: Any = "") -> Any:
             if val is not None:
                 return val
     return default
+
+
+def _extract_url_value(value: Any) -> str:
+    """Normalize a string or dict of URLs into a single URL string."""
+    if isinstance(value, dict):
+        for preferred in ("spotify", "tidal", "qobuz", "apple", "appleMusic", "amazon", "deezer"):
+            if value.get(preferred):
+                return str(value[preferred]).strip()
+        for v in value.values():
+            if v:
+                return str(v).strip()
+        return ""
+    return str(value or "").strip()
 
 
 def _format_artists(raw: Any) -> str:
@@ -86,73 +121,163 @@ def _format_artists(raw: Any) -> str:
     return str(_extract_attr(raw, "name", "title", default="")).strip()
 
 
+def _has_atmos_marker(obj: Any) -> bool:
+    """Inspect metadata dicts, TrackMetadata, extra_info, and status for Dolby Atmos."""
+    if obj is None:
+        return False
+    if isinstance(obj, str):
+        upper = obj.upper()
+        return "ATMOS" in upper or "EC3" in upper or "EAC3" in upper or "AC4" in upper or "AC-4" in upper
+    if isinstance(obj, (list, tuple, set)):
+        return any(_has_atmos_marker(item) for item in obj)
+    if isinstance(obj, dict):
+        if (
+            obj.get("dolby_atmos")
+            or obj.get("atmos")
+            or obj.get("is_atmos")
+            or obj.get("has_atmos")
+        ):
+            return True
+        for key in (
+            "quality",
+            "audio_quality",
+            "audioQuality",
+            "audio_modes",
+            "audioModes",
+            "audio_mode",
+            "audioMode",
+            "max_quality",
+            "format",
+            "codec",
+            "status",
+        ):
+            val = obj.get(key)
+            if val is not None and _has_atmos_marker(val):
+                return True
+        for key in (
+            "qualities",
+            "available_qualities",
+            "formats",
+            "audio_traits",
+            "audioTraits",
+            "tags",
+            "extra_info",
+            "mediaMetadata",
+        ):
+            val = obj.get(key)
+            if val is not None and _has_atmos_marker(val):
+                return True
+        return False
+
+    if _extract_attr(obj, "dolby_atmos", "atmos", "is_atmos", "has_atmos", default=False):
+        return True
+    for attr_name in (
+        "status",
+        "extra_info",
+        "qualities",
+        "available_qualities",
+        "formats",
+        "audio_modes",
+        "audio_quality",
+    ):
+        val = _extract_attr(obj, attr_name, default=None)
+        if val is not None and _has_atmos_marker(val):
+            return True
+    return False
+
+
 def _normalize_item(raw: Any, kind: str) -> dict[str, Any]:
     """Convert a Mornye search/metadata result into the dashboard item schema."""
     title = str(_extract_attr(raw, "title", "name", default="")).strip()
-    artist = _format_artists(_extract_attr(raw, "artist", "artists", "artist_name", default=""))
+    artist = _format_artists(
+        _extract_attr(raw, "artists", "artist", "artist_name", "album_artist", default="")
+    )
     album = str(_extract_attr(raw, "album", "album_title", "album_name", default="")).strip()
     if kind == "album" and not album:
         album = title
-    url = str(_extract_attr(raw, "url", "uri", "link", "id", default="")).strip()
-    artwork = str(
-        _extract_attr(raw, "artwork_url", "cover_url", "cover", "image", "thumbnail", default="")
-    ).strip()
+
+    external_url = _extract_url_value(
+        _extract_attr(raw, "external_url", "external_urls", default="")
+    )
+    album_url = _extract_url_value(_extract_attr(raw, "album_url", default=""))
+    fallback_url = _extract_url_value(_extract_attr(raw, "url", "uri", "link", default=""))
+    raw_id = str(_extract_attr(raw, "id", default="")).strip()
+
+    if kind == "album":
+        primary_url = album_url or external_url or fallback_url
+    else:
+        primary_url = external_url or fallback_url or album_url
+    if not primary_url and raw_id.startswith(("http://", "https://", "spotify:")):
+        primary_url = raw_id
+    elif not primary_url and raw_id and ":" not in raw_id and len(raw_id) == 22:
+        primary_url = f"https://open.spotify.com/{kind}/{raw_id}"
+
+    cover_raw = _extract_attr(
+        raw, "cover_url", "artwork_url", "cover", "images", "image", "thumbnail", default=""
+    )
+    if isinstance(cover_raw, list) and cover_raw:
+        first_img = cover_raw[0]
+        cover_url = (
+            str(first_img.get("url") or "")
+            if isinstance(first_img, dict)
+            else str(first_img or "")
+        ).strip()
+    else:
+        cover_url = str(cover_raw or "").strip()
+
     isrc = str(_extract_attr(raw, "isrc", default="")).strip()
-    ext_id = str(_extract_attr(raw, "extension", "source", "service", "provider", default="")).strip()
+    ext_id = str(
+        _extract_attr(raw, "extension", "source", "service", "provider", "provider_id", default="")
+    ).strip()
+    extra_info = _extract_attr(raw, "extra_info", default={})
+    if not isinstance(extra_info, dict):
+        extra_info = {}
+    status = str(_extract_attr(raw, "status", default="") or "").strip()
     raw_tracks = _extract_attr(raw, "tracks", "items", default=None)
     qualities = _extract_attr(raw, "qualities", "available_qualities", "formats", default=[])
+
+    raw_dict = (
+        raw
+        if isinstance(raw, dict)
+        else (raw.model_dump() if hasattr(raw, "model_dump") else {})
+    )
+
     return {
+        "id": raw_id,
         "title": title or "Titolo sconosciuto",
         "artist": artist or "Artista sconosciuto",
         "album": album,
-        "url": url,
-        "artwork_url": artwork,
+        "url": primary_url,
+        "external_url": external_url or primary_url,
+        "album_url": album_url or (primary_url if kind == "album" else ""),
+        "cover_url": cover_url,
+        "artwork_url": cover_url,
         "isrc": isrc,
         "source_ext": ext_id,
         "qualities": list(qualities) if isinstance(qualities, (list, tuple, set)) else [],
-        "dolby_atmos": bool(_extract_attr(raw, "dolby_atmos", "atmos", "is_atmos", default=False)),
+        "extra_info": extra_info,
+        "status": status,
+        "dolby_atmos": _has_atmos_marker(raw),
         "tracks": list(raw_tracks) if isinstance(raw_tracks, (list, tuple)) else [],
-        "raw": raw if isinstance(raw, dict) else {},
+        "raw": raw_dict,
     }
 
 
-def _call_with_supported_kwargs(callable_obj: Any, **kwargs: Any) -> Any:
-    """Invoke a callable passing only keyword arguments present in its signature."""
-    try:
-        sig = inspect.signature(callable_obj)
-        params = sig.parameters
-        if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
-            return callable_obj(**kwargs)
-        filtered = {k: v for k, v in kwargs.items() if k in params and v is not None}
-        return callable_obj(**filtered)
-    except (TypeError, ValueError):
-        return callable_obj(**{k: v for k, v in kwargs.items() if v is not None})
-
-
 def _installed_extension_ids(em: Any) -> set[str]:
-    """Read installed extension IDs across Mornye ExtensionManager versions."""
-    for method_name in ("list_installed", "installed", "list_extensions", "list"):
-        method = getattr(em, method_name, None)
-        if not callable(method):
-            continue
-        try:
-            entries = method()
-        except Exception:
-            continue
-        ids: set[str] = set()
-        if isinstance(entries, dict):
-            ids.update(str(k) for k in entries.keys())
-        elif isinstance(entries, (list, tuple, set)):
-            for entry in entries:
-                if isinstance(entry, str):
-                    ids.add(entry)
-                else:
-                    ext_id = str(_extract_attr(entry, "id", "name", "slug", default="")).strip()
-                    if ext_id:
-                        ids.add(ext_id)
-        if ids:
-            return ids
-    return set()
+    """Read installed extension IDs from ExtensionManager.list_installed()."""
+    try:
+        entries = em.list_installed()
+    except Exception:
+        return set()
+    ids: set[str] = set()
+    for entry in entries or []:
+        if isinstance(entry, str):
+            ids.add(entry)
+        else:
+            ext_id = str(_extract_attr(entry, "name", "id", "slug", default="")).strip()
+            if ext_id:
+                ids.add(ext_id)
+    return ids
 
 
 def _install_extensions_sync() -> dict[str, Any]:
@@ -160,11 +285,7 @@ def _install_extensions_sync() -> dict[str, Any]:
     configure_mornye_env()
     from mornye.extensions import ExtensionManager
 
-    em = _call_with_supported_kwargs(
-        ExtensionManager,
-        registries=[MORNYE_REGISTRY_URL],
-        registry_url=MORNYE_REGISTRY_URL,
-    )
+    em = ExtensionManager(auto_install_downloads=False)
     installed = _installed_extension_ids(em)
     newly_installed: list[str] = []
     failed: dict[str, str] = {}
@@ -173,22 +294,8 @@ def _install_extensions_sync() -> dict[str, Any]:
         if ext_id in installed:
             continue
         try:
-            install_fn = getattr(em, "install")
-            _call_with_supported_kwargs(
-                install_fn,
-                ext_id=ext_id,
-                extension_id=ext_id,
-                name=ext_id,
-                registry_url=MORNYE_REGISTRY_URL,
-                registries=[MORNYE_REGISTRY_URL],
-            )
+            em.install(ext_id, registry_url=MORNYE_REGISTRY_URL)
             newly_installed.append(ext_id)
-        except TypeError:
-            try:
-                em.install(ext_id, registry_url=MORNYE_REGISTRY_URL)
-                newly_installed.append(ext_id)
-            except Exception as exc:
-                failed[ext_id] = str(exc)
         except Exception as exc:
             failed[ext_id] = str(exc)
 
@@ -237,9 +344,14 @@ async def _open_mornye(
     services: list[str] | None = None,
     quality: str | None = None,
     allow_fallback: bool | None = None,
-    transcode: str | None = None,
+    transcode_to: str | None = None,
+    *,
+    use_track_numbers: bool = False,
+    use_album_track_numbers: bool = False,
+    filename_format: str = "{title} - {artist}",
+    dolby_to_ac3: bool = True,
 ) -> Any:
-    """Create an AsyncMornye client with configured registry and options."""
+    """Create an AsyncMornye client with exact verified constructor arguments."""
     configure_mornye_env()
     from mornye import AsyncMornye
 
@@ -248,204 +360,365 @@ async def _open_mornye(
         default_dir.mkdir(parents=True, exist_ok=True)
         output_dir = str(default_dir)
 
-    kwargs: dict[str, Any] = {
-        "registries": [MORNYE_REGISTRY_URL],
-        "services": services,
-        "output_dir": output_dir,
-        "quality": quality,
-        "allow_fallback": allow_fallback,
-        "transcode": transcode,
-    }
-    return _call_with_supported_kwargs(AsyncMornye, **kwargs)
+    return AsyncMornye(
+        output_dir=output_dir,
+        services=services,
+        allow_fallback=True if allow_fallback is None else allow_fallback,
+        quality=quality or "LOSSLESS",
+        transcode_to=transcode_to,
+        use_track_numbers=use_track_numbers,
+        use_album_track_numbers=use_album_track_numbers,
+        filename_format=filename_format,
+        dolby_to_ac3=dolby_to_ac3,
+        sync_extensions=False,
+        registries=[MORNYE_REGISTRY_URL],
+    )
+
+
+async def _search_extensions_fallback(query: str, limit: int) -> dict[str, list[dict[str, Any]]]:
+    """Query installed Mornye search extensions independently when primary search is empty."""
+    from mornye.api_mixins.search import search_metadata_async
+
+    sources = ("qobuz-web", "apple-music", "deezer", "tidal-web", "amazon")
+
+    async def _query_one(src: str) -> dict[str, list]:
+        try:
+            return await asyncio.wait_for(
+                search_metadata_async(query, limit=min(limit, 8), source=src),
+                timeout=12.0,
+            )
+        except Exception as exc:
+            logger.debug("Mornye extension search skipped (%s): %s", src, exc)
+            return {}
+
+    responses = await asyncio.gather(*(_query_one(src) for src in sources))
+    albums: list[dict[str, Any]] = []
+    tracks: list[dict[str, Any]] = []
+    seen_albums: set[tuple[str, str]] = set()
+    seen_tracks: set[tuple[str, str]] = set()
+
+    for res in responses:
+        if not isinstance(res, dict):
+            continue
+        for item in res.get("albums") or []:
+            norm = _normalize_item(item, "album")
+            key = (norm["title"].casefold(), norm["artist"].casefold())
+            if norm["title"] and norm["url"] and key not in seen_albums:
+                seen_albums.add(key)
+                albums.append(norm)
+                if len(albums) >= limit:
+                    break
+        for item in res.get("tracks") or []:
+            norm = _normalize_item(item, "track")
+            key = (norm["title"].casefold(), norm["artist"].casefold())
+            if norm["title"] and norm["url"] and key not in seen_tracks:
+                seen_tracks.add(key)
+                tracks.append(norm)
+                if len(tracks) >= limit:
+                    break
+
+    return {"albums": albums[:limit], "tracks": tracks[:limit]}
 
 
 async def search_mornye(query: str, limit: int = 15) -> dict[str, list[dict[str, Any]]]:
-    """Search tracks and albums via AsyncMornye."""
+    """Search tracks and albums via AsyncMornye with safe extension fallback."""
     albums: list[dict[str, Any]] = []
     tracks: list[dict[str, Any]] = []
+    raw_results: Any = None
 
-    client = await _open_mornye(services=SEARCH_SERVICES)
-    async with client:
-        raw_results = await _call_with_supported_kwargs(
-            client.search,
-            query=query,
-            limit=limit,
-            services=SEARCH_SERVICES,
-        )
+    try:
+        client = await _open_mornye(services=SEARCH_SERVICES)
+        async with client:
+            raw_results = await asyncio.wait_for(
+                client.search(query, limit=limit),
+                timeout=20.0,
+            )
+    except Exception as exc:
+        logger.debug("AsyncMornye.search failed, trying extension fallback: %s", exc)
 
     if isinstance(raw_results, dict):
         for item in (raw_results.get("albums") or [])[:limit]:
             norm = _normalize_item(item, "album")
-            if norm["title"]:
+            if norm["title"] and norm["url"]:
                 albums.append(norm)
         for item in (raw_results.get("tracks") or [])[:limit]:
             norm = _normalize_item(item, "track")
-            if norm["title"]:
+            if norm["title"] and norm["url"]:
                 tracks.append(norm)
     elif isinstance(raw_results, (list, tuple)):
         for item in raw_results:
-            raw_type = str(_extract_attr(item, "type", "kind", default="track")).lower()
+            raw_type = str(_extract_attr(item, "type", "kind", "item_type", default="track")).lower()
             kind = "album" if "album" in raw_type else "track"
             norm = _normalize_item(item, kind)
-            if not norm["title"]:
+            if not norm["title"] or not norm["url"]:
                 continue
             if kind == "album" and len(albums) < limit:
                 albums.append(norm)
             elif kind == "track" and len(tracks) < limit:
                 tracks.append(norm)
 
+    if not albums and not tracks:
+        return await _search_extensions_fallback(query, limit)
+
     return {"albums": albums, "tracks": tracks}
 
 
-def _has_atmos_marker(obj: Any) -> bool:
-    """Inspect metadata dicts/objects for explicit Dolby Atmos indicators."""
-    if obj is None:
-        return False
-    if isinstance(obj, dict):
-        if obj.get("dolby_atmos") or obj.get("atmos") or obj.get("is_atmos"):
-            return True
-        for key in ("quality", "audio_quality", "format", "codec"):
-            val = str(obj.get(key) or "").upper()
-            if "ATMOS" in val or "EC3" in val or "EAC3" in val:
+def _probe_extension_atmos_sync(
+    ext_id: str,
+    title: str,
+    artist: str,
+    isrc: str,
+    kind: str,
+) -> bool:
+    """Inspect ext:tidal-web / ext:amazon metadata synchronously for Dolby Atmos support."""
+    from mornye.extensions.provider import JSExtensionProvider
+
+    provider = JSExtensionProvider(ext_id, timeout_s=8, signed_requests=False)
+    try:
+        if ext_id == "tidal-web" and kind == "track":
+            avail = provider.check_availability(
+                isrc=isrc,
+                track_name=title,
+                artist_name=artist,
+                options={},
+            )
+            if isinstance(avail, dict) and _has_atmos_marker(avail.get("quality")):
                 return True
-        for key in ("qualities", "available_qualities", "formats", "audio_modes", "tags"):
-            vals = obj.get(key)
-            if isinstance(vals, (list, tuple, set)):
-                for v in vals:
-                    if "ATMOS" in str(v).upper():
-                        return True
-        return False
-    if _extract_attr(obj, "dolby_atmos", "atmos", "is_atmos", default=False):
-        return True
-    for key in ("qualities", "available_qualities", "formats", "audio_modes"):
-        vals = _extract_attr(obj, key, default=None)
-        if isinstance(vals, (list, tuple, set)):
-            if any("ATMOS" in str(v).upper() for v in vals):
+
+        query = " ".join(part for part in (artist, title) if part).strip()
+        if not query:
+            return False
+
+        if ext_id == "tidal-web":
+            filt = "album" if kind == "album" else "track"
+        else:
+            filt = "albums" if kind == "album" else "songs"
+
+        search_res = provider._call("customSearch", query, {"filter": filt, "limit": 5})
+        if isinstance(search_res, dict):
+            candidates = (
+                search_res.get("albums" if kind == "album" else "tracks")
+                or search_res.get("items")
+                or []
+            )
+        elif isinstance(search_res, list):
+            candidates = search_res
+        else:
+            candidates = []
+
+        for cand in candidates:
+            if _has_atmos_marker(cand):
                 return True
-    return False
+
+        if ext_id == "tidal-web" and kind == "track":
+            for cand in candidates[:3]:
+                if not isinstance(cand, dict):
+                    continue
+                tid = str(cand.get("tidal_id") or cand.get("id") or "").split(":")[-1].strip()
+                if not tid:
+                    continue
+                avail = provider.check_availability(
+                    isrc=str(cand.get("isrc") or isrc or ""),
+                    track_name=str(cand.get("name") or title or ""),
+                    artist_name=str(cand.get("artists") or artist or ""),
+                    options={"tidal_id": tid},
+                )
+                if isinstance(avail, dict) and _has_atmos_marker(avail.get("quality")):
+                    return True
+        return False
+    except Exception as exc:
+        logger.debug("Atmos probe failed on %s: %s", ext_id, exc)
+        return False
+    finally:
+        with contextlib.suppress(Exception):
+            provider.close()
 
 
 async def _probe_atmos_availability(item: dict[str, Any], kind: str) -> bool:
-    """Check whether Dolby Atmos is available via tidal-web / amazon with a safe timeout."""
-    if _has_atmos_marker(item) or _has_atmos_marker(item.get("raw")):
+    """Check whether Dolby Atmos is available via metadata and tidal-web / amazon with a safe timeout."""
+    if (
+        _has_atmos_marker(item)
+        or _has_atmos_marker(item.get("raw"))
+        or _has_atmos_marker(item.get("extra_info"))
+        or _has_atmos_marker(item.get("status"))
+    ):
         return True
-    url = str(item.get("url") or "").strip()
-    query = f"{item.get('artist', '')} {item.get('title', '')}".strip()
 
-    async def _check() -> bool:
-        client = await _open_mornye(services=ATMOS_SERVICES, quality="DOLBY_ATMOS")
-        async with client:
-            if url and hasattr(client, "resolve"):
-                try:
-                    resolved = await _call_with_supported_kwargs(
-                        client.resolve,
-                        url=url,
-                        services=ATMOS_SERVICES,
-                        quality="DOLBY_ATMOS",
-                    )
-                    if _has_atmos_marker(resolved):
-                        return True
-                except Exception:
-                    pass
-            if query and hasattr(client, "search"):
-                res = await _call_with_supported_kwargs(
-                    client.search,
-                    query=query,
-                    services=ATMOS_SERVICES,
-                    limit=5,
-                )
-                candidates: list[Any] = []
-                if isinstance(res, dict):
-                    key = "albums" if kind == "album" else "tracks"
-                    candidates = list(res.get(key) or [])
-                elif isinstance(res, (list, tuple)):
-                    candidates = list(res)
-                for cand in candidates:
-                    if _has_atmos_marker(cand):
-                        return True
+    title = str(item.get("title") or "").strip()
+    artist = str(item.get("artist") or "").strip()
+    isrc = str(item.get("isrc") or "").strip()
+    if not title and not isrc:
         return False
 
-    try:
-        return await asyncio.wait_for(_check(), timeout=8.0)
-    except Exception:
-        return False
+    async def _probe_ext(ext_id: str) -> bool:
+        try:
+            return await asyncio.wait_for(
+                asyncio.to_thread(
+                    _probe_extension_atmos_sync, ext_id, title, artist, isrc, kind
+                ),
+                timeout=7.0,
+            )
+        except Exception:
+            return False
+
+    results = await asyncio.gather(_probe_ext("tidal-web"), _probe_ext("amazon"))
+    return any(results)
 
 
 async def preview_mornye(item: dict[str, Any], kind: str) -> dict[str, Any]:
-    """Resolve track list and Dolby Atmos availability for a Mornye candidate."""
-    title = str(item.get("title") or "Titolo sconosciuto")
-    artist = str(item.get("artist") or "Artista sconosciuto")
-    album = str(item.get("album") or (title if kind == "album" else ""))
-    artwork_url = str(item.get("artwork_url") or "")
-    url = str(item.get("url") or "").strip()
+    """Resolve full track list and Dolby Atmos availability for a Mornye candidate."""
+    title = str(item.get("title") or "Titolo sconosciuto").strip()
+    artist = str(item.get("artist") or "Artista sconosciuto").strip()
+    album = str(item.get("album") or (title if kind == "album" else "")).strip()
+    artwork_url = str(item.get("cover_url") or item.get("artwork_url") or "").strip()
+    target_url = (
+        str(item.get("album_url") or item.get("external_url") or item.get("url") or "").strip()
+        if kind == "album"
+        else str(item.get("external_url") or item.get("url") or item.get("album_url") or "").strip()
+    )
 
-    resolved: Any = None
-    if url:
+    resolved_tracks: list[Any] = []
+    resolved_info: dict[str, Any] = {}
+    resolved_track_meta: Any = None
+
+    if target_url:
         try:
             client = await _open_mornye(services=SEARCH_SERVICES)
             async with client:
-                if kind == "album" and hasattr(client, "get_album"):
-                    resolved = await asyncio.wait_for(client.get_album(url), timeout=15.0)
-                elif kind == "track" and hasattr(client, "get_track"):
-                    resolved = await asyncio.wait_for(client.get_track(url), timeout=15.0)
-                elif hasattr(client, "resolve"):
-                    resolved = await asyncio.wait_for(client.resolve(url), timeout=15.0)
+                if kind == "album":
+                    info, tracks_list = await asyncio.wait_for(
+                        client.get_playlist(target_url),
+                        timeout=20.0,
+                    )
+                    if isinstance(info, dict):
+                        resolved_info = info
+                    if isinstance(tracks_list, list):
+                        resolved_tracks = tracks_list
+                else:
+                    resolved_track_meta = await asyncio.wait_for(
+                        client.get_track_metadata(target_url),
+                        timeout=15.0,
+                    )
         except Exception as exc:
-            logger.debug("Mornye preview resolve fallback for %s: %s", url, exc)
+            logger.debug("Mornye preview resolve fallback for %s: %s", target_url, exc)
 
-    if resolved is not None:
-        title = str(_extract_attr(resolved, "title", "name", default=title) or title)
-        resolved_artist = _format_artists(
-            _extract_attr(resolved, "artist", "artists", "artist_name", default="")
+    if resolved_info:
+        info_name = str(resolved_info.get("name") or "").strip()
+        if info_name:
+            title = info_name
+            if kind == "album":
+                album = info_name
+        info_cover = str(resolved_info.get("cover") or "").strip()
+        if info_cover:
+            artwork_url = info_cover
+
+    if resolved_track_meta is not None:
+        meta_title = str(_extract_attr(resolved_track_meta, "title", "name", default="") or "").strip()
+        if meta_title and meta_title != "Unknown":
+            title = meta_title
+        meta_artist = _format_artists(
+            _extract_attr(resolved_track_meta, "artists", "artist", default="")
         )
-        if resolved_artist:
-            artist = resolved_artist
-        resolved_album = str(
-            _extract_attr(resolved, "album", "album_title", "album_name", default="")
-        ).strip()
-        if resolved_album:
-            album = resolved_album
-        resolved_art = str(
-            _extract_attr(resolved, "artwork_url", "cover_url", "cover", default="")
-        ).strip()
-        if resolved_art:
-            artwork_url = resolved_art
-
-    raw_tracks = _extract_attr(resolved, "tracks", "items", default=None)
-    if not raw_tracks:
-        raw_tracks = item.get("tracks") or []
+        if meta_artist and meta_artist != "Unknown":
+            artist = meta_artist
+        meta_album = str(_extract_attr(resolved_track_meta, "album", default="") or "").strip()
+        if meta_album and meta_album != "Unknown":
+            album = meta_album
+        meta_cover = str(_extract_attr(resolved_track_meta, "cover_url", default="") or "").strip()
+        if meta_cover:
+            artwork_url = meta_cover
+        resolved_tracks = [resolved_track_meta]
 
     tracks_out: list[dict[str, Any]] = []
-    if kind == "album" and raw_tracks:
-        for idx, tr in enumerate(raw_tracks, 1):
+    atmos_from_tracks = False
+    probe_isrc = str(item.get("isrc") or "").strip()
+
+    if kind == "album":
+        source_tracks = resolved_tracks or (item.get("tracks") or [])
+        if resolved_tracks:
+            first_meta = resolved_tracks[0]
+            first_artist = _format_artists(
+                _extract_attr(first_meta, "album_artist", "artists", "artist", default="")
+            )
+            if first_artist and first_artist != "Unknown":
+                artist = first_artist
+            first_album = str(_extract_attr(first_meta, "album", default="") or "").strip()
+            if first_album and first_album != "Unknown" and not album:
+                album = first_album
+            first_cover = str(_extract_attr(first_meta, "cover_url", default="") or "").strip()
+            if first_cover and not artwork_url:
+                artwork_url = first_cover
+
+        for idx, tr in enumerate(source_tracks, 1):
             tr_title = str(_extract_attr(tr, "title", "name", default=f"Traccia {idx}")).strip()
             tr_artist = (
-                _format_artists(_extract_attr(tr, "artist", "artists", default="")) or artist
+                _format_artists(_extract_attr(tr, "artists", "artist", default="")) or artist
             )
-            tr_url = str(_extract_attr(tr, "url", "uri", "link", "id", default=url)).strip()
+            tr_ext_url = _extract_url_value(
+                _extract_attr(tr, "external_url", "external_urls", "url", default="")
+            )
+            tr_album_url = _extract_url_value(_extract_attr(tr, "album_url", default=""))
+            tr_isrc = str(_extract_attr(tr, "isrc", default="")).strip()
+            if not probe_isrc and tr_isrc:
+                probe_isrc = tr_isrc
+            tr_cover = str(_extract_attr(tr, "cover_url", "artwork_url", default="") or "").strip()
+            tr_extra = _extract_attr(tr, "extra_info", default={})
+            tr_status = str(_extract_attr(tr, "status", default="") or "").strip()
+            if _has_atmos_marker(tr) or _has_atmos_marker(tr_extra) or _has_atmos_marker(tr_status):
+                atmos_from_tracks = True
+            tr_url = tr_ext_url or target_url
             tracks_out.append(
                 {
                     "number": idx,
                     "title": tr_title,
                     "artist": tr_artist,
-                    "url": tr_url or url,
-                    "available": bool(tr_url or url),
-                    "artwork_url": artwork_url,
+                    "url": tr_url,
+                    "external_url": tr_ext_url or tr_url,
+                    "album_url": tr_album_url or target_url,
+                    "isrc": tr_isrc,
+                    "available": bool(tr_url),
+                    "artwork_url": tr_cover or artwork_url,
                 }
             )
-    else:
+    if not tracks_out:
+        tr_ext_url = _extract_url_value(
+            _extract_attr(resolved_track_meta, "external_url", default="")
+        ) or str(item.get("external_url") or target_url).strip()
+        tr_album_url = _extract_url_value(
+            _extract_attr(resolved_track_meta, "album_url", default="")
+        ) or str(item.get("album_url") or "").strip()
+        tr_isrc = str(_extract_attr(resolved_track_meta, "isrc", default="") or probe_isrc).strip()
+        if tr_isrc:
+            probe_isrc = tr_isrc
+        if resolved_track_meta is not None and _has_atmos_marker(resolved_track_meta):
+            atmos_from_tracks = True
         tracks_out.append(
             {
                 "number": 1,
                 "title": title,
                 "artist": artist,
-                "url": url,
-                "available": bool(url or title),
+                "url": tr_ext_url or target_url,
+                "external_url": tr_ext_url or target_url,
+                "album_url": tr_album_url,
+                "isrc": tr_isrc,
+                "available": bool(tr_ext_url or target_url or title),
                 "artwork_url": artwork_url,
             }
         )
 
-    dolby_atmos = _has_atmos_marker(resolved) or await _probe_atmos_availability(item, kind)
+    probe_item = {
+        **item,
+        "title": title,
+        "artist": artist,
+        "album": album,
+        "isrc": probe_isrc,
+        "url": target_url,
+        "extra_info": _extract_attr(resolved_track_meta, "extra_info", default=item.get("extra_info") or {}),
+        "status": str(
+            _extract_attr(resolved_track_meta, "status", default=item.get("status") or "") or ""
+        ),
+    }
+    dolby_atmos = atmos_from_tracks or await _probe_atmos_availability(probe_item, kind)
 
     return {
         "title": title,
@@ -464,8 +737,68 @@ def _collect_audio_files(root: Path) -> list[Path]:
     return sorted(
         p
         for p in root.rglob("*")
-        if p.is_file() and p.suffix.lower() in {".flac", ".m4a", ".mp4", ".mp3", ".aac", ".opus", ".ogg", ".wav"}
+        if p.is_file() and p.suffix.lower() in AUDIO_EXTENSIONS
     )
+
+
+def _unique_destination(target_dir: Path, filename: str) -> Path:
+    """Return a clean non-colliding file path inside target_dir."""
+    dest = target_dir / filename
+    if not dest.exists():
+        return dest
+    stem = dest.stem
+    suffix = dest.suffix
+    counter = 1
+    while dest.exists():
+        dest = target_dir / f"{stem} ({counter}){suffix}"
+        counter += 1
+    return dest
+
+
+async def _relay_mornye_progress(
+    reporter: Any,
+    selected_tracks: list[dict[str, Any]],
+    stop_event: asyncio.Event,
+) -> None:
+    """Bridge Mornye DownloadBroadcaster progress snapshots into JobReporter."""
+    try:
+        from mornye.core.progress import DownloadBroadcaster
+    except Exception:
+        return
+
+    broadcaster = DownloadBroadcaster()
+    queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+    await broadcaster.subscribe(queue)
+    track_keys_by_title = {
+        str(tr.get("title") or "").casefold(): str(tr["number"])
+        for tr in selected_tracks
+    }
+    try:
+        while not stop_event.is_set():
+            try:
+                stats = await asyncio.wait_for(queue.get(), timeout=0.5)
+            except asyncio.TimeoutError:
+                continue
+            for entry in stats.get("downloads") or []:
+                name = str(entry.get("track_name") or "").casefold()
+                key = track_keys_by_title.get(name)
+                if not key:
+                    continue
+                status_val = str(entry.get("status") or "").lower()
+                progress_mb = float(entry.get("progress") or 0.0)
+                total_mb = float(entry.get("total_size") or 0.0)
+                if status_val == "downloading":
+                    reporter.status(key, "Download in corso...")
+                    if total_mb > 0:
+                        pct = max(1, min(99, round(progress_mb * 100 / total_mb)))
+                        reporter.progress(key, pct, 100)
+                elif status_val == "completed":
+                    reporter.progress(key, 100, 100)
+                    reporter.status(key, "Completata")
+                elif status_val == "failed":
+                    reporter.status(key, "Errore")
+    finally:
+        await broadcaster.unsubscribe(queue)
 
 
 async def download_mornye(
@@ -475,7 +808,7 @@ async def download_mornye(
     audio_format: str,
     reporter: Any,
 ) -> list[str]:
-    """Download selected tracks via AsyncMornye and place them under /music/Artists/<Artist>/<Album>/."""
+    """Download selected tracks via AsyncMornye.download_request and move to /music/Artists/<Artist>/<Album>/."""
     preview = candidate["preview"]
     item = candidate["item"]
     kind = candidate["kind"]
@@ -485,15 +818,16 @@ async def download_mornye(
         services = ATMOS_SERVICES
         quality = "DOLBY_ATMOS"
         allow_fallback = False
-        transcode = None
+        transcode_to = None
     else:
         services = FLAC_SERVICES
         quality = "HI_RES_LOSSLESS"
         allow_fallback = True
-        transcode = "flac"
+        transcode_to = "flac"
 
+    selected_set = set(selected_numbers)
     selected_tracks = [
-        tr for tr in preview["tracks"] if tr["number"] in set(selected_numbers)
+        tr for tr in preview["tracks"] if tr["number"] in selected_set
     ]
     if not selected_tracks:
         raise RuntimeError("Nessuna traccia selezionata per il download.")
@@ -503,88 +837,107 @@ async def download_mornye(
         reporter.start(key, f"{tr['number']:02d}. {tr['title']}")
         reporter.status(key, f"Mornye ({'Dolby Atmos' if fmt == 'atmos' else 'FLAC'})")
 
+    album_url = str(
+        item.get("album_url") or item.get("external_url") or item.get("url") or ""
+    ).strip()
+    download_all_album = (
+        kind == "album"
+        and len(selected_tracks) == len(preview["tracks"])
+        and bool(album_url)
+    )
+    if download_all_album:
+        urls = [album_url]
+    else:
+        urls = [
+            str(
+                tr.get("external_url")
+                or tr.get("url")
+                or item.get("external_url")
+                or item.get("url")
+                or ""
+            ).strip()
+            for tr in selected_tracks
+        ]
+        urls = [u for u in urls if u]
+
+    if not urls:
+        for tr in selected_tracks:
+            reporter.finish(str(tr["number"]), False, f"URL mancante per {tr['title']}")
+        raise RuntimeError("Nessun URL valido disponibile per il download Mornye.")
+
     saved_files: list[str] = []
     with tempfile.TemporaryDirectory(prefix="mornye_") as tmp_dir:
         tmp_path = Path(tmp_dir)
+        from mornye import DownloadRequest
+
         client = await _open_mornye(
             output_dir=str(tmp_path),
             services=services,
             quality=quality,
             allow_fallback=allow_fallback,
-            transcode=transcode,
+            transcode_to=transcode_to,
+            use_track_numbers=True,
+            use_album_track_numbers=True,
+            filename_format="{title}",
+            dolby_to_ac3=False,
         )
 
-        async with client:
-            download_all_album = (
-                kind == "album"
-                and len(selected_tracks) == len(preview["tracks"])
-                and bool(item.get("url"))
-                and hasattr(client, "download_album")
-            )
-
-            if download_all_album:
-                reporter.log(f"Avvio download album Mornye ({quality}): {preview['title']}")
-                await _call_with_supported_kwargs(
-                    client.download_album,
-                    url=item["url"],
-                    output_dir=str(tmp_path),
-                    services=services,
-                    quality=quality,
-                    allow_fallback=allow_fallback,
-                    transcode=transcode,
+        stop_progress = asyncio.Event()
+        progress_task = asyncio.create_task(
+            _relay_mornye_progress(reporter, selected_tracks, stop_progress)
+        )
+        report = None
+        try:
+            async with client:
+                reporter.log(
+                    f"Avvio download Mornye ({'Dolby Atmos' if fmt == 'atmos' else 'FLAC'}): {preview['title']}"
                 )
-            else:
                 for tr in selected_tracks:
-                    key = str(tr["number"])
-                    target_url = str(tr.get("url") or item.get("url") or "").strip()
-                    if not target_url:
-                        target_url = f"{tr['artist']} - {tr['title']}"
-                    reporter.status(key, "Download in corso...")
-                    reporter.progress(key, 10, 100)
-                    try:
-                        if hasattr(client, "download_track"):
-                            await _call_with_supported_kwargs(
-                                client.download_track,
-                                url=target_url,
-                                query=target_url,
-                                output_dir=str(tmp_path),
-                                services=services,
-                                quality=quality,
-                                allow_fallback=allow_fallback,
-                                transcode=transcode,
-                            )
-                        elif hasattr(client, "download"):
-                            await _call_with_supported_kwargs(
-                                client.download,
-                                target_url,
-                                output_dir=str(tmp_path),
-                                services=services,
-                                quality=quality,
-                                allow_fallback=allow_fallback,
-                                transcode=transcode,
-                            )
-                        else:
-                            await _call_with_supported_kwargs(
-                                client.download_batch,
-                                [target_url],
-                                output_dir=str(tmp_path),
-                                services=services,
-                                quality=quality,
-                                allow_fallback=allow_fallback,
-                                transcode=transcode,
-                            )
-                        reporter.progress(key, 100, 100)
-                        reporter.finish(key, True, f"Completata: {tr['title']}")
-                    except Exception as exc:
-                        reporter.finish(key, False, f"Errore {tr['title']}: {exc}")
-                        raise
+                    reporter.status(str(tr["number"]), "Download in corso...")
+                req = DownloadRequest(
+                    sources=urls,
+                    config=client.application_config(),
+                )
+                report = await client.download_request(req)
+        finally:
+            stop_progress.set()
+            with contextlib.suppress(Exception):
+                await progress_task
+
+        if report is not None:
+            for skipped in report.skipped:
+                reporter.log(
+                    f"Saltata ({skipped.provider or 'mornye'}): {skipped.reason or 'già presente'}"
+                )
+            for failure in report.failed:
+                reporter.log(
+                    f"Errore ({failure.provider or 'mornye'}): {failure.reason or 'download non riuscito'}"
+                )
 
         downloaded = _collect_audio_files(tmp_path)
+        if report is not None:
+            seen_paths = {p.resolve() for p in downloaded}
+            for res in report.succeeded:
+                if res.file_path:
+                    p = Path(res.file_path)
+                    if p.is_file() and p.resolve() not in seen_paths:
+                        downloaded.append(p)
+                        seen_paths.add(p.resolve())
+
         if not downloaded:
-            raise RuntimeError(
-                "Mornye non ha prodotto alcun file audio."
-                + (" (Dolby Atmos non disponibile)" if fmt == "atmos" else "")
+            failure_reasons = (
+                "; ".join(
+                    f"{f.provider}: {f.reason}"
+                    for f in (report.failed if report is not None else [])
+                    if f.reason
+                )
+                or "Mornye non ha prodotto alcun file audio."
             )
+            if fmt == "atmos":
+                failure_reasons = f"Dolby Atmos non disponibile ({failure_reasons})"
+            for tr in selected_tracks:
+                reporter.finish(str(tr["number"]), False, failure_reasons)
+            raise RuntimeError(failure_reasons)
 
         artist_dir = _safe_filename(preview.get("artist") or "Unknown Artist", "Unknown Artist")
         album_dir = _safe_filename(
@@ -595,14 +948,14 @@ async def download_mornye(
         target_dir.mkdir(parents=True, exist_ok=True)
 
         for src in downloaded:
-            dest_file = target_dir / src.name
+            clean_name = _safe_filename(src.stem, "Track") + src.suffix.lower()
+            dest_file = _unique_destination(target_dir, clean_name)
             shutil.move(str(src), str(dest_file))
             saved_files.append(str(dest_file))
 
-        if download_all_album:
-            for tr in selected_tracks:
-                key = str(tr["number"])
-                reporter.progress(key, 100, 100)
-                reporter.finish(key, True, f"Completata: {tr['title']}")
+        for tr in selected_tracks:
+            key = str(tr["number"])
+            reporter.progress(key, 100, 100)
+            reporter.finish(key, True, f"Completata: {tr['title']}")
 
     return saved_files
