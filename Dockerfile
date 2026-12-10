@@ -1,4 +1,4 @@
-FROM python:3.12-slim
+FROM python:3.12-slim-bookworm
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -7,15 +7,16 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 WORKDIR /app
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends xvfb xauth x11vnc novnc libatomic1 ca-certificates nodejs ffmpeg \
-    && rm -rf /var/lib/apt/lists/*
+ && apt-get install -y --no-install-recommends xvfb xauth x11vnc novnc libatomic1 ca-certificates nodejs ffmpeg \
+ && rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt ./requirements.txt
 RUN pip install --no-cache-dir -r requirements.txt
 
-RUN python -m playwright install-deps chromium \
-    && python -m playwright install chromium \
-    && rm -rf /var/lib/apt/lists/*
+RUN apt-get update \
+ && python -m playwright install-deps chromium \
+ && python -m playwright install chromium \
+ && rm -rf /var/lib/apt/lists/*
 
 COPY app ./app
 COPY entrypoint.sh ./entrypoint.sh
