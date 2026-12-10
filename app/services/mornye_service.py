@@ -9,6 +9,7 @@ import logging
 import os
 import re
 import shutil
+import subprocess
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -32,7 +33,7 @@ SEARCH_SERVICES = [
     "ext:tidal-web",
     "ext:amazon",
 ]
-ATMOS_SERVICES = ["ext:apple-music", "ext:tidal-web", "ext:amazon"]
+ATMOS_SERVICES = ["ext:apple-music", "ext:tidal-web"]
 FLAC_SERVICES = ["ext:qobuz-web", "ext:apple-music", "ext:deezer", "ext:tidal-web"]
 AUDIO_EXTENSIONS = {
     ".flac",
@@ -671,7 +672,7 @@ async def _probe_atmos_availability(item: dict[str, Any], kind: str) -> bool:
         except Exception:
             return False
 
-    for ext_id in ("apple-music", "tidal-web", "amazon"):
+    for ext_id in ("apple-music", "tidal-web"):
         if await _probe_ext(ext_id, title, artist, isrc, kind, album):
             return True
 
@@ -687,7 +688,7 @@ async def _probe_atmos_availability(item: dict[str, Any], kind: str) -> bool:
             tr_isrc = str(tr.get("isrc") or "").strip()
             if not tr_title and not tr_isrc:
                 continue
-            for ext_id in ("apple-music", "tidal-web", "amazon"):
+            for ext_id in ("apple-music", "tidal-web"):
                 if await _probe_ext(
                     ext_id,
                     tr_title,
@@ -894,6 +895,65 @@ def _clean_lrc_file(path: Path) -> None:
     if cleaned != original:
         with contextlib.suppress(OSError):
             path.write_text(cleaned, encoding="utf-8")
+
+
+def _postprocess_atmos_mp4(src: Path) -> Path:
+    """Validate Atmos MP4 audio codec with ffprobe and remux compatible streams to .m4a."""
+    probe = subprocess.run(
+        [
+            "ffprobe",
+            "-v",
+            "error",
+            "-select_streams",
+            "a:0",
+            "-show_entries",
+            "stream=codec_name",
+            "-of",
+            "default=noprint_wrappers=1:nokey=1",
+            str(src),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if probe.returncode != 0:
+        raise RuntimeError(
+            f"ffprobe fallito su {src.name}: {probe.stderr.strip() or 'errore sconosciuto'}"
+        )
+
+    codec = probe.stdout.strip().lower()
+    if codec == "ac4":
+        src.unlink(missing_ok=True)
+        raise RuntimeError(
+            f"Il file {src.name} usa il codec AC-4, non compatibile con iOS/Navidrome."
+        )
+
+    out_path = src.with_suffix(".m4a")
+    remux = subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-i",
+            str(src),
+            "-map",
+            "0",
+            "-c",
+            "copy",
+            "-movflags",
+            "+faststart",
+            str(out_path),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if remux.returncode != 0 or not out_path.is_file():
+        raise RuntimeError(
+            f"Conversione .mp4 -> .m4a fallita per {src.name}: {remux.stderr.strip() or 'errore ffmpeg'}"
+        )
+
+    src.unlink(missing_ok=True)
+    return out_path
 
 
 def _clean_audio_file_lyrics(path: Path) -> None:
@@ -1189,6 +1249,8 @@ async def download_mornye(
         target_dir.mkdir(parents=True, exist_ok=True)
 
         for src in downloaded:
+            if fmt == "atmos" and src.suffix.lower() == ".mp4":
+                src = _postprocess_atmos_mp4(src)
             _clean_audio_file_lyrics(src)
             clean_name = _safe_filename(src.stem, "Track") + src.suffix.lower()
             dest_file = _unique_destination(target_dir, clean_name)

@@ -2098,11 +2098,12 @@ body.modal-scroll-lock {
 }
 
 .sheet-dolby-logo {
-  height: 15px;
+  height: 26px;
   width: auto;
+  max-width: 100%;
   object-fit: contain;
   display: block;
-  margin: 4px auto 6px;
+  margin: 6px auto 8px;
 }
 
 .format-sheet-backdrop[hidden] {
