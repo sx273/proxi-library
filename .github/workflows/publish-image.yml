@@ -5,6 +5,7 @@ on:
     branches:
       - main
       - experimental
+      - newEngine
     tags:
       - "v*"
   workflow_dispatch:

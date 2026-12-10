@@ -30,6 +30,8 @@ const miniClose = document.querySelector("#miniClose");
 let confirmCandidate = null;
 let confirmTrackNumbers = [];
 let confirmIsInteractiveAlbum = false;
+let confirmDolbyAtmos = false;
+let confirmPendingFormat = null;
 let confirmCloseTimer = null;
 let lockedScrollY = 0;
 let suppressCarouselClick = false;
@@ -175,7 +177,7 @@ function handleArtworkFailure(event) {
 
 /** Translate the repository's provider identifiers into dashboard labels. */
 function serviceName(service) {
-  return ({ amazon: "Amazon Music", qobuz: "Qobuz", grilledcheese: "GrilledCheese" })[service] || service;
+  return ({ amazon: "Amazon (Lucida)", "proxi-mornye": "Proxi-Mornye" })[service] || service;
 }
 
 /** Sync the quick source pills in the search bar with the active provider. */
@@ -195,6 +197,10 @@ async function loadSettings() {
   document.querySelector("#musicRootLabel").textContent = settings.music_root;
   document.querySelector("#folderCaption").textContent = settings.music_directory;
   syncSourcePills(settings.service);
+  if (settings.service === "proxi-mornye") {
+    const banner = document.querySelector("#sessionBanner");
+    if (banner) banner.hidden = true;
+  }
 }
 
 /** Switch provider directly from the search bar source pills. */
@@ -212,6 +218,12 @@ async function switchSource(service) {
     document.querySelector("#activeService").textContent = serviceName(updated.service);
     document.querySelector("#serviceSelect").value = updated.service;
     syncSourcePills(updated.service);
+    if (updated.service === "proxi-mornye") {
+      const banner = document.querySelector("#sessionBanner");
+      if (banner) banner.hidden = true;
+    } else {
+      loadAccessStatus();
+    }
     showToast(`Sorgente impostata su ${serviceName(updated.service)}.`);
     await loadStoreDiscover({ refresh: true });
   } catch (error) {
@@ -269,7 +281,9 @@ function applyAccessState(status) {
   topbarPrepareBtn.hidden = Boolean(status.ready || status.running);
   topbarRemoteLink.hidden = !status.vnc_ready;
 
-  const showBanner = !status.ready || status.running || status.vnc_ready;
+  const showBanner =
+    currentSettings.service !== "proxi-mornye" &&
+    (!status.ready || status.running || status.vnc_ready);
   banner.hidden = !showBanner;
   if (showBanner) {
     bannerText.textContent =
@@ -957,10 +971,18 @@ function renderConfirmSheet({
   tracks = null,
   selectedNumbers = null,
   allAlreadyOwned = false,
+  dolbyAtmos = false,
   errorMessage = "",
   heroTrack = null,
 }) {
+  confirmDolbyAtmos = Boolean(dolbyAtmos);
+  confirmPendingFormat = null;
   confirmDialog.dataset.allOwned = allAlreadyOwned ? "true" : "false";
+  confirmDialog.dataset.dolbyAtmos = confirmDolbyAtmos ? "true" : "false";
+  const showAtmosLogo = currentSettings.service === "proxi-mornye" && confirmDolbyAtmos;
+  const dolbyLogoMarkup = showAtmosLogo
+    ? '<img src="/static/dolby_logo.png" alt="Dolby Atmos" class="sheet-dolby-logo">'
+    : "";
   const heroArt = artworkUrl
     ? `<img class="sheet-cover" src="/api/artwork?url=${encodeURIComponent(artworkUrl)}" alt="${escapeHtml(title)}">`
     : '<div class="sheet-cover sheet-cover-fallback" aria-hidden="true">♫</div>';
@@ -996,6 +1018,7 @@ function renderConfirmSheet({
       </div>
       <div class="sheet-header">
         <h2 id="confirmTitle">${escapeHtml(title)}</h2>
+        ${dolbyLogoMarkup}
         <p class="sheet-artist">${escapeHtml(artist)}</p>
         <p id="confirmSubtitle" class="sheet-meta">${escapeHtml(meta)}</p>
         <div class="sheet-cta-row">
@@ -1016,6 +1039,27 @@ function renderConfirmSheet({
       <div class="sheet-tracks-wrap">
         <div id="confirmTracks" class="sheet-tracks">
           ${tracksBody}
+        </div>
+      </div>
+    </div>
+    <div class="format-sheet-backdrop" id="formatSheetOverlay" hidden>
+      <div class="format-sheet-card" role="dialog" aria-modal="true" aria-labelledby="formatSheetTitle">
+        <div id="formatPickerStep">
+          <p class="format-sheet-eyebrow">FORMATO AUDIO</p>
+          <h3 id="formatSheetTitle" class="format-sheet-title">Scegli il formato di download</h3>
+          <div class="format-sheet-actions">
+            <button type="button" class="format-option-btn" data-choose-format="flac">Scarica in FLAC</button>
+            <button type="button" class="format-option-btn is-atmos" data-choose-format="atmos">Scarica in Dolby Atmos</button>
+            <button type="button" class="format-cancel-btn" id="formatPickerCancel">Annulla</button>
+          </div>
+        </div>
+        <div id="formatConfirmStep" hidden>
+          <p class="format-sheet-eyebrow">CONFERMA DOWNLOAD</p>
+          <h3 id="formatConfirmText" class="format-sheet-title"></h3>
+          <div class="format-confirm-actions">
+            <button type="button" class="format-confirm-no" id="formatConfirmNo">No</button>
+            <button type="button" class="format-confirm-yes" id="formatConfirmYes">Sì</button>
+          </div>
         </div>
       </div>
     </div>`;
@@ -1064,6 +1108,7 @@ async function openStoreAlbumModal(item) {
       artworkUrl: artUrl,
       tracks: preview.tracks,
       allAlreadyOwned: Boolean(preview.already_downloaded),
+      dolbyAtmos: Boolean(preview.dolby_atmos),
     });
     if (artUrl && artUrl !== item.artwork_url) {
       extractArtworkColor(artUrl).then((color) => {
@@ -1333,6 +1378,7 @@ function openConfirmation(row) {
     tracks: preview.tracks,
     selectedNumbers: confirmTrackNumbers,
     allAlreadyOwned: Boolean(preview.already_downloaded),
+    dolbyAtmos: Boolean(preview.dolby_atmos),
   });
   openConfirmModal();
   extractArtworkColor(artUrl).then((color) => {
@@ -1343,8 +1389,26 @@ function openConfirmation(row) {
   syncPlayButtonsUI();
 }
 
+/** Open or close the Apple Music format picker overlay inside confirmDialog. */
+function openFormatPickerOverlay() {
+  const overlay = confirmDialog.querySelector("#formatSheetOverlay");
+  const pickerStep = confirmDialog.querySelector("#formatPickerStep");
+  const confirmStep = confirmDialog.querySelector("#formatConfirmStep");
+  if (!overlay || !pickerStep || !confirmStep) return;
+  confirmPendingFormat = null;
+  pickerStep.hidden = false;
+  confirmStep.hidden = true;
+  overlay.hidden = false;
+}
+
+function closeFormatPickerOverlay() {
+  const overlay = confirmDialog.querySelector("#formatSheetOverlay");
+  confirmPendingFormat = null;
+  if (overlay) overlay.hidden = true;
+}
+
 /** Submit the user's explicit confirmation and start polling the new download. */
-async function startDownload() {
+async function startDownload(audioFormat = "flac") {
   if (!confirmCandidate) return;
   if (!confirmTrackNumbers.length) {
     showToast("Seleziona almeno una traccia.");
@@ -1358,7 +1422,10 @@ async function startDownload() {
   try {
     const result = await request(`/api/candidates/${confirmCandidate}/download`, {
       method: "POST",
-      body: JSON.stringify({ track_numbers: confirmTrackNumbers }),
+      body: JSON.stringify({
+        track_numbers: confirmTrackNumbers,
+        format: audioFormat === "atmos" ? "atmos" : "flac",
+      }),
     });
     closeConfirmModal();
     activeJobs.add(result.id);
@@ -1479,6 +1546,12 @@ async function saveSettings(event) {
     settingsDialog.close();
     showToast("Impostazioni salvate.");
     if (currentSettings.service !== previousService) {
+      if (currentSettings.service === "proxi-mornye") {
+        const banner = document.querySelector("#sessionBanner");
+        if (banner) banner.hidden = true;
+      } else {
+        loadAccessStatus();
+      }
       await loadStoreDiscover({ refresh: true });
     }
   } catch (error) {
@@ -1571,12 +1644,50 @@ function bindEvents() {
     closeConfirmModal();
   });
   confirmDialog.addEventListener("click", (event) => {
+    const formatOverlay = confirmDialog.querySelector("#formatSheetOverlay");
+    if (formatOverlay && !formatOverlay.hidden) {
+      if (
+        event.target === formatOverlay ||
+        event.target.closest("#formatPickerCancel") ||
+        event.target.closest("#formatConfirmNo")
+      ) {
+        closeFormatPickerOverlay();
+        return;
+      }
+      const chooseBtn = event.target.closest("[data-choose-format]");
+      if (chooseBtn) {
+        const chosen = chooseBtn.dataset.chooseFormat === "atmos" ? "atmos" : "flac";
+        confirmPendingFormat = chosen;
+        const pickerStep = confirmDialog.querySelector("#formatPickerStep");
+        const confirmStep = confirmDialog.querySelector("#formatConfirmStep");
+        const confirmText = confirmDialog.querySelector("#formatConfirmText");
+        if (confirmText) {
+          confirmText.textContent =
+            chosen === "atmos"
+              ? "Sei sicuro di voler scaricare in Dolby Atmos?"
+              : "Sei sicuro di voler scaricare in FLAC?";
+        }
+        if (pickerStep) pickerStep.hidden = true;
+        if (confirmStep) confirmStep.hidden = false;
+        return;
+      }
+      if (event.target.closest("#formatConfirmYes")) {
+        const chosen = confirmPendingFormat || "flac";
+        closeFormatPickerOverlay();
+        startDownload(chosen);
+        return;
+      }
+    }
     if (event.target === confirmDialog || event.target.closest("#rejectDownload")) {
       closeConfirmModal();
       return;
     }
     if (event.target.closest("#acceptDownload")) {
-      startDownload();
+      if (currentSettings.service === "proxi-mornye" && confirmDolbyAtmos) {
+        openFormatPickerOverlay();
+      } else {
+        startDownload("flac");
+      }
       return;
     }
     if (event.target.closest("#sheetToggleSelectAll")) {

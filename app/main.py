@@ -34,6 +34,8 @@ from lucidadl.session import (
     load_clearance,
 )
 
+from app.services import mornye_service
+
 
 APP_DIR = Path(__file__).resolve().parent
 DATA_DIR = Path(os.environ.get("DASHBOARD_DATA", "/data/dashboard"))
@@ -41,10 +43,8 @@ MUSIC_ROOT = Path(os.environ.get("MUSIC_ROOT", "/music")).resolve()
 NAVIDROME_MUSIC_ROOT = os.environ.get("NAVIDROME_MUSIC_ROOT", "").strip()
 SETTINGS_FILE = DATA_DIR / "settings.json"
 DATABASE_FILE = DATA_DIR / "dashboard.sqlite3"
-ALLOWED_SERVICES = {"amazon", "qobuz", "grilledcheese"}
+ALLOWED_SERVICES = {"amazon", "proxi-mornye"}
 AUDIO_EXTENSIONS = {".flac", ".mp3", ".m4a", ".aac", ".ogg", ".opus", ".wav", ".alac"}
-# lucidadl defaults Qobuz to "NL", which returns empty search results on lucida.to.
-lucida_api.COUNTRY_DEFAULTS["qobuz"] = "US"
 CANDIDATE_TTL_SECONDS = 15 * 60
 LIBRARY_CACHE_TTL_SECONDS = 180
 PREVIEW_CACHE_TTL_SECONDS = 30 * 60
@@ -148,6 +148,9 @@ async def _startup_checks() -> None:
     except Exception as exc:
         logger.warning("⚠  Settings                 : %s", exc)
 
+    # 9. Mornye-Python extensions
+    await mornye_service.ensure_extensions_installed()
+
     logger.info("-" * 56)
     logger.info("  Dashboard available at http://0.0.0.0:%s", os.environ.get("PORT", "6067"))
     logger.info("=" * 56)
@@ -211,9 +214,10 @@ class SettingsRequest(BaseModel):
 
 
 class DownloadRequest(BaseModel):
-    """Validate the requested track numbers for a confirmed result."""
+    """Validate the requested track numbers and audio format for a confirmed result."""
 
     track_numbers: list[int] | None = None
+    format: str = "flac"
 
 
 def _ensure_storage() -> None:
@@ -1512,22 +1516,27 @@ async def preview_audio(title: str, artist: str = "") -> dict[str, str]:
 
 
 async def _search_lucida_safe(
-    client: LucidaClient,
+    client: LucidaClient | None,
     query: str,
     service: str,
     sem: asyncio.Semaphore,
 ) -> tuple[dict[str, Any] | None, Exception | None]:
-    """Run one bounded lucida.to search and capture errors without crashing discovery."""
+    """Run one bounded provider search and capture errors without crashing discovery."""
     async with sem:
         try:
-            res = await client.search(query, service)
+            if service == "proxi-mornye":
+                res = await mornye_service.search_mornye(query)
+            else:
+                if client is None:
+                    return None, RuntimeError("Client lucida.to non inizializzato.")
+                res = await client.search(query, service)
             return res if isinstance(res, dict) else {}, None
         except Exception as exc:
             return None, exc
 
 
 async def _build_artist_releases(
-    client: LucidaClient,
+    client: LucidaClient | None,
     artist_name: str,
     service: str,
     sem: asyncio.Semaphore,
@@ -1605,9 +1614,10 @@ async def store_artist_releases(artist: str, refresh: bool = False) -> dict[str,
         raise HTTPException(status_code=422, detail="Artista mancante.")
     settings = _read_settings()
     service = settings["service"]
-    _clearance, user_agent = load_clearance()
-    if not user_agent:
-        return {"lucida_ready": False, "artist": artist_name, "releases": []}
+    if service != "proxi-mornye":
+        _clearance, user_agent = load_clearance()
+        if not user_agent:
+            return {"lucida_ready": False, "artist": artist_name, "releases": []}
 
     cache_key = (service, _normalized_text(artist_name))
     now = time.monotonic()
@@ -1620,22 +1630,25 @@ async def store_artist_releases(artist: str, refresh: bool = False) -> dict[str,
                 _candidates[item["id"]]["expires_at"] = time.time() + CANDIDATE_TTL_SECONDS
             return {"lucida_ready": True, "artist": artist_name, "releases": cached_items}
 
-    try:
-        client, _country = await _open_client(service)
-    except HTTPException:
-        return {"lucida_ready": False, "artist": artist_name, "releases": []}
+    client: LucidaClient | None = None
+    if service != "proxi-mornye":
+        try:
+            client, _country = await _open_client(service)
+        except HTTPException:
+            return {"lucida_ready": False, "artist": artist_name, "releases": []}
     try:
         sem = asyncio.Semaphore(3)
         releases, session_error = await _build_artist_releases(
             client, artist_name, service, sem, force=refresh
         )
         return {
-            "lucida_ready": not (session_error and not releases),
+            "lucida_ready": True if service == "proxi-mornye" else not (session_error and not releases),
             "artist": artist_name,
             "releases": releases,
         }
     finally:
-        await client.aclose()
+        if client is not None:
+            await client.aclose()
 
 
 @app.get("/api/store/discover")
@@ -1683,23 +1696,24 @@ async def store_discover(
         for name, info in zip(carousel_names, artist_infos)
     ]
 
-    _clearance, user_agent = load_clearance()
-    if not user_agent:
-        return {
-            "lucida_ready": False,
-            "service": service,
-            "mode": mode,
-            "library_stats": {
-                "artists": len(library["artists"]),
-                "files": library["scanned_files"],
-            },
-            "artists": artist_cards,
-            "active_artist": active_artist,
-            "latest_releases": [],
-            "recommended": [],
-            "random_tracks": [],
-            "message": "Sessione lucida.to non pronta. Prepara la sessione per esplorare i brani scaricabili.",
-        }
+    if service != "proxi-mornye":
+        _clearance, user_agent = load_clearance()
+        if not user_agent:
+            return {
+                "lucida_ready": False,
+                "service": service,
+                "mode": mode,
+                "library_stats": {
+                    "artists": len(library["artists"]),
+                    "files": library["scanned_files"],
+                },
+                "artists": artist_cards,
+                "active_artist": active_artist,
+                "latest_releases": [],
+                "recommended": [],
+                "random_tracks": [],
+                "message": "Sessione lucida.to non pronta. Prepara la sessione per esplorare i brani scaricabili.",
+            }
 
     cache_key = (service, mode, _normalized_text(active_artist))
     now = time.monotonic()
@@ -1716,24 +1730,26 @@ async def store_discover(
                     _candidates[item["id"]]["expires_at"] = time.time() + CANDIDATE_TTL_SECONDS
                 return cached_payload
 
-    try:
-        client, _country = await _open_client(service)
-    except HTTPException:
-        return {
-            "lucida_ready": False,
-            "service": service,
-            "mode": mode,
-            "library_stats": {
-                "artists": len(library["artists"]),
-                "files": library["scanned_files"],
-            },
-            "artists": artist_cards,
-            "active_artist": active_artist,
-            "latest_releases": [],
-            "recommended": [],
-            "random_tracks": [],
-            "message": "Sessione lucida.to scaduta o non pronta. Prepara la sessione.",
-        }
+    client: LucidaClient | None = None
+    if service != "proxi-mornye":
+        try:
+            client, _country = await _open_client(service)
+        except HTTPException:
+            return {
+                "lucida_ready": False,
+                "service": service,
+                "mode": mode,
+                "library_stats": {
+                    "artists": len(library["artists"]),
+                    "files": library["scanned_files"],
+                },
+                "artists": artist_cards,
+                "active_artist": active_artist,
+                "latest_releases": [],
+                "recommended": [],
+                "random_tracks": [],
+                "message": "Sessione lucida.to scaduta o non pronta. Prepara la sessione.",
+            }
 
     try:
         _prune_candidates()
@@ -1858,7 +1874,7 @@ async def store_discover(
             _enrich_store_items(random_track_pairs[:10], service),
         )
 
-        if any_session_err and not any_success:
+        if service != "proxi-mornye" and any_session_err and not any_success:
             return {
                 "lucida_ready": False,
                 "service": service,
@@ -1895,7 +1911,8 @@ async def store_discover(
         _store_cache[cache_key] = (now, payload)
         return payload
     finally:
-        await client.aclose()
+        if client is not None:
+            await client.aclose()
 
 
 @app.post("/api/search")
@@ -1907,14 +1924,20 @@ async def search(body: SearchRequest) -> dict[str, Any]:
     if len(query) < 2:
         raise HTTPException(status_code=422, detail="Inserisci almeno due caratteri.")
 
-    client, _country = await _open_client(service)
-    try:
-        results = await client.search(query, service)
-    except Exception as exc:
-        _invalidate_on_session_error(exc)
-        raise HTTPException(status_code=502, detail=f"Ricerca non riuscita: {exc}") from exc
-    finally:
-        await client.aclose()
+    if service == "proxi-mornye":
+        try:
+            results = await mornye_service.search_mornye(query)
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"Ricerca Mornye non riuscita: {exc}") from exc
+    else:
+        client, _country = await _open_client(service)
+        try:
+            results = await client.search(query, service)
+        except Exception as exc:
+            _invalidate_on_session_error(exc)
+            raise HTTPException(status_code=502, detail=f"Ricerca non riuscita: {exc}") from exc
+        finally:
+            await client.aclose()
 
     artwork_albums, artwork_tracks = await asyncio.gather(
         _fetch_artwork_catalog(query, "album"),
@@ -1970,6 +1993,85 @@ async def preview_candidate(candidate_id: str) -> dict[str, Any]:
     candidate = _candidates.get(candidate_id)
     if not candidate:
         raise HTTPException(status_code=404, detail="Risultato scaduto. Ripeti la ricerca.")
+
+    if candidate["service"] == "proxi-mornye":
+        try:
+            mornye_preview = await mornye_service.preview_mornye(
+                candidate["item"], candidate["kind"]
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"Anteprima Mornye non riuscita: {exc}") from exc
+
+        library = _scan_navidrome_library()
+        preview_title = mornye_preview["title"]
+        preview_album = mornye_preview["album"]
+        fallback_artist = mornye_preview["artist"]
+        artwork_url = mornye_preview["artwork_url"] or candidate["item"].get("artwork_url", "")
+        preview_tracks = []
+        track_urls = {}
+        for tr in mornye_preview["tracks"]:
+            number = tr["number"]
+            available = bool(tr.get("available"))
+            if available and tr.get("url"):
+                track_urls[number] = tr["url"]
+            track_title = tr["title"]
+            track_artist = tr["artist"] or fallback_artist
+            track_owned = _is_owned(
+                library,
+                title=track_title,
+                artist=track_artist,
+                album=preview_album,
+                kind="track",
+            )
+            preview_tracks.append(
+                {
+                    "number": number,
+                    "title": track_title,
+                    "artist": track_artist,
+                    "url": tr.get("url", ""),
+                    "available": available,
+                    "already_downloaded": track_owned,
+                    "artwork_url": tr.get("artwork_url") or artwork_url,
+                    "preview_url": "",
+                }
+            )
+        if not preview_tracks:
+            raise HTTPException(status_code=404, detail="Il risultato non contiene tracce disponibili.")
+
+        prev_sem = asyncio.Semaphore(5)
+
+        async def attach_mornye_preview(t: dict[str, Any]) -> None:
+            async with prev_sem:
+                t["preview_url"] = await _fetch_deezer_preview(t["title"], t["artist"])
+
+        await asyncio.gather(*(attach_mornye_preview(t) for t in preview_tracks))
+
+        available_tracks = [t for t in preview_tracks if t["available"]]
+        already_downloaded = _is_owned(
+            library,
+            title=preview_title,
+            artist=fallback_artist,
+            album=preview_album,
+            kind=candidate["kind"],
+        ) or (bool(available_tracks) and all(t["already_downloaded"] for t in available_tracks))
+
+        candidate["preview"] = {
+            "tracks": preview_tracks,
+            "title": preview_title,
+            "artist": fallback_artist,
+            "album": preview_album,
+            "artwork_url": artwork_url,
+            "already_downloaded": already_downloaded,
+            "dolby_atmos": bool(mornye_preview.get("dolby_atmos", False)),
+        }
+        candidate["track_urls"] = track_urls
+        return {
+            "id": candidate_id,
+            "kind": candidate["kind"],
+            **candidate["preview"],
+            "available_count": sum(track["available"] for track in preview_tracks),
+        }
+
     client, country = await _open_client(candidate["service"])
     try:
         page, _resolved_country = await _fetch_item_page(
@@ -2034,6 +2136,7 @@ async def preview_candidate(candidate_id: str) -> dict[str, Any]:
             "album": preview_album,
             "artwork_url": candidate["item"].get("artwork_url", ""),
             "already_downloaded": already_downloaded,
+            "dolby_atmos": False,
         }
         candidate["track_urls"] = track_urls
         return {
@@ -2067,10 +2170,36 @@ async def _run_download_serial(job_id: str, candidate_id: str) -> None:
 
     settings = _read_settings()
     service = candidate["service"]
-    country = lucida_api.default_country(service)
     destination = _music_directory(settings["music_folder"])
     job["status"] = "downloading"
     selected_numbers = job["track_numbers"]
+
+    if service == "proxi-mornye":
+        try:
+            new_files = await mornye_service.download_mornye(
+                candidate=candidate,
+                selected_numbers=selected_numbers,
+                destination=destination,
+                audio_format=job.get("format", "flac"),
+                reporter=JobReporter(job),
+            )
+            preview = candidate["preview"]
+            _save_download(
+                title=preview["title"],
+                artist=preview["artist"],
+                album=preview["album"],
+                kind=candidate["kind"],
+                service=service,
+                files=new_files,
+                artwork_url=preview.get("artwork_url") or candidate["item"].get("artwork_url", ""),
+            )
+            _invalidate_library_cache()
+            job.update(status="complete", files=new_files, error=None)
+        except Exception as exc:
+            job.update(status="error", error=str(exc))
+        return
+
+    country = lucida_api.default_country(service)
     available_numbers = sorted(candidate.get("track_urls", {}).keys())
     download_all = candidate["kind"] == "album" and selected_numbers == available_numbers
     if download_all:
@@ -2180,6 +2309,7 @@ async def confirm_download(
 
     if any(job["status"] in {"queued", "downloading"} for job in _jobs.values()):
         raise HTTPException(status_code=409, detail="È già attivo un download.")
+    audio_format = "atmos" if (body is not None and body.format == "atmos") else "flac"
     job_id = uuid.uuid4().hex
     job = {
         "id": job_id,
@@ -2188,6 +2318,7 @@ async def confirm_download(
         "artist": candidate["preview"]["artist"],
         "album": candidate["preview"]["album"],
         "track_numbers": sorted(requested_numbers),
+        "format": audio_format,
         "status": "queued",
         "tracks": {},
         "logs": [],

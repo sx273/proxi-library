@@ -1,13 +1,13 @@
 name: proxi-library-beta
 services:
   proxi-library-beta:
-    image: ghcr.io/sx273/proxi-library:experimental
+    image: ghcr.io/sx273/proxi-library:newengine
     container_name: proxi-library-beta
     restart: unless-stopped
     network_mode: bridge
     shm_size: "512m"
     ports:
-      - "6068:6067"
+      - "6069:6067"
     environment:
       LUCIDADL_HOME: /data/lucidadl
       DASHBOARD_DATA: /data/dashboard
@@ -21,7 +21,7 @@ x-casaos:
     - amd64
     - arm64
   main: proxi-library-beta
-  port_map: "6068"
+  port_map: "6069"
   scheme: http
   index: /
   icon: https://cdn-icons-png.flaticon.com/512/465/465596.png

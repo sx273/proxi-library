@@ -7,7 +7,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 WORKDIR /app
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends xvfb xauth x11vnc novnc libatomic1 ca-certificates \
+    && apt-get install -y --no-install-recommends xvfb xauth x11vnc novnc libatomic1 ca-certificates nodejs ffmpeg \
     && rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt ./requirements.txt
@@ -22,6 +22,7 @@ COPY entrypoint.sh ./entrypoint.sh
 RUN chmod +x ./entrypoint.sh
 
 ENV LUCIDADL_HOME=/data/lucidadl \
+    MORNYE_DATA_DIR=/data/mornye \
     DASHBOARD_DATA=/data/dashboard \
     MUSIC_ROOT=/music
 
