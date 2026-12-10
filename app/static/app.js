@@ -1558,17 +1558,29 @@ async function startDownload(audioFormat = "flac") {
 async function pollJob(jobId) {
   try {
     const job = await request(`/api/jobs/${jobId}`);
-    if (Boolean(job.cloudflare_required) !== Boolean(lastAccessStatus.cloudflare_required)) {
+    const cloudflareModal = document.querySelector("#cloudflare-modal");
+    const jobCloudflareRequired = Boolean(job.cloudflare_required);
+    if (
+      jobCloudflareRequired !== Boolean(lastAccessStatus.cloudflare_required) ||
+      (!jobCloudflareRequired && cloudflareModal && !cloudflareModal.hidden)
+    ) {
       applyAccessState({
         ...lastAccessStatus,
-        cloudflare_required: Boolean(job.cloudflare_required),
-        vnc_ready: Boolean(job.cloudflare_required || lastAccessStatus.vnc_ready),
+        cloudflare_required: jobCloudflareRequired,
+        vnc_ready: jobCloudflareRequired,
         remote_browser_url: job.remote_browser_url || lastAccessStatus.remote_browser_url,
       });
     }
     renderJob(job);
     if (["complete", "error"].includes(job.status)) {
       activeJobs.delete(jobId);
+      if (!jobCloudflareRequired && cloudflareModal && !cloudflareModal.hidden) {
+        applyAccessState({
+          ...lastAccessStatus,
+          cloudflare_required: false,
+          vnc_ready: false,
+        });
+      }
       if (job.status === "complete") {
         await Promise.all([loadRecent(), loadStoreDiscover({ refresh: false }), loadAccessStatus()]);
         showToast("Download completato.");

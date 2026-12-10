@@ -174,6 +174,10 @@ _access_state: dict[str, Any] = {
 }
 _display_watcher_task: asyncio.Task[None] | None = None
 _display_vnc_proc: asyncio.subprocess.Process | None = None
+_display_vnc_display: str | None = None
+_cloudflare_log_triggered: bool = False
+_CLOUDFLARE_LOG_MARKERS = ("error in cloudflare bypass", "verification paused")
+_CLOUDFLARE_DISPLAY_THRESHOLD_S = 12.0
 _connectivity_cache: dict[str, Any] = {"checked_at": 0.0, "online": True}
 _artwork_cache: dict[tuple[str, str], list[dict[str, Any]]] = {}
 _preview_cache: dict[tuple[str, str], tuple[float, str]] = {}
@@ -1201,14 +1205,39 @@ async def _wait_for_port(host: str, port: int, timeout: float = 4.0) -> bool:
     return False
 
 
-async def _start_vnc_server() -> asyncio.subprocess.Process | None:
+class _CloudflareLogHandler(logging.Handler):
+    """Detect Mornye/Pydoll Cloudflare bypass failures in Python logs."""
+
+    def emit(self, record: logging.LogRecord) -> None:
+        global _cloudflare_log_triggered
+        try:
+            msg = record.getMessage().lower()
+        except Exception:
+            return
+        if any(marker in msg for marker in _CLOUDFLARE_LOG_MARKERS):
+            _cloudflare_log_triggered = True
+
+
+_cloudflare_log_handler = _CloudflareLogHandler()
+
+
+def _install_cloudflare_log_handler() -> None:
+    """Attach the Cloudflare log detector to root, mornye, pydoll, and app loggers."""
+    for name in ("", "mornye", "pydoll", "proxi-library"):
+        target = logging.getLogger(name)
+        if _cloudflare_log_handler not in target.handlers:
+            target.addHandler(_cloudflare_log_handler)
+
+
+async def _start_vnc_server(display: str | None = None) -> asyncio.subprocess.Process | None:
     """Start an on-demand local-only x11vnc server attached to Xvfb."""
-    if not shutil.which("x11vnc") or not os.environ.get("DISPLAY"):
+    resolved_display = (display or os.environ.get("DISPLAY", ":99")).strip() or ":99"
+    if not shutil.which("x11vnc"):
         return None
     proc = await asyncio.create_subprocess_exec(
         "x11vnc",
         "-display",
-        os.environ["DISPLAY"],
+        resolved_display,
         "-listen",
         VNC_HOST,
         "-rfbport",
@@ -1272,36 +1301,56 @@ def _has_display_browser_open() -> bool:
 
 async def _watch_display_browsers() -> None:
     """Monitor virtual DISPLAY for Chromium windows (e.g. Cloudflare) and expose VNC."""
-    global _display_vnc_proc
+    global _display_vnc_proc, _display_vnc_display, _cloudflare_log_triggered
+    browser_open_since: float | None = None
     while True:
         try:
             await asyncio.sleep(1.0)
             if _access_state["running"]:
+                browser_open_since = None
                 continue
+            display = os.environ.get("DISPLAY", ":99").strip() or ":99"
             browser_open = await asyncio.to_thread(_has_display_browser_open)
             if browser_open:
+                if browser_open_since is None:
+                    browser_open_since = time.monotonic()
+                if (
+                    _display_vnc_proc is not None
+                    and _display_vnc_proc.returncode is None
+                    and _display_vnc_display != display
+                ):
+                    await _stop_process(_display_vnc_proc)
+                    _display_vnc_proc = None
+                    _display_vnc_display = None
                 if _display_vnc_proc is None or _display_vnc_proc.returncode is not None:
                     port_open = await _wait_for_port(VNC_HOST, VNC_PORT, timeout=0.2)
                     if not port_open:
-                        _display_vnc_proc = await _start_vnc_server()
+                        _display_vnc_proc = await _start_vnc_server(display)
+                        if _display_vnc_proc is not None:
+                            _display_vnc_display = display
                 has_novnc = NOVNC_DIR.is_dir() and (
                     (_display_vnc_proc is not None and _display_vnc_proc.returncode is None)
                     or await _wait_for_port(VNC_HOST, VNC_PORT, timeout=0.2)
                 )
-                _access_state["cloudflare_required"] = True
-                _access_state["vnc_ready"] = has_novnc
+                elapsed = time.monotonic() - browser_open_since
+                should_require = _cloudflare_log_triggered or elapsed > _CLOUDFLARE_DISPLAY_THRESHOLD_S
+                _access_state["cloudflare_required"] = bool(should_require)
+                _access_state["vnc_ready"] = bool(should_require and has_novnc)
                 _access_state["remote_browser_url"] = REMOTE_BROWSER_URL
             else:
+                browser_open_since = None
+                _cloudflare_log_triggered = False
                 if _display_vnc_proc is not None:
                     await _stop_process(_display_vnc_proc)
                     _display_vnc_proc = None
-                if _access_state.get("cloudflare_required"):
-                    _access_state["cloudflare_required"] = False
-                    _access_state["vnc_ready"] = False
+                    _display_vnc_display = None
+                _access_state["cloudflare_required"] = False
+                _access_state["vnc_ready"] = False
         except asyncio.CancelledError:
             if _display_vnc_proc is not None:
                 await _stop_process(_display_vnc_proc)
                 _display_vnc_proc = None
+                _display_vnc_display = None
             raise
         except Exception as exc:
             logger.debug("DISPLAY watcher tick failed: %s", exc)
@@ -1310,6 +1359,7 @@ async def _watch_display_browsers() -> None:
 def _ensure_display_watcher() -> None:
     """Start the background Xvfb DISPLAY watcher once."""
     global _display_watcher_task
+    _install_cloudflare_log_handler()
     if _display_watcher_task is None or _display_watcher_task.done():
         _display_watcher_task = asyncio.create_task(_watch_display_browsers())
 
@@ -2334,6 +2384,10 @@ async def _run_download_serial(job_id: str, candidate_id: str) -> None:
             job.update(status="complete", files=new_files, error=None)
         except Exception as exc:
             job.update(status="error", error=str(exc))
+        finally:
+            _cloudflare_log_triggered = False
+            _access_state["cloudflare_required"] = False
+            _access_state["vnc_ready"] = False
         return
 
     country = lucida_api.default_country(service)
@@ -2388,6 +2442,9 @@ async def _run_download_serial(job_id: str, candidate_id: str) -> None:
     finally:
         if client is not None:
             await client.aclose()
+        _cloudflare_log_triggered = False
+        _access_state["cloudflare_required"] = False
+        _access_state["vnc_ready"] = False
 
 
 @app.post("/api/candidates/{candidate_id}/download", status_code=202)

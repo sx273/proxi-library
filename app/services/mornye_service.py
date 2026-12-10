@@ -1101,6 +1101,108 @@ async def _relay_mornye_progress(
         await broadcaster.unsubscribe(queue)
 
 
+def _is_apple_music_source(url_or_id: str) -> bool:
+    """Return True if the URL or identifier already points to Apple Music."""
+    lowered = (url_or_id or "").strip().lower()
+    return "music.apple.com" in lowered or lowered.startswith("apple-music:")
+
+
+def _pick_apple_music_url(
+    candidates: list[Any],
+    title: str,
+    artist: str,
+    kind: str,
+) -> str:
+    """Select the best matching Apple Music URL from search candidates."""
+    target_title = title.casefold().strip()
+    target_artist = artist.casefold().strip()
+    fallback_url = ""
+
+    for cand in candidates:
+        norm = _normalize_item(cand, kind) if not (isinstance(cand, dict) and "source_ext" in cand) else cand
+        cand_url = str(
+            norm.get("album_url" if kind == "album" else "external_url")
+            or norm.get("url")
+            or norm.get("external_url")
+            or ""
+        ).strip()
+        if not cand_url:
+            raw_id = str(norm.get("id") or "").split(":")[-1].strip()
+            if raw_id.isdigit():
+                seg = "album" if kind == "album" else "song"
+                cand_url = f"https://music.apple.com/us/{seg}/{raw_id}"
+        if not cand_url:
+            continue
+        if not fallback_url:
+            fallback_url = cand_url
+        cand_title = str(norm.get("title") or "").casefold().strip()
+        cand_artist = str(norm.get("artist") or "").casefold().strip()
+        title_match = bool(target_title and (target_title in cand_title or cand_title in target_title))
+        artist_match = not target_artist or (target_artist in cand_artist or cand_artist in target_artist)
+        if title_match and artist_match:
+            return cand_url
+    return fallback_url
+
+
+def _search_apple_music_extension_sync(query: str, kind: str) -> list[Any]:
+    """Query ext:apple-music customSearch synchronously for a track or album."""
+    from mornye.extensions.provider import JSExtensionProvider
+
+    provider = JSExtensionProvider("apple-music", timeout_s=8, signed_requests=False)
+    try:
+        filt = "albums" if kind == "album" else "songs"
+        res = provider._call("customSearch", query, {"filter": filt, "limit": 5})
+        if isinstance(res, dict):
+            return list(res.get("albums" if kind == "album" else "tracks") or res.get("items") or [])
+        if isinstance(res, list):
+            return res
+        return []
+    finally:
+        with contextlib.suppress(Exception):
+            provider.close()
+
+
+async def _resolve_apple_music_url(
+    title: str,
+    artist: str,
+    kind: str,
+    album: str = "",
+) -> str:
+    """Resolve an Apple Music URL by title + artist so ext:apple-music is prioritized for Atmos."""
+    query = " ".join(part for part in (title, artist) if part).strip()
+    if not query and album:
+        query = " ".join(part for part in (album, artist) if part).strip()
+    if not query:
+        return ""
+
+    try:
+        from mornye.api_mixins.search import search_metadata_async
+
+        res = await asyncio.wait_for(
+            search_metadata_async(query, limit=5, source="apple-music"),
+            timeout=12.0,
+        )
+        if isinstance(res, dict):
+            items = list(res.get("albums" if kind == "album" else "tracks") or [])
+            matched = _pick_apple_music_url(items, title or album, artist, kind)
+            if matched:
+                return matched
+    except Exception as exc:
+        logger.debug("Apple Music metadata resolve skipped (%s): %s", query, exc)
+
+    try:
+        items = await asyncio.wait_for(
+            asyncio.to_thread(_search_apple_music_extension_sync, query, kind),
+            timeout=10.0,
+        )
+        matched = _pick_apple_music_url(items, title or album, artist, kind)
+        if matched:
+            return matched
+    except Exception as exc:
+        logger.debug("Apple Music extension resolve skipped (%s): %s", query, exc)
+    return ""
+
+
 async def download_mornye(
     candidate: dict[str, Any],
     selected_numbers: list[int],
@@ -1147,19 +1249,43 @@ async def download_mornye(
         and bool(album_url)
     )
     if download_all_album:
-        urls = [album_url]
+        if fmt == "atmos" and not _is_apple_music_source(album_url):
+            am_album_url = await _resolve_apple_music_url(
+                str(preview.get("album") or preview.get("title") or item.get("title") or "").strip(),
+                str(preview.get("artist") or item.get("artist") or "").strip(),
+                "album",
+            )
+            if am_album_url:
+                reporter.log(f"Priorità Dolby Atmos: risolto album su Apple Music ({am_album_url})")
+                urls = [am_album_url]
+            else:
+                urls = [album_url]
+        else:
+            urls = [album_url]
     else:
-        urls = [
-            str(
+        urls = []
+        for tr in selected_tracks:
+            tr_url = str(
                 tr.get("external_url")
                 or tr.get("url")
                 or item.get("external_url")
                 or item.get("url")
                 or ""
             ).strip()
-            for tr in selected_tracks
-        ]
-        urls = [u for u in urls if u]
+            if fmt == "atmos" and not _is_apple_music_source(tr_url):
+                tr_title = str(tr.get("title") or "").strip()
+                tr_artist = str(tr.get("artist") or preview.get("artist") or item.get("artist") or "").strip()
+                am_tr_url = await _resolve_apple_music_url(
+                    tr_title,
+                    tr_artist,
+                    "track",
+                    album=str(preview.get("album") or "").strip(),
+                )
+                if am_tr_url:
+                    reporter.log(f"Priorità Dolby Atmos: risolta traccia su Apple Music ({tr_title})")
+                    tr_url = am_tr_url
+            if tr_url:
+                urls.append(tr_url)
 
     if not urls:
         for tr in selected_tracks:
