@@ -383,6 +383,7 @@ async function loadAccessStatus() {
       ready: false,
       running: false,
       vnc_ready: false,
+      cloudflare_required: false,
       status: "error",
       message: "Connessione offline: verifica la rete.",
     });
@@ -396,6 +397,7 @@ async function loadAccessStatus() {
       ready: false,
       running: false,
       vnc_ready: false,
+      cloudflare_required: false,
       status: "error",
       message: "Impossibile verificare lo stato della sessione.",
     });
@@ -1546,7 +1548,7 @@ async function pollJob(jobId) {
     if (["complete", "error"].includes(job.status)) {
       activeJobs.delete(jobId);
       if (job.status === "complete") {
-        await Promise.all([loadRecent(), loadStoreDiscover({ refresh: false })]);
+        await Promise.all([loadRecent(), loadStoreDiscover({ refresh: false }), loadAccessStatus()]);
         showToast("Download completato.");
       } else {
         showToast(job.error || "Download non riuscito.");

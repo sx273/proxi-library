@@ -78,6 +78,43 @@ def _find_chrome_binary() -> str:
     return ""
 
 
+def _ensure_valid_registry_settings() -> Path:
+    """Ensure MORNYE_DATA_DIR/registry_settings.json exists and contains valid JSON."""
+    data_dir = Path(os.environ.get("MORNYE_DATA_DIR", "/data/mornye"))
+    reg_settings = data_dir / "registry_settings.json"
+    try:
+        data_dir.mkdir(parents=True, exist_ok=True)
+        needs_reset = not reg_settings.exists() or reg_settings.stat().st_size == 0
+        if not needs_reset:
+            try:
+                raw_text = reg_settings.read_text(encoding="utf-8").strip()
+                if not raw_text:
+                    needs_reset = True
+                else:
+                    json.loads(raw_text)
+            except (ValueError, OSError):
+                needs_reset = True
+        if needs_reset:
+            fd, tmp_name = tempfile.mkstemp(
+                prefix=".registry_settings_",
+                suffix=".tmp",
+                dir=str(data_dir),
+            )
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                    handle.write("{}")
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                os.replace(tmp_name, reg_settings)
+            except BaseException:
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp_name)
+                raise
+    except OSError as exc:
+        logger.debug("Could not initialize %s: %s", reg_settings, exc)
+    return reg_settings
+
+
 def configure_mornye_env() -> None:
     """Ensure CHROME_PATH, MORNYE_REGISTRIES, MORNYE_DATA_DIR, and registry_settings.json exist."""
     os.environ.setdefault("MORNYE_EXT_ALLOW_ANY_WRITE", "1")
@@ -88,20 +125,7 @@ def configure_mornye_env() -> None:
         if chrome_path:
             os.environ["CHROME_PATH"] = chrome_path
 
-    data_dir = Path(os.environ.get("MORNYE_DATA_DIR", "/data/mornye"))
-    reg_settings = data_dir / "registry_settings.json"
-    try:
-        data_dir.mkdir(parents=True, exist_ok=True)
-        needs_reset = not reg_settings.exists() or reg_settings.stat().st_size == 0
-        if not needs_reset:
-            try:
-                json.loads(reg_settings.read_text(encoding="utf-8"))
-            except (ValueError, OSError):
-                needs_reset = True
-        if needs_reset:
-            reg_settings.write_text("{}", encoding="utf-8")
-    except OSError as exc:
-        logger.debug("Could not initialize %s: %s", reg_settings, exc)
+    _ensure_valid_registry_settings()
 
 
 def _safe_filename(value: str, fallback: str = "Unknown") -> str:
@@ -508,27 +532,42 @@ def _probe_extension_atmos_sync(
     artist: str,
     isrc: str,
     kind: str,
+    album: str = "",
 ) -> bool:
     """Inspect ext:apple-music / ext:tidal-web / ext:amazon metadata synchronously for Dolby Atmos support."""
     from mornye.extensions.provider import JSExtensionProvider
 
     provider = JSExtensionProvider(ext_id, timeout_s=8, signed_requests=False)
     try:
-        if ext_id == "tidal-web" and kind == "track":
-            avail = provider.check_availability(
-                isrc=isrc,
-                track_name=title,
-                artist_name=artist,
-                options={},
-            )
-            if isinstance(avail, dict) and (
-                _has_atmos_marker(avail.get("quality"))
-                or _has_atmos_marker(avail.get("audio_modes"))
-            ):
-                return True
+        if kind == "track":
+            with contextlib.suppress(Exception):
+                avail = provider.check_availability(
+                    isrc=isrc,
+                    track_name=title,
+                    artist_name=artist,
+                    options={},
+                )
+                if isinstance(avail, dict) and (
+                    _has_atmos_marker(avail)
+                    or _has_atmos_marker(avail.get("quality"))
+                    or _has_atmos_marker(avail.get("audio_modes"))
+                ):
+                    return True
 
-        query = " ".join(part for part in (artist, title) if part).strip()
-        if not query:
+        queries: list[str] = []
+        for q in (
+            " ".join(part for part in (artist, title) if part).strip(),
+            " ".join(part for part in (title, album) if part).strip()
+            if album and album.casefold() != title.casefold()
+            else "",
+            " ".join(part for part in (artist, album) if part).strip()
+            if kind == "album" and album and album.casefold() != title.casefold()
+            else "",
+        ):
+            if q and q not in queries:
+                queries.append(q)
+
+        if not queries:
             return False
 
         if ext_id == "tidal-web":
@@ -536,42 +575,52 @@ def _probe_extension_atmos_sync(
         else:
             filt = "albums" if kind == "album" else "songs"
 
-        search_res = provider._call("customSearch", query, {"filter": filt, "limit": 5})
-        if isinstance(search_res, dict):
-            candidates = (
-                search_res.get("albums" if kind == "album" else "tracks")
-                or search_res.get("items")
-                or []
-            )
-        elif isinstance(search_res, list):
-            candidates = search_res
-        else:
-            candidates = []
-
-        for cand in candidates:
-            if _has_atmos_marker(cand) or (
-                isinstance(cand, dict) and _has_atmos_marker(cand.get("audio_modes"))
-            ):
-                return True
-
-        if ext_id == "tidal-web" and kind == "track":
-            for cand in candidates[:3]:
-                if not isinstance(cand, dict):
-                    continue
-                tid = str(cand.get("tidal_id") or cand.get("id") or "").split(":")[-1].strip()
-                if not tid:
-                    continue
-                avail = provider.check_availability(
-                    isrc=str(cand.get("isrc") or isrc or ""),
-                    track_name=str(cand.get("name") or title or ""),
-                    artist_name=str(cand.get("artists") or artist or ""),
-                    options={"tidal_id": tid},
+        for query in queries:
+            search_res = provider._call("customSearch", query, {"filter": filt, "limit": 5})
+            if isinstance(search_res, dict):
+                candidates = (
+                    search_res.get("albums" if kind == "album" else "tracks")
+                    or search_res.get("items")
+                    or []
                 )
-                if isinstance(avail, dict) and (
-                    _has_atmos_marker(avail.get("quality"))
-                    or _has_atmos_marker(avail.get("audio_modes"))
+            elif isinstance(search_res, list):
+                candidates = search_res
+            else:
+                candidates = []
+
+            for cand in candidates:
+                if _has_atmos_marker(cand) or (
+                    isinstance(cand, dict)
+                    and (
+                        _has_atmos_marker(cand.get("audio_modes"))
+                        or _has_atmos_marker(cand.get("audioModes"))
+                    )
                 ):
                     return True
+
+            if kind == "track":
+                for cand in candidates[:3]:
+                    if not isinstance(cand, dict):
+                        continue
+                    tid = str(cand.get("tidal_id") or cand.get("id") or "").split(":")[-1].strip()
+                    opts = (
+                        {"tidal_id": tid}
+                        if (ext_id == "tidal-web" and tid)
+                        else ({"id": tid} if tid else {})
+                    )
+                    with contextlib.suppress(Exception):
+                        avail = provider.check_availability(
+                            isrc=str(cand.get("isrc") or isrc or ""),
+                            track_name=str(cand.get("name") or cand.get("title") or title or ""),
+                            artist_name=str(cand.get("artists") or cand.get("artist") or artist or ""),
+                            options=opts,
+                        )
+                        if isinstance(avail, dict) and (
+                            _has_atmos_marker(avail)
+                            or _has_atmos_marker(avail.get("quality"))
+                            or _has_atmos_marker(avail.get("audio_modes"))
+                        ):
+                            return True
         return False
     except Exception as exc:
         logger.debug("Atmos probe failed on %s: %s", ext_id, exc)
@@ -593,15 +642,29 @@ async def _probe_atmos_availability(item: dict[str, Any], kind: str) -> bool:
 
     title = str(item.get("title") or "").strip()
     artist = str(item.get("artist") or "").strip()
+    album = str(item.get("album") or "").strip()
     isrc = str(item.get("isrc") or "").strip()
     if not title and not isrc:
         return False
 
-    async def _probe_ext(ext_id: str) -> bool:
+    async def _probe_ext(
+        ext_id: str,
+        probe_title: str,
+        probe_artist: str,
+        probe_isrc: str,
+        probe_kind: str,
+        probe_album: str,
+    ) -> bool:
         try:
             return await asyncio.wait_for(
                 asyncio.to_thread(
-                    _probe_extension_atmos_sync, ext_id, title, artist, isrc, kind
+                    _probe_extension_atmos_sync,
+                    ext_id,
+                    probe_title,
+                    probe_artist,
+                    probe_isrc,
+                    probe_kind,
+                    probe_album,
                 ),
                 timeout=7.0,
             )
@@ -609,13 +672,37 @@ async def _probe_atmos_availability(item: dict[str, Any], kind: str) -> bool:
             return False
 
     for ext_id in ("apple-music", "tidal-web", "amazon"):
-        if await _probe_ext(ext_id):
+        if await _probe_ext(ext_id, title, artist, isrc, kind, album):
             return True
+
+    if kind == "album":
+        sample_tracks = (item.get("sample_tracks") or item.get("tracks") or [])[:3]
+        for tr in sample_tracks:
+            if not isinstance(tr, dict):
+                continue
+            if _has_atmos_marker(tr):
+                return True
+            tr_title = str(tr.get("title") or tr.get("name") or "").strip()
+            tr_artist = str(tr.get("artist") or artist or "").strip()
+            tr_isrc = str(tr.get("isrc") or "").strip()
+            if not tr_title and not tr_isrc:
+                continue
+            for ext_id in ("apple-music", "tidal-web", "amazon"):
+                if await _probe_ext(
+                    ext_id,
+                    tr_title,
+                    tr_artist,
+                    tr_isrc,
+                    "track",
+                    album or title,
+                ):
+                    return True
     return False
 
 
 async def preview_mornye(item: dict[str, Any], kind: str) -> dict[str, Any]:
     """Resolve full track list and Dolby Atmos availability for a Mornye candidate."""
+    _ensure_valid_registry_settings()
     title = str(item.get("title") or "Titolo sconosciuto").strip()
     artist = str(item.get("artist") or "Artista sconosciuto").strip()
     album = str(item.get("album") or (title if kind == "album" else "")).strip()
@@ -679,7 +766,7 @@ async def preview_mornye(item: dict[str, Any], kind: str) -> dict[str, Any]:
         resolved_tracks = [resolved_track_meta]
 
     tracks_out: list[dict[str, Any]] = []
-    atmos_from_tracks = False
+    atmos_from_tracks = _has_atmos_marker(resolved_info) if resolved_info else False
     probe_isrc = str(item.get("isrc") or "").strip()
 
     if kind == "album":
@@ -766,6 +853,7 @@ async def preview_mornye(item: dict[str, Any], kind: str) -> dict[str, Any]:
         "status": str(
             _extract_attr(resolved_track_meta, "status", default=item.get("status") or "") or ""
         ),
+        "sample_tracks": tracks_out[:3],
     }
     dolby_atmos = atmos_from_tracks or await _probe_atmos_availability(probe_item, kind)
 
@@ -777,6 +865,109 @@ async def preview_mornye(item: dict[str, Any], kind: str) -> dict[str, Any]:
         "tracks": tracks_out,
         "dolby_atmos": bool(dolby_atmos),
     }
+
+
+_WORD_TIMESTAMP_RE = re.compile(r"<\d{1,2}:\d{2}(?:\.\d{1,3})?>")
+
+
+def _clean_word_level_lyrics(text: str) -> str:
+    """Strip inline word-level <mm:ss.xx> timestamps while preserving [mm:ss.xx] line timestamps and newlines."""
+    if not text or "<" not in text:
+        return text
+    cleaned_lines: list[str] = []
+    for line in text.splitlines(keepends=True):
+        body = line.rstrip("\r\n")
+        eol = line[len(body):]
+        cleaned = _WORD_TIMESTAMP_RE.sub("", body)
+        cleaned = re.sub(r" {2,}", " ", cleaned).rstrip(" \t")
+        cleaned_lines.append(cleaned + eol)
+    return "".join(cleaned_lines)
+
+
+def _clean_lrc_file(path: Path) -> None:
+    """Clean inline word-level timestamps in a sidecar .lrc file."""
+    try:
+        original = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return
+    cleaned = _clean_word_level_lyrics(original)
+    if cleaned != original:
+        with contextlib.suppress(OSError):
+            path.write_text(cleaned, encoding="utf-8")
+
+
+def _clean_audio_file_lyrics(path: Path) -> None:
+    """Strip inline word-level timestamps from embedded lyrics tags via mutagen."""
+    try:
+        import mutagen
+    except ImportError:
+        return
+
+    try:
+        audio = mutagen.File(str(path))
+    except Exception:
+        return
+    if audio is None or getattr(audio, "tags", None) is None:
+        return
+
+    tags = audio.tags
+    changed = False
+
+    # VorbisComments / FLAC / Ogg / Opus: LYRICS, UNSYNCEDLYRICS
+    # MP4 / M4A: ©lyr (\xa9lyr)
+    for key in list(tags.keys()):
+        upper_key = str(key).upper()
+        if upper_key in ("LYRICS", "UNSYNCEDLYRICS") or key == "\xa9lyr":
+            val = tags.get(key)
+            if isinstance(val, list):
+                new_list: list[Any] = []
+                list_changed = False
+                for entry in val:
+                    if isinstance(entry, str):
+                        cleaned = _clean_word_level_lyrics(entry)
+                        if cleaned != entry:
+                            list_changed = True
+                        new_list.append(cleaned)
+                    else:
+                        new_list.append(entry)
+                if list_changed:
+                    tags[key] = new_list
+                    changed = True
+            elif isinstance(val, str):
+                cleaned = _clean_word_level_lyrics(val)
+                if cleaned != val:
+                    tags[key] = cleaned
+                    changed = True
+
+    # ID3 (MP3 / AIFF / etc.): USLT frames and TXXX:LYRICS / TXXX:UNSYNCEDLYRICS
+    if hasattr(tags, "getall"):
+        for frame in tags.getall("USLT"):
+            frame_text = getattr(frame, "text", None)
+            if isinstance(frame_text, str):
+                cleaned = _clean_word_level_lyrics(frame_text)
+                if cleaned != frame_text:
+                    frame.text = cleaned
+                    changed = True
+        for frame in tags.getall("TXXX"):
+            desc = str(getattr(frame, "desc", "") or "").upper()
+            if desc in ("LYRICS", "UNSYNCEDLYRICS") and isinstance(getattr(frame, "text", None), list):
+                new_texts: list[str] = []
+                tx_changed = False
+                for entry in frame.text:
+                    if isinstance(entry, str):
+                        cleaned = _clean_word_level_lyrics(entry)
+                        if cleaned != entry:
+                            tx_changed = True
+                        new_texts.append(cleaned)
+                    else:
+                        new_texts.append(entry)
+                if tx_changed:
+                    frame.text = new_texts
+                    changed = True
+
+    if changed:
+        with contextlib.suppress(Exception):
+            audio.save()
 
 
 def _collect_audio_files(root: Path) -> list[Path]:
@@ -858,6 +1049,7 @@ async def download_mornye(
     reporter: Any,
 ) -> list[str]:
     """Download selected tracks via AsyncMornye.download_request and move to /music/Artists/<Artist>/<Album>/."""
+    _ensure_valid_registry_settings()
     preview = candidate["preview"]
     item = candidate["item"]
     kind = candidate["kind"]
@@ -997,10 +1189,19 @@ async def download_mornye(
         target_dir.mkdir(parents=True, exist_ok=True)
 
         for src in downloaded:
+            _clean_audio_file_lyrics(src)
             clean_name = _safe_filename(src.stem, "Track") + src.suffix.lower()
             dest_file = _unique_destination(target_dir, clean_name)
             shutil.move(str(src), str(dest_file))
             saved_files.append(str(dest_file))
+
+        for lrc_path in sorted(tmp_path.rglob("*.lrc")):
+            if not lrc_path.is_file():
+                continue
+            _clean_lrc_file(lrc_path)
+            clean_lrc_name = _safe_filename(lrc_path.stem, "Track") + ".lrc"
+            dest_lrc = _unique_destination(target_dir, clean_lrc_name)
+            shutil.move(str(lrc_path), str(dest_lrc))
 
         for tr in selected_tracks:
             key = str(tr["number"])
