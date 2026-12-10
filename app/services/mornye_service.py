@@ -243,6 +243,11 @@ async def _open_mornye(
     configure_mornye_env()
     from mornye import AsyncMornye
 
+    if not output_dir:
+        default_dir = Path(os.environ.get("MORNYE_DATA_DIR", "/data/mornye")) / "tmp"
+        default_dir.mkdir(parents=True, exist_ok=True)
+        output_dir = str(default_dir)
+
     kwargs: dict[str, Any] = {
         "registries": [MORNYE_REGISTRY_URL],
         "services": services,
