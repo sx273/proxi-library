@@ -1078,10 +1078,19 @@ class JobReporter:
         if key in self.job["tracks"]:
             self.job["tracks"][key]["status"] = message
 
+    def _clear_recovered_verification(self) -> None:
+        if _mornye_browser_job is self.job and self.job.get("verification_status") == "failed":
+            self.job.pop("verification_status", None)
+            self.job.pop("browser_error", None)
+            self.job.pop("browser_viewer_reason", None)
+
     def progress(self, key: str, downloaded: int, total: int | None) -> None:
         """Expose byte-level transfer progress when lucidadl provides it."""
         if key in self.job["tracks"]:
             percent = round(downloaded * 100 / total) if total else None
+            previous = self.job["tracks"][key]["progress"]
+            if percent and (previous is None or percent > previous):
+                self._clear_recovered_verification()
             self.job["tracks"][key]["progress"] = percent
 
     def finish(self, key: str, ok: bool, line: str) -> None:
@@ -1244,6 +1253,8 @@ class _CloudflareLogHandler(logging.Handler):
         job = _mornye_browser_job
         if job is not None:
             if "error in cloudflare bypass" in msg or "turnstile automatico fallito" in msg:
+                if job.get("browser_error") != _MORNYE_BROWSER_ERROR:
+                    job.setdefault("logs", []).append(_MORNYE_BROWSER_ERROR)
                 job["browser_error"] = _MORNYE_BROWSER_ERROR
                 if not job.get("manual_verification_requested"):
                     job["verification_status"] = "failed"
@@ -2496,6 +2507,7 @@ async def preview_candidate(candidate_id: str) -> dict[str, Any]:
             "already_downloaded": already_downloaded,
             "dolby_atmos": bool(mornye_preview.get("dolby_atmos", False)),
         }
+        candidate["album_edition"] = mornye_preview.get("album_edition")
         candidate["track_urls"] = track_urls
         return {
             "id": candidate_id,
@@ -2628,6 +2640,8 @@ async def _run_download_serial(job_id: str, candidate_id: str) -> None:
                 artwork_url=preview.get("artwork_url") or candidate["item"].get("artwork_url", ""),
             )
             _invalidate_library_cache()
+            for field in ("verification_status", "browser_error", "browser_viewer_reason"):
+                job.pop(field, None)
             job.update(status="complete", files=new_files, error=None)
         except Exception as exc:
             job.update(status="error", error=str(exc))

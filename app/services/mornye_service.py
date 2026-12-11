@@ -13,6 +13,7 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+from app.services.album_tags import apply_album_tags, edition_fields, match_edition_tracks
 from app.services.atmos_container import finalize_container
 from app.services.atmos_validation import validate_atmos_file
 
@@ -738,6 +739,13 @@ async def _probe_atmos_availability(item: dict[str, Any], kind: str) -> bool:
     return False
 
 
+def _positive_int(value: Any) -> int:
+    try:
+        return max(0, int(value))
+    except (TypeError, ValueError):
+        return 0
+
+
 async def preview_mornye(item: dict[str, Any], kind: str) -> dict[str, Any]:
     """Resolve full track list and Dolby Atmos availability for a Mornye candidate."""
     _ensure_valid_registry_settings()
@@ -807,6 +815,7 @@ async def preview_mornye(item: dict[str, Any], kind: str) -> dict[str, Any]:
     atmos_from_tracks = _has_atmos_marker(resolved_info) if resolved_info else False
     probe_isrc = str(item.get("isrc") or "").strip()
 
+    edition = None
     if kind == "album":
         source_tracks = resolved_tracks or (item.get("tracks") or [])
         if resolved_tracks:
@@ -823,7 +832,24 @@ async def preview_mornye(item: dict[str, Any], kind: str) -> dict[str, Any]:
             if first_cover and not artwork_url:
                 artwork_url = first_cover
 
+        raw_album = item.get("raw") or {}
+        album_sources = [item, raw_album, resolved_info]
+        album_sources = [
+            {**(source.get("external_ids") if isinstance(source.get("external_ids"), dict) else {}), **source}
+            for source in album_sources if isinstance(source, dict)
+        ]
+        disc_counts: dict[int, int] = {}
+        disc_last_track: dict[int, int] = {}
+        positions = {}
+        dates = set()
         for idx, tr in enumerate(source_tracks, 1):
+            disc = _positive_int(_extract_attr(tr, "disc_number", "discNumber", "disc")) or 1
+            disc_counts[disc] = disc_counts.get(disc, 0) + 1
+            number = _positive_int(_extract_attr(tr, "track_number", "trackNumber", "position"))
+            number = number or disc_counts[disc]
+            disc_last_track[disc] = max(disc_last_track.get(disc, 0), number)
+            positions[idx] = {"track_number": number, "disc_number": disc}
+            dates.add(str(_extract_attr(tr, "release_date", "releaseDate", default="")).strip())
             tr_title = str(_extract_attr(tr, "title", "name", default=f"Traccia {idx}")).strip()
             tr_artist = (
                 _format_artists(_extract_attr(tr, "artists", "artist", default="")) or artist
@@ -854,6 +880,36 @@ async def preview_mornye(item: dict[str, Any], kind: str) -> dict[str, Any]:
                     "artwork_url": tr_cover or artwork_url,
                 }
             )
+        if tracks_out:
+            declared_tracks = max(
+                (_positive_int(_extract_attr(source, "total_tracks", "track_count", "trackCount", "totalTracks"))
+                 for source in album_sources), default=0,
+            )
+            declared_discs = max(
+                (_positive_int(_extract_attr(source, "total_discs", "disc_count", "discCount", "totalDiscs"))
+                 for source in album_sources), default=0,
+            )
+            complete_tracklist = bool(resolved_tracks) and len(source_tracks) >= declared_tracks
+            disc_total = max(declared_discs, max(disc_counts))
+            for position in positions.values():
+                disc = position["disc_number"]
+                position["disc_total"] = disc_total if complete_tracklist or declared_discs else 0
+                position["track_total"] = (
+                    max(disc_counts[disc], disc_last_track[disc]) if complete_tracklist
+                    else max(declared_tracks, disc_last_track[disc]) if declared_tracks and declared_discs == 1
+                    else 0
+                )
+            album_artist = next((
+                formatted for source in reversed(album_sources)
+                if (formatted := _format_artists(_extract_attr(source, "album_artist", "albumArtist", default="")))
+                and formatted != "Unknown"
+            ), str(item.get("artist") or artist))
+            edition = {
+                "tags": edition_fields(album_sources, album=album, artist=album_artist,
+                                       date=next(iter(dates)) if len(dates) == 1 else ""),
+                "tracks": {tr["number"]: {**positions[tr["number"]], "isrc": tr["isrc"]}
+                           for tr in tracks_out},
+            }
     if not tracks_out:
         tr_ext_url = _extract_url_value(
             _extract_attr(resolved_track_meta, "external_url", default="")
@@ -902,6 +958,7 @@ async def preview_mornye(item: dict[str, Any], kind: str) -> dict[str, Any]:
         "artwork_url": artwork_url,
         "tracks": tracks_out,
         "dolby_atmos": bool(dolby_atmos),
+        "album_edition": edition,
     }
 
 
@@ -933,7 +990,9 @@ def _clean_lrc_file(path: Path) -> None:
                 stream.write(cleaned)
 
 
-def _clean_audio_file_lyrics(path: Path, *, strict: bool = False) -> None:
+def _clean_audio_file_lyrics(
+    path: Path, *, strict: bool = False, album_tags: dict | None = None, track: dict | None = None
+) -> None:
     """Strip inline word-level timestamps from embedded lyrics tags via mutagen."""
     try:
         import mutagen
@@ -948,11 +1007,14 @@ def _clean_audio_file_lyrics(path: Path, *, strict: bool = False) -> None:
         if strict:
             raise
         return
-    if audio is None or getattr(audio, "tags", None) is None:
+    if audio is None:
+        if album_tags is not None:
+            raise ValueError(f"Tag audio illeggibili: {path.name}")
         return
-
+    changed = album_tags is not None and track is not None and apply_album_tags(audio, album_tags, track)
     tags = audio.tags
-    changed = False
+    if tags is None:
+        return
 
     # VorbisComments / FLAC / Ogg / Opus: LYRICS, UNSYNCEDLYRICS
     # MP4 / M4A: ©lyr (\xa9lyr)
@@ -1036,9 +1098,13 @@ def _unique_destination(target_dir: Path, filename: str, *, reserve_lrc: bool = 
     return dest
 
 
-def _finalize_atmos_track(src: Path) -> Path:
+def _finalize_atmos_track(src: Path, album_tags: dict | None = None, track: dict | None = None) -> Path:
     path = validate_atmos_file(src)
-    return finalize_container(path, _clean_audio_file_lyrics, validate_atmos_file)
+
+    def normalize(candidate: Path, *, strict: bool) -> None:
+        _clean_audio_file_lyrics(candidate, strict=strict, album_tags=album_tags, track=track)
+
+    return finalize_container(path, normalize, validate_atmos_file)
 
 
 def _publish_atmos_files(downloaded: list[Path], target_dir: Path) -> list[str]:
@@ -1526,6 +1592,11 @@ async def download_mornye(
     if not selected_tracks:
         raise RuntimeError("Nessuna traccia selezionata per il download.")
 
+    edition = candidate.get("album_edition") if kind == "album" else None
+    edition_tracks = [
+        {**tr, **edition["tracks"][tr["number"]]} for tr in selected_tracks
+    ] if edition else []
+
     for tr in selected_tracks:
         key = str(tr["number"])
         reporter.start(key, f"{tr['number']:02d}. {tr['title']}")
@@ -1591,11 +1662,16 @@ async def download_mornye(
                         raise ValueError(_format_mornye_failures(report, "nessun download riuscito"))
                     if len(downloaded) != len(selected_tracks):
                         raise ValueError(f"{len(downloaded)} file per {len(selected_tracks)} tracce richieste")
+                    if any(not src.resolve().is_relative_to(attempt.resolve()) for src in downloaded):
+                        raise ValueError("File esterno alla directory del tentativo")
+                    matched = match_edition_tracks(downloaded, edition_tracks) if edition else {}
                     validated = []
                     for src in downloaded:
-                        if not src.resolve().is_relative_to(attempt.resolve()):
-                            raise ValueError("File esterno alla directory del tentativo")
-                        validated.append(await asyncio.to_thread(_finalize_atmos_track, src))
+                        if edition:
+                            finalized = await asyncio.to_thread(_finalize_atmos_track, src, edition["tags"], matched[src])
+                        else:
+                            finalized = await asyncio.to_thread(_finalize_atmos_track, src)
+                        validated.append(finalized)
                         reporter.log(f"{provider}: {src.name} — E-AC-3 JOC verificato")
                     downloaded = validated
                     break
@@ -1638,6 +1714,13 @@ async def download_mornye(
                     reporter.finish(str(tr["number"]), False, failure_reasons)
                 raise RuntimeError(failure_reasons)
 
+        if fmt == "flac" and edition:
+            if any(not src.resolve().is_relative_to(tmp_path.resolve()) for src in downloaded):
+                raise ValueError("File esterno alla directory del tentativo")
+            matched = match_edition_tracks(downloaded, edition_tracks)
+            for src in downloaded:
+                _clean_audio_file_lyrics(src, strict=True, album_tags=edition["tags"], track=matched[src])
+
         artist_dir = _safe_filename(preview.get("artist") or "Unknown Artist", "Unknown Artist")
         album_dir = _safe_filename(
             preview.get("album") or preview.get("title") or "Singles",
@@ -1650,7 +1733,8 @@ async def download_mornye(
             saved_files = _publish_atmos_files(downloaded, target_dir)
         else:
             for src in downloaded:
-                _clean_audio_file_lyrics(src)
+                if not edition:
+                    _clean_audio_file_lyrics(src)
                 clean_name = _safe_filename(src.stem, "Track") + src.suffix.lower()
                 dest_file = _unique_destination(target_dir, clean_name)
                 shutil.move(str(src), str(dest_file))
