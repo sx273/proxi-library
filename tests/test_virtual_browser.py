@@ -188,3 +188,50 @@ def test_diagnostic_browser_is_headed_and_stopped_with_vnc(monkeypatch):
     start_vnc.assert_awaited_once_with(":99", port=main.VNC_TEST_PORT, window_id="0x12")
     stop_vnc.assert_awaited_once_with(proc)
     browser.close.assert_awaited_once()
+
+
+@pytest.mark.parametrize("window_ready,rfb_ready,available", [
+    (True, True, True), (True, False, False), (False, True, False),
+])
+def test_manual_verification_alert_requires_window_and_rfb(
+    monkeypatch, tmp_path, window_ready, rfb_ready, available
+):
+    state = {"running": False, "vnc_ready": False, "cloudflare_required": False}
+    job = {}
+    monkeypatch.setattr(main, "_access_state", state)
+    monkeypatch.setattr(main, "_mornye_browser_job", job)
+    monkeypatch.setattr(main, "NOVNC_DIR", tmp_path)
+    monkeypatch.setattr(main, "_display_vnc_display", ":99")
+    monkeypatch.setenv("DISPLAY", ":99")
+    proc = MagicMock(pid=321, returncode=None)
+    monkeypatch.setattr(main, "_display_vnc_proc", proc)
+    stop = AsyncMock()
+    monkeypatch.setattr(main, "_stop_process", stop)
+    monkeypatch.setattr(main.asyncio, "to_thread", AsyncMock(return_value="0x1" if window_ready else None))
+    monkeypatch.setattr(main, "_wait_for_port", AsyncMock(return_value=rfb_ready))
+
+    record = logging.LogRecord(
+        "mornye.core.signed_session_mobile", logging.WARNING, "", 0,
+        "[signed_session] Verification required: https://example.test/verify?token=private", (), None,
+    )
+    main._cloudflare_log_handler.emit(record)
+    assert job == {"manual_verification_requested": True}
+
+    async def after_tick(_seconds):
+        assert state["vnc_ready"] is available
+        assert state["cloudflare_required"] is available
+        assert ("browser_viewer_reason" in job) is not available
+        assert stop.await_count == (0 if window_ready else 1)
+        raise asyncio.CancelledError
+
+    ticks = iter((False, True))
+
+    async def sleep(seconds):
+        if next(ticks):
+            await after_tick(seconds)
+
+    monkeypatch.setattr(main.asyncio, "sleep", sleep)
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(main._watch_display_browsers())
+    assert not state["vnc_ready"]
+    assert not state["cloudflare_required"]

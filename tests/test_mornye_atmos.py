@@ -375,3 +375,22 @@ def test_invalid_amazon_audio_never_published(monkeypatch, tmp_path):
     assert [Path(file).name for file in saved] == ["verified.m4a"]
     assert any("AC-4 rilevato" in line for line in reporter.logs)
     assert not list(tmp_path.rglob("rejected.*"))
+
+
+def test_shared_verification_backoff_skips_only_matching_gateway(monkeypatch, tmp_path):
+    calls = []
+    shared = ("zarz-v2", "https://example.test/v2")
+    monkeypatch.setattr(ms, "_signed_session_scope", lambda provider: (
+        shared if provider != "ext:tidal-web" else ("zarz-v2", "https://other.test/v2")
+    ))
+    _install_fake_mornye(monkeypatch, calls, [
+        {"failed": [SimpleNamespace(
+            provider="amazon", reason="verification paused after a failed attempt — next try in 5m"
+        )]},
+        {"create_file": "verified.m4a"},
+    ])
+    reporter = _DummyReporter()
+    saved = asyncio.run(ms.download_mornye(_sample_candidate(), [1], tmp_path, "atmos", reporter))
+    assert saved
+    assert [call["services"] for call in calls] == [["ext:amazon"], ["ext:tidal-web"]]
+    assert any("ext:apple-music: sospensione" in line for line in reporter.logs)

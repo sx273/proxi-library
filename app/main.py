@@ -1056,6 +1056,16 @@ class JobReporter:
         """Append a human-readable event to the job log."""
         self.job["logs"].append(str(message))
 
+    def begin_mornye_attempt(self) -> None:
+        self.job.pop("manual_verification_requested", None)
+        self.job.pop("verification_backoff", None)
+        self.job.pop("browser_viewer_reason", None)
+        if _mornye_browser_job is self.job and not _access_state["running"]:
+            _access_state["cloudflare_required"] = False
+
+    def mornye_verification_paused(self, namespace: str) -> bool:
+        return self.job.get("verification_backoff") == namespace.lower()
+
     def start(self, key: str, label: str) -> None:
         """Record that a track has entered the download queue."""
         self.job["tracks"][key] = {"label": label, "status": "In preparazione", "progress": None}
@@ -1233,7 +1243,16 @@ class _CloudflareLogHandler(logging.Handler):
             if "error in cloudflare bypass" in msg or "turnstile automatico fallito" in msg:
                 job["browser_error"] = _MORNYE_BROWSER_ERROR
             elif "verification paused" in msg:
+                job.pop("manual_verification_requested", None)
+                match = re.match(r"\[signed_session:([^\]]+)\] verification paused", msg)
+                job["verification_backoff"] = match[1] if match else None
                 job.setdefault("browser_error", _MORNYE_VERIFICATION_BACKOFF)
+            elif (
+                record.name == "mornye.core.signed_session_mobile"
+                and msg.startswith("[signed_session] verification required: https://")
+            ):
+                job.pop("verification_backoff", None)
+                job["manual_verification_requested"] = True
 
 
 _cloudflare_log_handler = _CloudflareLogHandler()
@@ -1366,8 +1385,12 @@ async def _watch_display_browsers() -> None:
             await asyncio.sleep(1.0)
             if _access_state["running"]:
                 continue
+            job = _mornye_browser_job
             display = os.environ.get("DISPLAY", ":99").strip() or ":99"
+            has_novnc = False
             browser_open = await asyncio.to_thread(_visible_chromium_window, display)
+            if _access_state["running"]:
+                continue
             if browser_open:
                 if (
                     _display_vnc_proc is not None
@@ -1389,12 +1412,29 @@ async def _watch_display_browsers() -> None:
                     VNC_HOST, VNC_PORT, timeout=0.2
                 )
                 browser_open = await asyncio.to_thread(_visible_chromium_window, display)
-                if browser_open:
-                    _access_state["cloudflare_required"] = False
-                    _access_state["vnc_ready"] = has_novnc
-                    _access_state["remote_browser_url"] = REMOTE_BROWSER_URL
+                if _access_state["running"]:
                     continue
+            if job is not _mornye_browser_job:
+                continue
+            manual = bool(job and job.get("manual_verification_requested"))
+            if browser_open and has_novnc:
+                _access_state.update(
+                    cloudflare_required=manual, vnc_ready=True, remote_browser_url=REMOTE_BROWSER_URL,
+                )
+                if job:
+                    job.pop("browser_viewer_reason", None)
+                continue
             _access_state.update(vnc_ready=False, cloudflare_required=False)
+            if job and (manual or job.get("browser_error") == _MORNYE_BROWSER_ERROR):
+                reason = (
+                    "Nessuna finestra Chromium utilizzabile sul display."
+                    if not browser_open else "Server VNC non pronto."
+                )
+                if job.get("browser_viewer_reason") != reason:
+                    job["browser_viewer_reason"] = reason
+                    logger.info("%s [display=%s]", reason, display)
+            if browser_open:
+                continue
             if _display_vnc_proc is not None:
                 logger.info(
                     "Stopping x11vnc: no visible Chromium window [pid=%s display=%s]",
@@ -1404,6 +1444,8 @@ async def _watch_display_browsers() -> None:
                 _display_vnc_proc = None
                 _display_vnc_display = None
         except asyncio.CancelledError:
+            if not _access_state["running"]:
+                _access_state.update(vnc_ready=False, cloudflare_required=False)
             if _display_vnc_proc is not None:
                 await _stop_process(_display_vnc_proc)
                 _display_vnc_proc = None
@@ -1492,6 +1534,7 @@ async def _build_session_status() -> dict[str, Any]:
         "running": _access_state["running"],
         "vnc_ready": _access_state["vnc_ready"],
         "cloudflare_required": bool(_access_state.get("cloudflare_required")),
+        "browser_snapshot": time.monotonic_ns() // 1000,
         "remote_browser_url": _access_state.get("remote_browser_url", REMOTE_BROWSER_URL),
         "status": _access_state["status"],
         "message": _access_state["message"],
@@ -2553,8 +2596,8 @@ async def _run_download_serial(job_id: str, candidate_id: str) -> None:
             job.update(status="error", error=str(exc))
         finally:
             _mornye_browser_job = None
-            _access_state["cloudflare_required"] = False
-            _access_state["vnc_ready"] = False
+            if not _access_state["running"]:
+                _access_state.update(cloudflare_required=False, vnc_ready=False)
         return
 
     country = lucida_api.default_country(service)
@@ -2700,6 +2743,7 @@ async def get_job(job_id: str) -> dict[str, Any]:
     payload = dict(job)
     payload["cloudflare_required"] = bool(_access_state.get("cloudflare_required"))
     payload["vnc_ready"] = bool(_access_state["vnc_ready"])
+    payload["browser_snapshot"] = time.monotonic_ns() // 1000
     payload["remote_browser_url"] = _access_state.get("remote_browser_url", REMOTE_BROWSER_URL)
     return payload
 

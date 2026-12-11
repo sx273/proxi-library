@@ -1286,6 +1286,19 @@ def _sanitize_log_url(url: str) -> str:
     return raw.split("?", 1)[0].split("#", 1)[0]
 
 
+def _signed_session_scope(provider: str) -> tuple[str, str] | None:
+    root = Path(os.environ.get("MORNYE_DATA_DIR", "/data/mornye"))
+    manifest = root / "extensions" / provider.removeprefix("ext:") / "manifest.json"
+    try:
+        session = json.loads(manifest.read_text(encoding="utf-8"))["signedSession"]
+        namespace, gateway = session["namespace"], session["baseUrl"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    if isinstance(namespace, str) and isinstance(gateway, str) and namespace and gateway:
+        return namespace, gateway.rstrip("/").lower()
+    return None
+
+
 def _format_mornye_failures(report: Any, fallback_msg: str) -> str:
     """Build a concise provider: reason summary from a Mornye DownloadReport."""
     failures = getattr(report, "failed", None) if report is not None else None
@@ -1370,6 +1383,9 @@ async def _run_mornye_download_request(
     """Execute a single AsyncMornye.download_request attempt and collect produced audio files."""
     from mornye import DownloadRequest
 
+    begin_attempt = getattr(reporter, "begin_mornye_attempt", None)
+    if begin_attempt is not None:
+        begin_attempt()
     client = await _open_mornye(
         output_dir=str(tmp_path),
         services=services,
@@ -1499,7 +1515,14 @@ async def download_mornye(
         tmp_path = Path(tmp_dir)
         if fmt == "atmos":
             failures = []
+            suspended_scopes = set()
             for index, provider in enumerate(ATMOS_SERVICES):
+                scope = _signed_session_scope(provider)
+                if scope in suspended_scopes:
+                    reason = f"{provider}: sospensione della verifica sul gateway condiviso"
+                    failures.append(reason)
+                    reporter.log(reason)
+                    continue
                 label = "eac3" if provider == "ext:amazon" else quality
                 attempt = tmp_path / provider.removeprefix("ext:")
                 attempt.mkdir()
@@ -1534,8 +1557,16 @@ async def download_mornye(
                 except Exception as exc:
                     failures.append(f"{provider}: {exc}")
                     reporter.log(f"{provider} ({label}): {exc}")
+                    paused = getattr(reporter, "mornye_verification_paused", None)
+                    if scope and (
+                        "verification paused after a failed attempt" in str(exc).lower()
+                        or (paused is not None and paused(scope[0]))
+                    ):
+                        suspended_scopes.add(scope)
                     if index + 1 < len(ATMOS_SERVICES):
-                        reporter.log(f"Fallback su {ATMOS_SERVICES[index + 1]}")
+                        next_provider = ATMOS_SERVICES[index + 1]
+                        if _signed_session_scope(next_provider) not in suspended_scopes:
+                            reporter.log(f"Fallback su {next_provider}")
             else:
                 failure_reasons = "Dolby Atmos non disponibile (" + "; ".join(failures) + ")"
                 for tr in selected_tracks:

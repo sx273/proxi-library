@@ -298,6 +298,15 @@ function scheduleCloudflarePoll() {
 
 /** Update topbar, banner, and modal controls from /api/session-status state. */
 function applyAccessState(status) {
+  if (status.browser_snapshot < lastAccessStatus.browser_snapshot) {
+    status = {
+      ...status,
+      browser_snapshot: lastAccessStatus.browser_snapshot,
+      vnc_ready: lastAccessStatus.vnc_ready,
+      cloudflare_required: lastAccessStatus.cloudflare_required,
+      remote_browser_url: lastAccessStatus.remote_browser_url,
+    };
+  }
   lastAccessStatus = { ...lastAccessStatus, ...status };
   const indicator = document.querySelector("#accessIndicator");
   const label = document.querySelector("#accessLabel");
@@ -413,10 +422,6 @@ async function loadAccessStatus() {
   }
   try {
     const status = await request("/api/session-status");
-    if (currentSettings.service === "proxi-mornye" && activeJobs.size && !status.running) {
-      status.cloudflare_required = lastAccessStatus.cloudflare_required;
-      status.vnc_ready = lastAccessStatus.vnc_ready;
-    }
     applyAccessState(status);
   } catch {
     applyAccessState({
@@ -1562,16 +1567,11 @@ async function startDownload(audioFormat = "flac") {
 async function pollJob(jobId) {
   try {
     const job = await request(`/api/jobs/${jobId}`);
-    const cloudflareModal = document.querySelector("#cloudflare-modal");
-    const jobCloudflareRequired = Boolean(job.cloudflare_required);
-    if (
-      jobCloudflareRequired !== Boolean(lastAccessStatus.cloudflare_required) ||
-      Boolean(job.vnc_ready) !== Boolean(lastAccessStatus.vnc_ready) ||
-      (!jobCloudflareRequired && cloudflareModal && !cloudflareModal.hidden)
-    ) {
+    if (!(job.browser_snapshot < lastAccessStatus.browser_snapshot)) {
       applyAccessState({
         ...lastAccessStatus,
-        cloudflare_required: jobCloudflareRequired,
+        browser_snapshot: job.browser_snapshot,
+        cloudflare_required: Boolean(job.cloudflare_required),
         vnc_ready: Boolean(job.vnc_ready),
         remote_browser_url: job.remote_browser_url || lastAccessStatus.remote_browser_url,
       });
@@ -1579,18 +1579,11 @@ async function pollJob(jobId) {
     renderJob(job);
     if (["complete", "error"].includes(job.status)) {
       activeJobs.delete(jobId);
-      if (!jobCloudflareRequired && cloudflareModal && !cloudflareModal.hidden) {
-        applyAccessState({
-          ...lastAccessStatus,
-          cloudflare_required: false,
-          vnc_ready: false,
-        });
-      }
       if (job.status === "complete") {
         await Promise.all([loadRecent(), loadStoreDiscover({ refresh: false }), loadAccessStatus()]);
         showToast(job.format === "atmos" ? job.logs?.at(-1) || "Download completato." : "Download completato.");
       } else {
-        showToast([job.error || "Download non riuscito.", job.browser_error].filter(Boolean).join(" "));
+        showToast([job.error || "Download non riuscito.", job.browser_error, job.browser_viewer_reason].filter(Boolean).join(" "));
         await loadAccessStatus();
       }
       removeFinishedJob(jobId);
@@ -1626,7 +1619,7 @@ function renderJob(job) {
       : `<div class="download-meter"><span style="width:${percent}%"></span></div><span class="download-percent">${percent}%</span>`;
     return `<div class="job-track">${escapeHtml(track.label)} · ${escapeHtml(track.status)}<div class="job-progress">${progress}</div></div>`;
   }).join("");
-  const logs = (job.logs || []).slice(-5).map(escapeHtml).join("\n");
+  const logs = [...(job.logs || []).slice(-5), job.browser_viewer_reason].filter(Boolean).map(escapeHtml).join("\n");
   row.innerHTML = `<div class="job-header"><strong>${escapeHtml(job.title)} · ${escapeHtml(job.artist)}</strong><span class="job-status">${status}</span></div>${tracks}${job.error ? `<p class="job-error">${escapeHtml(job.error)}</p>` : ""}${job.browser_error ? `<p class="job-error">${escapeHtml(job.browser_error)}</p>` : ""}${logs ? `<pre class="job-log">${logs}</pre>` : ""}`;
 }
 
