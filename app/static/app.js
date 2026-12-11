@@ -350,7 +350,7 @@ function applyAccessState(status) {
     bannerPrepareBtn.disabled = Boolean(status.running);
     bannerPrepareBtn.textContent = status.running ? "Attendi..." : "Prepara sessione";
     bannerRemoteLink.hidden = false;
-    scheduleCloudflarePoll();
+    if (!isMornye || !activeJobs.size) scheduleCloudflarePoll();
     renderPrepareState(status);
     return;
   }
@@ -364,7 +364,7 @@ function applyAccessState(status) {
     indicator.classList.remove("pending", "error");
     label.textContent = "Proxi-Mornye pronto";
     topbarPrepareBtn.hidden = true;
-    topbarRemoteLink.hidden = true;
+    topbarRemoteLink.hidden = !status.vnc_ready;
     banner.hidden = true;
     renderPrepareState(status);
     return;
@@ -413,6 +413,10 @@ async function loadAccessStatus() {
   }
   try {
     const status = await request("/api/session-status");
+    if (currentSettings.service === "proxi-mornye" && activeJobs.size && !status.running) {
+      status.cloudflare_required = lastAccessStatus.cloudflare_required;
+      status.vnc_ready = lastAccessStatus.vnc_ready;
+    }
     applyAccessState(status);
   } catch {
     applyAccessState({
@@ -1586,7 +1590,7 @@ async function pollJob(jobId) {
         await Promise.all([loadRecent(), loadStoreDiscover({ refresh: false }), loadAccessStatus()]);
         showToast("Download completato.");
       } else {
-        showToast(job.error || "Download non riuscito.");
+        showToast([job.error || "Download non riuscito.", job.browser_error].filter(Boolean).join(" "));
         await loadAccessStatus();
       }
       removeFinishedJob(jobId);
@@ -1623,7 +1627,7 @@ function renderJob(job) {
     return `<div class="job-track">${escapeHtml(track.label)} · ${escapeHtml(track.status)}<div class="job-progress">${progress}</div></div>`;
   }).join("");
   const logs = (job.logs || []).slice(-5).map(escapeHtml).join("\n");
-  row.innerHTML = `<div class="job-header"><strong>${escapeHtml(job.title)} · ${escapeHtml(job.artist)}</strong><span class="job-status">${status}</span></div>${tracks}${job.error ? `<p class="job-error">${escapeHtml(job.error)}</p>` : ""}${logs ? `<pre class="job-log">${logs}</pre>` : ""}`;
+  row.innerHTML = `<div class="job-header"><strong>${escapeHtml(job.title)} · ${escapeHtml(job.artist)}</strong><span class="job-status">${status}</span></div>${tracks}${job.error ? `<p class="job-error">${escapeHtml(job.error)}</p>` : ""}${job.browser_error ? `<p class="job-error">${escapeHtml(job.browser_error)}</p>` : ""}${logs ? `<pre class="job-log">${logs}</pre>` : ""}`;
 }
 
 /** Remove a finished job and restore the empty message when the queue is clear. */

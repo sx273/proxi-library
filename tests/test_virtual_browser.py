@@ -1,4 +1,5 @@
 import asyncio
+import logging
 from unittest.mock import AsyncMock, MagicMock
 from urllib.parse import parse_qs, urlsplit
 
@@ -15,15 +16,20 @@ def test_window_probe_uses_xauthority_and_reports_only_mapped_browser(monkeypatc
     tree = (
         '  0x11 "Hidden": ("chromium" "Chromium")\n'
         f'  0x12 "{title}": ("chromium" "{main.VNC_TEST_CLASS}")\n'
+        '  0x14 "Off-screen": ("chromium" "Chromium")\n'
         '  0x13 "Verification": ("chromium" "Chromium")\n'
     )
 
     def xwininfo(args, *, env, **kwargs):
         assert args[1:3] == ["-display", ":99"]
         assert env["XAUTHORITY"] == "/tmp/proxi-test.Xauthority"
-        if "-tree" in args:
-            return tree
-        return "Map State: IsUnMapped" if "0x11" in args else "Map State: IsViewable"
+        x = -32000 if "0x14" in args else 0
+        state = "IsUnMapped" if "0x11" in args else "IsViewable"
+        geometry = (
+            f"Absolute upper-left X: {x}\nAbsolute upper-left Y: 0\n"
+            f"Relative upper-left X: 0\nWidth: 1440\nHeight: 960\nMap State: {state}\n"
+        )
+        return tree + geometry if "-tree" in args else geometry
 
     monkeypatch.setattr(main.subprocess, "check_output", xwininfo)
     assert main._visible_chromium_window(":99") == "0x13"
@@ -47,7 +53,6 @@ def test_watcher_clears_readiness_if_window_disappears_during_vnc_start(monkeypa
     monkeypatch.setattr(main, "_access_state", state)
     monkeypatch.setattr(main, "NOVNC_DIR", tmp_path)
     monkeypatch.setattr(main, "_display_vnc_proc", None)
-    monkeypatch.setattr(main, "_cloudflare_log_triggered", True)
     monkeypatch.setattr(main.asyncio, "to_thread", AsyncMock(side_effect=["0x12", None]))
     monkeypatch.setattr(main.asyncio, "sleep", AsyncMock(side_effect=[None, asyncio.CancelledError]))
     monkeypatch.setattr(main, "_wait_for_port", AsyncMock(return_value=True))
@@ -56,6 +61,35 @@ def test_watcher_clears_readiness_if_window_disappears_during_vnc_start(monkeypa
         asyncio.run(main._watch_display_browsers())
     assert not state["vnc_ready"]
     assert not state["cloudflare_required"]
+
+
+def test_automation_failure_and_backoff_are_job_diagnostics(monkeypatch):
+    job = {}
+    monkeypatch.setattr(main, "_mornye_browser_job", job)
+    state = {"cloudflare_required": False, "vnc_ready": False}
+    monkeypatch.setattr(main, "_access_state", state)
+    for msg in ("verification paused, 1m left", "Error in cloudflare bypass: secret"):
+        main._cloudflare_log_handler.emit(logging.LogRecord(
+            "pydoll", logging.WARNING, "", 0, msg, (), None
+        ))
+        assert not state["cloudflare_required"]
+    assert job["browser_error"] == main._MORNYE_BROWSER_ERROR
+    assert "secret" not in job["browser_error"]
+
+
+def test_service_websocket_rejects_stale_window(monkeypatch):
+    monkeypatch.setattr(main, "_access_state", {"running": False, "vnc_ready": True})
+    monkeypatch.setattr(main.asyncio, "to_thread", AsyncMock(return_value=None))
+    connect = AsyncMock()
+    monkeypatch.setattr(main.asyncio, "open_connection", connect)
+    socket = AsyncMock()
+    socket.query_params = {}
+
+    asyncio.run(main.vnc_websockify(socket))
+
+    socket.close.assert_awaited_once_with(code=1013)
+    socket.accept.assert_not_awaited()
+    connect.assert_not_awaited()
 
 
 def test_browser_test_uses_protected_websocket_and_cleans_up(monkeypatch, tmp_path):

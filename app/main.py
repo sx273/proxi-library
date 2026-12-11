@@ -182,9 +182,12 @@ _display_vnc_display: str | None = None
 _vnc_test_task: asyncio.Task[None] | None = None
 _vnc_test_token: str | None = None
 _vnc_test_ready = False
-_cloudflare_log_triggered: bool = False
-_CLOUDFLARE_LOG_MARKERS = ("error in cloudflare bypass", "verification paused")
-_CLOUDFLARE_DISPLAY_THRESHOLD_S = 12.0
+_mornye_browser_job: dict[str, Any] | None = None
+_MORNYE_BROWSER_ERROR = (
+    "Mornye ha segnalato un errore nella verifica automatica Cloudflare. "
+    "La verifica manuale è disponibile solo finché la finestra del provider è visibile."
+)
+_MORNYE_VERIFICATION_BACKOFF = "Mornye ha sospeso i tentativi di verifica dopo un errore."
 _connectivity_cache: dict[str, Any] = {"checked_at": 0.0, "online": True}
 _artwork_cache: dict[tuple[str, str], list[dict[str, Any]]] = {}
 _preview_cache: dict[tuple[str, str], tuple[float, str]] = {}
@@ -1218,16 +1221,19 @@ async def _wait_for_port(host: str, port: int, timeout: float = 4.0) -> bool:
 
 
 class _CloudflareLogHandler(logging.Handler):
-    """Detect Mornye/Pydoll Cloudflare bypass failures in Python logs."""
+    """Report automation failures and verification backoff on the active job."""
 
     def emit(self, record: logging.LogRecord) -> None:
-        global _cloudflare_log_triggered
         try:
             msg = record.getMessage().lower()
         except Exception:
             return
-        if any(marker in msg for marker in _CLOUDFLARE_LOG_MARKERS):
-            _cloudflare_log_triggered = True
+        job = _mornye_browser_job
+        if job is not None:
+            if "error in cloudflare bypass" in msg or "turnstile automatico fallito" in msg:
+                job["browser_error"] = _MORNYE_BROWSER_ERROR
+            elif "verification paused" in msg:
+                job.setdefault("browser_error", _MORNYE_VERIFICATION_BACKOFF)
 
 
 _cloudflare_log_handler = _CloudflareLogHandler()
@@ -1310,7 +1316,11 @@ def _x11_window_info(display: str, *args: str) -> str:
 
 
 def _visible_chromium_window(display: str, test_title: str | None = None) -> str | None:
-    for line in _x11_window_info(display, "-root", "-tree").splitlines():
+    root = _x11_window_info(display, "-root", "-tree", "-stats")
+    screen = _x11_geometry(root)
+    if test_title is None and screen is None:
+        return None
+    for line in root.splitlines():
         window = re.match(r'^\s*(0x[0-9a-f]+)\s+".*":\s+\("([^"]*)" "([^"]*)"\)', line, re.I)
         if not window:
             continue
@@ -1321,31 +1331,51 @@ def _visible_chromium_window(display: str, test_title: str | None = None) -> str
         if test_title is not None and test_title not in line:
             continue
         window_id = window[1]
-        if "Map State: IsViewable" in _x11_window_info(display, "-id", window_id, "-stats"):
+        info = _x11_window_info(display, "-id", window_id, "-stats")
+        if "Map State: IsViewable" not in info:
+            continue
+        if test_title is not None:
+            return window_id
+        geometry = _x11_geometry(info)
+        if geometry is None or screen is None:
+            continue
+        _, _, screen_width, screen_height = screen
+        x, y, width, height = geometry
+        if x < screen_width and y < screen_height and x + width > 0 and y + height > 0:
             return window_id
     return None
 
 
+def _x11_geometry(info: str) -> tuple[int, int, int, int] | None:
+    match = re.search(
+        r"Absolute upper-left X:\s*(-?\d+)\s+Absolute upper-left Y:\s*(-?\d+)"
+        r".*?\n\s*Width:\s*(\d+)\s+Height:\s*(\d+)",
+        info, re.DOTALL,
+    )
+    if match is None:
+        return None
+    x, y, width, height = map(int, match.groups())
+    return x, y, width, height
+
+
 async def _watch_display_browsers() -> None:
     """Monitor virtual DISPLAY for Chromium windows (e.g. Cloudflare) and expose VNC."""
-    global _display_vnc_proc, _display_vnc_display, _cloudflare_log_triggered
-    browser_open_since: float | None = None
+    global _display_vnc_proc, _display_vnc_display
     while True:
         try:
             await asyncio.sleep(1.0)
             if _access_state["running"]:
-                browser_open_since = None
                 continue
             display = os.environ.get("DISPLAY", ":99").strip() or ":99"
             browser_open = await asyncio.to_thread(_visible_chromium_window, display)
             if browser_open:
-                if browser_open_since is None:
-                    browser_open_since = time.monotonic()
                 if (
                     _display_vnc_proc is not None
                     and _display_vnc_proc.returncode is None
                     and _display_vnc_display != display
                 ):
+                    _access_state.update(vnc_ready=False, cloudflare_required=False)
+                    logger.info("x11vnc service display changed [pid=%s]", _display_vnc_proc.pid)
                     await _stop_process(_display_vnc_proc)
                     _display_vnc_proc = None
                     _display_vnc_display = None
@@ -1359,20 +1389,20 @@ async def _watch_display_browsers() -> None:
                     VNC_HOST, VNC_PORT, timeout=0.2
                 )
                 browser_open = await asyncio.to_thread(_visible_chromium_window, display)
-                elapsed = time.monotonic() - browser_open_since
-                should_require = _cloudflare_log_triggered or elapsed > _CLOUDFLARE_DISPLAY_THRESHOLD_S
-                _access_state["cloudflare_required"] = bool(browser_open and should_require)
-                _access_state["vnc_ready"] = bool(browser_open and has_novnc)
-                _access_state["remote_browser_url"] = REMOTE_BROWSER_URL
-            else:
-                browser_open_since = None
-                _cloudflare_log_triggered = False
-                if _display_vnc_proc is not None:
-                    await _stop_process(_display_vnc_proc)
-                    _display_vnc_proc = None
-                    _display_vnc_display = None
-                _access_state["cloudflare_required"] = False
-                _access_state["vnc_ready"] = False
+                if browser_open:
+                    _access_state["cloudflare_required"] = False
+                    _access_state["vnc_ready"] = has_novnc
+                    _access_state["remote_browser_url"] = REMOTE_BROWSER_URL
+                    continue
+            _access_state.update(vnc_ready=False, cloudflare_required=False)
+            if _display_vnc_proc is not None:
+                logger.info(
+                    "Stopping x11vnc: no visible Chromium window [pid=%s display=%s]",
+                    _display_vnc_proc.pid, display,
+                )
+                await _stop_process(_display_vnc_proc)
+                _display_vnc_proc = None
+                _display_vnc_display = None
         except asyncio.CancelledError:
             if _display_vnc_proc is not None:
                 await _stop_process(_display_vnc_proc)
@@ -1621,6 +1651,13 @@ async def vnc_websockify(websocket: WebSocket) -> None:
             await websocket.close(code=1008)
             return
         port = VNC_TEST_PORT
+    elif not _access_state["running"]:
+        display = os.environ.get("DISPLAY", ":99").strip() or ":99"
+        window = _access_state["vnc_ready"] and await asyncio.to_thread(_visible_chromium_window, display)
+        if not window or not _access_state["vnc_ready"]:
+            logger.info("Remote browser connection rejected: Chromium window no longer available")
+            await websocket.close(code=1013)
+            return
     offered = [
         item.strip()
         for item in websocket.headers.get("sec-websocket-protocol", "").split(",")
@@ -1631,6 +1668,8 @@ async def vnc_websockify(websocket: WebSocket) -> None:
     try:
         reader, writer = await asyncio.open_connection(VNC_HOST, port)
     except OSError:
+        if token is None:
+            logger.info("Remote browser connection closed: x11vnc unavailable")
         await websocket.close(code=1013)
         return
 
@@ -2475,6 +2514,7 @@ async def _run_download(job_id: str, candidate_id: str) -> None:
 
 async def _run_download_serial(job_id: str, candidate_id: str) -> None:
     """Execute a queued download while holding the single-download lock."""
+    global _mornye_browser_job
     job = _jobs[job_id]
     candidate = _candidates.get(candidate_id)
     if not candidate or not candidate.get("preview"):
@@ -2488,6 +2528,7 @@ async def _run_download_serial(job_id: str, candidate_id: str) -> None:
     selected_numbers = job["track_numbers"]
 
     if service == "proxi-mornye":
+        _mornye_browser_job = job
         try:
             new_files = await mornye_service.download_mornye(
                 candidate=candidate,
@@ -2511,7 +2552,7 @@ async def _run_download_serial(job_id: str, candidate_id: str) -> None:
         except Exception as exc:
             job.update(status="error", error=str(exc))
         finally:
-            _cloudflare_log_triggered = False
+            _mornye_browser_job = None
             _access_state["cloudflare_required"] = False
             _access_state["vnc_ready"] = False
         return
@@ -2568,7 +2609,6 @@ async def _run_download_serial(job_id: str, candidate_id: str) -> None:
     finally:
         if client is not None:
             await client.aclose()
-        _cloudflare_log_triggered = False
         _access_state["cloudflare_required"] = False
         _access_state["vnc_ready"] = False
 
