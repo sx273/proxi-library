@@ -11,12 +11,13 @@ import random
 import re
 import shutil
 import sqlite3
+import subprocess
 import sys
 import time
 import uuid
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import urlencode, urlparse
 
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, Response
@@ -52,6 +53,9 @@ STORE_CACHE_TTL_SECONDS = 5 * 60
 NOVNC_DIR = Path(os.environ.get("NOVNC_DIR", "/usr/share/novnc"))
 VNC_HOST = "127.0.0.1"
 VNC_PORT = 5900
+VNC_TEST_PORT = 5901
+VNC_TEST_TITLE = "Proxi Library - Test browser virtuale"
+VNC_TEST_CLASS = "ProxiVncDiagnostic"
 REMOTE_BROWSER_URL = "/vnc/vnc.html?autoconnect=true&resize=scale&path=vnc/websockify"
 
 logger = logging.getLogger("proxi-library")
@@ -175,6 +179,9 @@ _access_state: dict[str, Any] = {
 _display_watcher_task: asyncio.Task[None] | None = None
 _display_vnc_proc: asyncio.subprocess.Process | None = None
 _display_vnc_display: str | None = None
+_vnc_test_task: asyncio.Task[None] | None = None
+_vnc_test_token: str | None = None
+_vnc_test_ready = False
 _cloudflare_log_triggered: bool = False
 _CLOUDFLARE_LOG_MARKERS = ("error in cloudflare bypass", "verification paused")
 _CLOUDFLARE_DISPLAY_THRESHOLD_S = 12.0
@@ -1192,16 +1199,21 @@ async def _has_internet() -> bool:
 
 
 async def _wait_for_port(host: str, port: int, timeout: float = 4.0) -> bool:
-    """Wait briefly for the local x11vnc server to accept TCP connections."""
+    """Wait briefly for the local server to send an RFB protocol greeting."""
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
+        writer = None
         try:
-            _reader, writer = await asyncio.open_connection(host, port)
-            writer.close()
-            await writer.wait_closed()
-            return True
-        except OSError:
-            await asyncio.sleep(0.15)
+            async with asyncio.timeout(max(0, deadline - time.monotonic())):
+                reader, writer = await asyncio.open_connection(host, port)
+                greeting = await reader.readexactly(12)
+                return re.fullmatch(rb"RFB \d{3}\.\d{3}\n", greeting) is not None
+        except (OSError, EOFError, TimeoutError):
+            pass
+        finally:
+            if writer is not None:
+                writer.close()
+        await asyncio.sleep(0.15)
     return False
 
 
@@ -1229,7 +1241,9 @@ def _install_cloudflare_log_handler() -> None:
             target.addHandler(_cloudflare_log_handler)
 
 
-async def _start_vnc_server(display: str | None = None) -> asyncio.subprocess.Process | None:
+async def _start_vnc_server(
+    display: str | None = None, *, port: int = VNC_PORT, window_id: str | None = None
+) -> asyncio.subprocess.Process | None:
     """Start an on-demand local-only x11vnc server attached to Xvfb."""
     resolved_display = (display or os.environ.get("DISPLAY", ":99")).strip() or ":99"
     if not shutil.which("x11vnc"):
@@ -1241,62 +1255,75 @@ async def _start_vnc_server(display: str | None = None) -> asyncio.subprocess.Pr
         "-listen",
         VNC_HOST,
         "-rfbport",
-        str(VNC_PORT),
+        str(port),
         "-nopw",
         "-forever",
         "-shared",
         "-noxdamage",
         "-xkb",
         "-quiet",
+        *(("-id", window_id, "-viewonly", "-nosel", "-localhost") if window_id else ()),
         stdout=asyncio.subprocess.DEVNULL,
-        stderr=asyncio.subprocess.PIPE,
     )
-    if await _wait_for_port(VNC_HOST, VNC_PORT):
-        logger.info("✔  Remote VNC server listening on %s:%s", VNC_HOST, VNC_PORT)
-        return proc
-    logger.warning("⚠  x11vnc did not become ready in time")
-    await _stop_process(proc)
-    return None
+    ready = False
+    try:
+        ready = await _wait_for_port(VNC_HOST, port) and proc.returncode is None
+        if ready:
+            return proc
+        logger.warning("⚠  x11vnc did not become ready on %s:%s", VNC_HOST, port)
+        return None
+    finally:
+        if not ready:
+            await _stop_process(proc)
 
 
 async def _stop_process(proc: asyncio.subprocess.Process | None) -> None:
     """Gracefully terminate a helper subprocess."""
     if proc is None or proc.returncode is not None:
         return
-    proc.terminate()
+    try:
+        proc.terminate()
+    except ProcessLookupError:
+        await proc.wait()
+        return
     try:
         await asyncio.wait_for(proc.wait(), timeout=3.0)
     except asyncio.TimeoutError:
-        proc.kill()
+        if proc.returncode is None:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
         await proc.wait()
 
 
-def _has_display_browser_open() -> bool:
-    """Return True if a non-headless Chromium/Chrome window is running on DISPLAY."""
-    if not os.environ.get("DISPLAY"):
-        return False
-    proc_root = Path("/proc")
-    if not proc_root.is_dir():
-        return False
-    for entry in proc_root.iterdir():
-        if not entry.name.isdigit():
+def _x11_window_info(display: str, *args: str) -> str:
+    """Query the selected X server with Uvicorn's inherited XAUTHORITY."""
+    try:
+        return subprocess.check_output(
+            ["xwininfo", "-display", display, *args],
+            env={**os.environ, "LC_ALL": "C"},
+            stderr=subprocess.DEVNULL, text=True, timeout=1,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def _visible_chromium_window(display: str, test_title: str | None = None) -> str | None:
+    for line in _x11_window_info(display, "-root", "-tree").splitlines():
+        window = re.match(r'^\s*(0x[0-9a-f]+)\s+".*":\s+\("([^"]*)" "([^"]*)"\)', line, re.I)
+        if not window:
             continue
-        try:
-            raw = (entry / "cmdline").read_bytes()
-        except OSError:
+        window_class = " ".join(window.groups()[1:]).lower()
+        is_test = VNC_TEST_CLASS.lower() in window_class or VNC_TEST_TITLE in line
+        if test_title is None and (is_test or not re.search("chrome|chromium", window_class)):
             continue
-        if not raw:
+        if test_title is not None and test_title not in line:
             continue
-        args = [part.decode("utf-8", errors="ignore") for part in raw.split(b"\x00") if part]
-        if not args:
-            continue
-        exe_name = Path(args[0]).name.lower()
-        if not any(token in exe_name for token in ("chrome", "chromium")):
-            continue
-        if any(arg.startswith("--type=") or arg.startswith("--headless") for arg in args[1:]):
-            continue
-        return True
-    return False
+        window_id = window[1]
+        if "Map State: IsViewable" in _x11_window_info(display, "-id", window_id, "-stats"):
+            return window_id
+    return None
 
 
 async def _watch_display_browsers() -> None:
@@ -1310,7 +1337,7 @@ async def _watch_display_browsers() -> None:
                 browser_open_since = None
                 continue
             display = os.environ.get("DISPLAY", ":99").strip() or ":99"
-            browser_open = await asyncio.to_thread(_has_display_browser_open)
+            browser_open = await asyncio.to_thread(_visible_chromium_window, display)
             if browser_open:
                 if browser_open_since is None:
                     browser_open_since = time.monotonic()
@@ -1328,14 +1355,14 @@ async def _watch_display_browsers() -> None:
                         _display_vnc_proc = await _start_vnc_server(display)
                         if _display_vnc_proc is not None:
                             _display_vnc_display = display
-                has_novnc = NOVNC_DIR.is_dir() and (
-                    (_display_vnc_proc is not None and _display_vnc_proc.returncode is None)
-                    or await _wait_for_port(VNC_HOST, VNC_PORT, timeout=0.2)
+                has_novnc = NOVNC_DIR.is_dir() and await _wait_for_port(
+                    VNC_HOST, VNC_PORT, timeout=0.2
                 )
+                browser_open = await asyncio.to_thread(_visible_chromium_window, display)
                 elapsed = time.monotonic() - browser_open_since
                 should_require = _cloudflare_log_triggered or elapsed > _CLOUDFLARE_DISPLAY_THRESHOLD_S
-                _access_state["cloudflare_required"] = bool(should_require)
-                _access_state["vnc_ready"] = bool(should_require and has_novnc)
+                _access_state["cloudflare_required"] = bool(browser_open and should_require)
+                _access_state["vnc_ready"] = bool(browser_open and has_novnc)
                 _access_state["remote_browser_url"] = REMOTE_BROWSER_URL
             else:
                 browser_open_since = None
@@ -1491,10 +1518,109 @@ async def prepare_access() -> dict[str, Any]:
     return dict(_access_state)
 
 
+async def _run_vnc_test(token: str, started: asyncio.Future[str | None]) -> None:
+    global _vnc_test_ready
+    title = f"{VNC_TEST_TITLE} {token}"
+    proc = None
+    try:
+        from playwright.async_api import async_playwright
+
+        display = os.environ["DISPLAY"]
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(
+                headless=False,
+                executable_path=mornye_service._find_chrome_binary() or None,
+                env={**os.environ, "DISPLAY": display},
+                args=[f"--class={VNC_TEST_CLASS}", "--ozone-platform=x11"],
+                timeout=10000,
+            )
+            try:
+                page = await browser.new_page()
+                await page.set_content(
+                    f"<title>{title}</title><h1>Test browser virtuale</h1>"
+                    "<p>Se leggi questo messaggio, noVNC sta ricevendo l’immagine di Chromium.</p>",
+                    timeout=3000,
+                )
+                deadline = time.monotonic() + 4
+                window_id = None
+                while time.monotonic() < deadline:
+                    window_id = await asyncio.to_thread(_visible_chromium_window, display, title)
+                    if window_id:
+                        break
+                    await asyncio.sleep(0.15)
+                if window_id is None:
+                    raise RuntimeError("Nessuna finestra Chromium visibile sul display X11.")
+                proc = await _start_vnc_server(display, port=VNC_TEST_PORT, window_id=window_id)
+                if proc is None:
+                    raise RuntimeError("Server VNC di test non disponibile.")
+                _vnc_test_ready = True
+                started.set_result(None)
+                deadline = time.monotonic() + 120
+                while browser.is_connected() and proc.returncode is None and time.monotonic() < deadline:
+                    await asyncio.sleep(1)
+            finally:
+                _vnc_test_ready = False
+                await _stop_process(proc)
+                await browser.close()
+    except Exception as exc:
+        logger.warning("Test browser virtuale: %s", exc)
+    finally:
+        if not started.done():
+            started.set_result("Test browser virtuale non riuscito. Consulta i log di Proxi Library.")
+
+
+@app.post("/api/access/browser-test")
+async def start_browser_test() -> dict[str, str]:
+    global _vnc_test_task, _vnc_test_token
+    if _vnc_test_task is not None and not _vnc_test_task.done():
+        raise HTTPException(409, "Test browser virtuale già in corso.")
+    if not os.environ.get("DISPLAY") or not NOVNC_DIR.is_dir():
+        raise HTTPException(503, "Display X11 o noVNC non disponibile.")
+    token = _vnc_test_token = uuid.uuid4().hex
+    started = asyncio.get_running_loop().create_future()
+    task = _vnc_test_task = asyncio.create_task(_run_vnc_test(token, started))
+    try:
+        error = await asyncio.shield(started)
+    except asyncio.CancelledError:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        raise
+    if error:
+        raise HTTPException(503, error)
+    query = urlencode({
+        "autoconnect": "true", "resize": "scale", "view_only": "true",
+        "path": f"vnc/websockify?test={token}",
+    })
+    return {"token": token, "url": f"/vnc/vnc.html?{query}"}
+
+
+@app.delete("/api/access/browser-test/{token}", status_code=204)
+async def stop_browser_test(token: str) -> Response:
+    if token == _vnc_test_token:
+        await _close_browser_test()
+    return Response(status_code=204)
+
+
+@app.on_event("shutdown")
+async def _close_browser_test() -> None:
+    task = _vnc_test_task
+    if task is not None and not task.done():
+        if not task.cancelling():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
 @app.websocket("/vnc/websockify")
 @app.websocket("/websockify")
 async def vnc_websockify(websocket: WebSocket) -> None:
     """Bridge browser noVNC WebSocket traffic to the local x11vnc TCP socket."""
+    port = VNC_PORT
+    token = websocket.query_params.get("test")
+    if token is not None:
+        if not _vnc_test_ready or token != _vnc_test_token:
+            await websocket.close(code=1008)
+            return
+        port = VNC_TEST_PORT
     offered = [
         item.strip()
         for item in websocket.headers.get("sec-websocket-protocol", "").split(",")
@@ -1503,7 +1629,7 @@ async def vnc_websockify(websocket: WebSocket) -> None:
     subprotocol = "binary" if "binary" in offered else (offered[0] if offered else None)
     await websocket.accept(subprotocol=subprotocol)
     try:
-        reader, writer = await asyncio.open_connection(VNC_HOST, VNC_PORT)
+        reader, writer = await asyncio.open_connection(VNC_HOST, port)
     except OSError:
         await websocket.close(code=1013)
         return
@@ -2533,6 +2659,7 @@ async def get_job(job_id: str) -> dict[str, Any]:
         raise HTTPException(status_code=404, detail="Download non trovato.")
     payload = dict(job)
     payload["cloudflare_required"] = bool(_access_state.get("cloudflare_required"))
+    payload["vnc_ready"] = bool(_access_state["vnc_ready"])
     payload["remote_browser_url"] = _access_state.get("remote_browser_url", REMOTE_BROWSER_URL)
     return payload
 

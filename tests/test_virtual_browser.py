@@ -1,0 +1,156 @@
+import asyncio
+from unittest.mock import AsyncMock, MagicMock
+from urllib.parse import parse_qs, urlsplit
+
+import pytest
+from fastapi import WebSocketDisconnect
+from playwright import async_api
+
+from app import main
+
+
+def test_window_probe_uses_xauthority_and_reports_only_mapped_browser(monkeypatch):
+    monkeypatch.setenv("XAUTHORITY", "/tmp/proxi-test.Xauthority")
+    title = f"{main.VNC_TEST_TITLE} token"
+    tree = (
+        '  0x11 "Hidden": ("chromium" "Chromium")\n'
+        f'  0x12 "{title}": ("chromium" "{main.VNC_TEST_CLASS}")\n'
+        '  0x13 "Verification": ("chromium" "Chromium")\n'
+    )
+
+    def xwininfo(args, *, env, **kwargs):
+        assert args[1:3] == ["-display", ":99"]
+        assert env["XAUTHORITY"] == "/tmp/proxi-test.Xauthority"
+        if "-tree" in args:
+            return tree
+        return "Map State: IsUnMapped" if "0x11" in args else "Map State: IsViewable"
+
+    monkeypatch.setattr(main.subprocess, "check_output", xwininfo)
+    assert main._visible_chromium_window(":99") == "0x13"
+    assert main._visible_chromium_window(":99", title) == "0x12"
+    tree = '  0x11 "Hidden": ("chromium" "Chromium")\n'
+    assert main._visible_chromium_window(":99") is None
+
+
+@pytest.mark.parametrize("greeting,expected", [(b"RFB 003.008\n", True), (b"HTTP/1.1 200", False)])
+def test_vnc_readiness_requires_rfb(monkeypatch, greeting, expected):
+    reader = AsyncMock()
+    reader.readexactly.return_value = greeting
+    writer = MagicMock()
+    monkeypatch.setattr(main.asyncio, "open_connection", AsyncMock(return_value=(reader, writer)))
+    assert asyncio.run(main._wait_for_port(main.VNC_HOST, main.VNC_PORT)) is expected
+    writer.close.assert_called_once()
+
+
+def test_watcher_clears_readiness_if_window_disappears_during_vnc_start(monkeypatch, tmp_path):
+    state = {"running": False, "vnc_ready": True, "cloudflare_required": True}
+    monkeypatch.setattr(main, "_access_state", state)
+    monkeypatch.setattr(main, "NOVNC_DIR", tmp_path)
+    monkeypatch.setattr(main, "_display_vnc_proc", None)
+    monkeypatch.setattr(main, "_cloudflare_log_triggered", True)
+    monkeypatch.setattr(main.asyncio, "to_thread", AsyncMock(side_effect=["0x12", None]))
+    monkeypatch.setattr(main.asyncio, "sleep", AsyncMock(side_effect=[None, asyncio.CancelledError]))
+    monkeypatch.setattr(main, "_wait_for_port", AsyncMock(return_value=True))
+
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(main._watch_display_browsers())
+    assert not state["vnc_ready"]
+    assert not state["cloudflare_required"]
+
+
+def test_browser_test_uses_protected_websocket_and_cleans_up(monkeypatch, tmp_path):
+    monkeypatch.setenv("DISPLAY", ":99")
+    monkeypatch.setattr(main, "NOVNC_DIR", tmp_path)
+    monkeypatch.setattr(main, "_vnc_test_task", None)
+    monkeypatch.setattr(main, "_vnc_test_token", None)
+    monkeypatch.setattr(main, "_vnc_test_ready", False)
+    reader = AsyncMock()
+    reader.read.side_effect = [b"RFB 003.008\n", b""]
+    writer = MagicMock()
+    writer.wait_closed = AsyncMock()
+    connect = AsyncMock(return_value=(reader, writer))
+    monkeypatch.setattr(main.asyncio, "open_connection", connect)
+
+    async def run():
+        closed = asyncio.Event()
+
+        async def test_process(token, started):
+            main._vnc_test_ready = True
+            started.set_result(None)
+            try:
+                await asyncio.Future()
+            finally:
+                main._vnc_test_ready = False
+                closed.set()
+
+        monkeypatch.setattr(main, "_run_vnc_test", test_process)
+        test = await main.start_browser_test()
+        token = test["token"]
+        viewer = urlsplit(test["url"])
+        assert viewer.path == "/vnc/vnc.html"
+        websocket_path, websocket_query = parse_qs(viewer.query)["path"][0].split("?")
+        route = next(route for route in main.app.routes if route.path == f"/{websocket_path}")
+
+        socket = AsyncMock()
+        socket.headers = {"sec-websocket-protocol": "binary"}
+        socket.query_params = {"test": "wrong"}
+        await route.endpoint(socket)
+        socket.close.assert_awaited_once_with(code=1008)
+        connect.assert_not_awaited()
+
+        socket.reset_mock()
+        socket.query_params = {"test": parse_qs(websocket_query)["test"][0]}
+        socket.receive_bytes.side_effect = WebSocketDisconnect()
+        await route.endpoint(socket)
+        connect.assert_awaited_once_with(main.VNC_HOST, main.VNC_TEST_PORT)
+        socket.accept.assert_awaited_once_with(subprotocol="binary")
+        socket.send_bytes.assert_awaited_once_with(b"RFB 003.008\n")
+
+        assert (await main.stop_browser_test(token)).status_code == 204
+        assert closed.is_set()
+        assert not main._vnc_test_ready
+
+    asyncio.run(run())
+
+
+def test_diagnostic_browser_is_headed_and_stopped_with_vnc(monkeypatch):
+    monkeypatch.setenv("DISPLAY", ":99")
+    monkeypatch.setenv("XAUTHORITY", "/tmp/proxi-test.Xauthority")
+    monkeypatch.setattr(main.mornye_service, "_find_chrome_binary", lambda: "/test/chromium")
+    browser = AsyncMock()
+    browser.is_connected = MagicMock(return_value=True)
+    playwright = MagicMock()
+    playwright.__aenter__.return_value.chromium.launch = AsyncMock(return_value=browser)
+    monkeypatch.setattr(async_api, "async_playwright", lambda: playwright)
+    window = MagicMock(return_value="0x12")
+    monkeypatch.setattr(main, "_visible_chromium_window", window)
+
+    async def run_inline(callback, *args):
+        return callback(*args)
+
+    monkeypatch.setattr(main.asyncio, "to_thread", run_inline)
+    proc = MagicMock(returncode=None)
+    start_vnc = AsyncMock(return_value=proc)
+    stop_vnc = AsyncMock()
+    monkeypatch.setattr(main, "_start_vnc_server", start_vnc)
+    monkeypatch.setattr(main, "_stop_process", stop_vnc)
+
+    async def run():
+        started = asyncio.get_running_loop().create_future()
+        task = asyncio.create_task(main._run_vnc_test("token", started))
+        assert await started is None
+        assert main._vnc_test_ready
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert not main._vnc_test_ready
+
+    asyncio.run(run())
+    options = playwright.__aenter__.return_value.chromium.launch.call_args.kwargs
+    assert options["headless"] is False
+    assert options["env"]["DISPLAY"] == ":99"
+    assert options["env"]["XAUTHORITY"] == "/tmp/proxi-test.Xauthority"
+    window.assert_called_once_with(":99", f"{main.VNC_TEST_TITLE} token")
+    start_vnc.assert_awaited_once_with(":99", port=main.VNC_TEST_PORT, window_id="0x12")
+    stop_vnc.assert_awaited_once_with(proc)
+    browser.close.assert_awaited_once()

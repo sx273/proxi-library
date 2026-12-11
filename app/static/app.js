@@ -310,7 +310,7 @@ function applyAccessState(status) {
   const bannerRemoteLink = document.querySelector("#bannerRemoteLink");
 
   const isMornye = currentSettings.service === "proxi-mornye";
-  const cloudflareRequired = Boolean(status.cloudflare_required);
+  const cloudflareRequired = Boolean(status.cloudflare_required && status.vnc_ready);
   const remoteUrl =
     status.remote_browser_url || "/vnc/vnc.html?autoconnect=true&resize=scale&path=vnc/websockify";
   syncRemoteBrowserLinks(cloudflareRequired ? remoteUrl : "");
@@ -1562,12 +1562,13 @@ async function pollJob(jobId) {
     const jobCloudflareRequired = Boolean(job.cloudflare_required);
     if (
       jobCloudflareRequired !== Boolean(lastAccessStatus.cloudflare_required) ||
+      Boolean(job.vnc_ready) !== Boolean(lastAccessStatus.vnc_ready) ||
       (!jobCloudflareRequired && cloudflareModal && !cloudflareModal.hidden)
     ) {
       applyAccessState({
         ...lastAccessStatus,
         cloudflare_required: jobCloudflareRequired,
-        vnc_ready: jobCloudflareRequired,
+        vnc_ready: Boolean(job.vnc_ready),
         remote_browser_url: job.remote_browser_url || lastAccessStatus.remote_browser_url,
       });
     }
@@ -1658,6 +1659,51 @@ async function openSettings() {
     await syncPrepareStatus();
   } catch (error) {
     showToast(error.message);
+  }
+}
+
+let browserTestToken = null;
+let browserTestTimer;
+
+async function closeBrowserTest() {
+  clearTimeout(browserTestTimer);
+  const token = browserTestToken;
+  browserTestToken = null;
+  const viewer = document.querySelector("#browserTestViewer");
+  viewer.hidden = true;
+  viewer.removeAttribute("src");
+  document.querySelector("#stopBrowserTest").hidden = true;
+  if (!token) return;
+  try {
+    await request(`/api/access/browser-test/${token}`, { method: "DELETE", keepalive: true });
+  } catch (error) {
+    showToast(error.message);
+  } finally {
+    document.querySelector("#startBrowserTest").disabled = false;
+  }
+}
+
+async function startBrowserTest() {
+  const button = document.querySelector("#startBrowserTest");
+  const message = document.querySelector("#settingsMessage");
+  button.disabled = true;
+  message.textContent = "Avvio del browser virtuale...";
+  try {
+    const test = await request("/api/access/browser-test", { method: "POST" });
+    browserTestToken = test.token;
+    if (!settingsDialog.open) {
+      await closeBrowserTest();
+      return;
+    }
+    const viewer = document.querySelector("#browserTestViewer");
+    viewer.src = test.url;
+    viewer.hidden = false;
+    document.querySelector("#stopBrowserTest").hidden = false;
+    message.textContent = "";
+    browserTestTimer = setTimeout(closeBrowserTest, 120000);
+  } catch (error) {
+    message.textContent = error.message;
+    button.disabled = false;
   }
 }
 
@@ -1765,6 +1811,10 @@ function bindEvents() {
   document.querySelector("#settingsClose").addEventListener("click", () => settingsDialog.close());
   document.querySelector("#settingsCancel").addEventListener("click", () => settingsDialog.close());
   document.querySelector("#settingsForm").addEventListener("submit", saveSettings);
+  document.querySelector("#startBrowserTest").addEventListener("click", startBrowserTest);
+  document.querySelector("#stopBrowserTest").addEventListener("click", closeBrowserTest);
+  settingsDialog.addEventListener("close", closeBrowserTest);
+  window.addEventListener("pagehide", closeBrowserTest);
   document.querySelector("#prepareAccess").addEventListener("click", prepareAccess);
   document.querySelector("#topbarPrepareBtn").addEventListener("click", prepareAccess);
   document.querySelector("#bannerPrepareBtn").addEventListener("click", prepareAccess);

@@ -326,6 +326,11 @@
             Apri browser remoto
           </a>
         </div>
+        <div>
+          <button class="text-button" id="startBrowserTest" type="button">Test browser virtuale</button>
+          <button class="text-button" id="stopBrowserTest" type="button" hidden>Chiudi test</button>
+        </div>
+        <iframe id="browserTestViewer" title="Test browser virtuale" width="100%" height="320" hidden></iframe>
         <p class="form-message" id="settingsMessage" role="status"></p>
         <div class="dialog-actions">
           <button class="button-secondary" id="settingsCancel" type="button">Annulla</button>
@@ -378,6 +383,6 @@
     </div>
 
     <div class="toast" id="toast" role="status" aria-live="polite"></div>
-    <script src="/static/app.js?v=9" defer></script>
+    <script src="/static/app.js?v=10" defer></script>
   </body>
 </html>
