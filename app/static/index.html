@@ -16,7 +16,7 @@
       href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap"
       rel="stylesheet"
     />
-    <link rel="stylesheet" href="/static/styles.css?v=9" />
+    <link rel="stylesheet" href="/static/styles.css?v=10" />
   </head>
   <body>
     <div id="splashOverlay" class="splash-overlay" role="button" tabindex="0" aria-label="Salta animazione iniziale">
@@ -365,7 +365,7 @@
         <h2 id="cloudflareModalTitle">Verifica Cloudflare richiesta</h2>
         <p class="cloudflare-modal-text">
           Il download è in attesa della verifica umana nel browser remoto. Apri il browser remoto,
-          completa il controllo Cloudflare e torna qui: la finestra si chiuderà automaticamente.
+          completa il controllo Cloudflare e torna qui. Il pannello si chiude quando la verifica termina.
         </p>
         <div class="cloudflare-modal-actions">
           <a
@@ -375,7 +375,7 @@
             target="_blank"
             rel="noopener"
           >
-            Apri browser remoto
+            Apri browser virtuale
           </a>
           <button class="button-secondary" id="cloudflareModalClose" type="button">Chiudi</button>
         </div>
@@ -383,6 +383,6 @@
     </div>
 
     <div class="toast" id="toast" role="status" aria-live="polite"></div>
-    <script src="/static/app.js?v=13" defer></script>
+    <script src="/static/app.js?v=14" defer></script>
   </body>
 </html>

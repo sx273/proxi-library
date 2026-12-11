@@ -89,3 +89,63 @@ def test_raw_joc_remux_uses_stream_copy_then_validates_m4a(monkeypatch, tmp_path
     monkeypatch.setattr(av, "_run", inspect)
     assert av.validate_atmos_file(source) == target
     assert remuxed == [target]
+
+
+def test_dec3_growth_keeps_media_offset_and_is_idempotent(tmp_path):
+    import struct
+
+    from app.services.atmos_container import _box, _movie, patch_dec3
+
+    dec3 = _box(b"dec3", bytes.fromhex("1800200f00"))
+    sample = _box(b"ec-3", bytes(28) + dec3)
+    table = _box(b"stsd", struct.pack(">II", 0, 1) + sample)
+    for kind in (b"stbl", b"minf", b"mdia", b"trak", b"moov"):
+        table = _box(kind, table)
+    media = _box(b"mdat", b"unchanged audio samples")
+    path = tmp_path / "track.m4a"
+    path.write_bytes(table + media)
+
+    patch_dec3(path, 23)
+    patched = path.read_bytes()
+    assert patched[4:8] == b"free"
+    assert patched[len(table):len(table) + len(media)] == media
+    assert _box(b"dec3", bytes.fromhex("1800200f000117")) in patched
+    patch_dec3(path, 23)
+    assert path.read_bytes() == patched
+    _, actual, expected, _, _ = _movie(path, 23)
+    assert actual == expected
+
+
+def test_container_finalization_keeps_original_if_validation_fails(monkeypatch, tmp_path):
+    from app.services import atmos_container
+
+    path = tmp_path / "track.m4a"
+    path.write_bytes(b"untouched")
+
+    def audio_copy(_path, *output):
+        if output[-1] == "-":
+            return "0,a,SHA256=original"
+        Path(output[-1]).write_bytes(b"raw")
+        return ""
+
+    def probe(*args):
+        return json.dumps({"media": {"track": [{"@type": "Audio", "extra": {"ComplexityIndex": "23"}}]}})
+
+    def normalize(candidate, *, strict):
+        assert strict
+        candidate.write_bytes(b"new lyrics")
+
+    def patch(candidate, index):
+        assert candidate != path
+        assert index == 23
+
+    def reject(candidate):
+        assert candidate.read_bytes() == b"new lyrics"
+        raise ValueError("invalid after tagging")
+
+    monkeypatch.setattr(atmos_container, "_audio_copy", audio_copy)
+    monkeypatch.setattr(atmos_container, "_run", probe)
+    monkeypatch.setattr(atmos_container, "patch_dec3", patch)
+    with pytest.raises(ValueError, match="invalid after tagging"):
+        atmos_container.finalize_container(path, normalize, reject)
+    assert path.read_bytes() == b"untouched"

@@ -38,7 +38,7 @@ let suppressCarouselClick = false;
 let toastTimer = null;
 let accessPollTimer = null;
 let cloudflarePollTimer = null;
-let previousCloudflareRequired = false;
+let previousVerificationRequest = null;
 let cloudflareModalDismissed = false;
 let currentSettings = { service: "amazon", music_folder: "" };
 let lastAccessStatus = {
@@ -304,6 +304,7 @@ function applyAccessState(status) {
       browser_snapshot: lastAccessStatus.browser_snapshot,
       vnc_ready: lastAccessStatus.vnc_ready,
       cloudflare_required: lastAccessStatus.cloudflare_required,
+      verification_request_id: lastAccessStatus.verification_request_id,
       remote_browser_url: lastAccessStatus.remote_browser_url,
     };
   }
@@ -326,23 +327,17 @@ function applyAccessState(status) {
 
   const cloudflareModal = document.querySelector("#cloudflare-modal");
   const cloudflareModalLink = document.querySelector("#cloudflareModalLink");
-  if (cloudflareRequired) {
-    if (!previousCloudflareRequired) {
-      cloudflareModalDismissed = false;
-    }
-    if (cloudflareModalLink) {
-      cloudflareModalLink.setAttribute("href", remoteUrl);
-    }
-    if (cloudflareModal && !cloudflareModalDismissed) {
-      cloudflareModal.hidden = false;
-    }
-  } else {
+  const verificationRequest = lastAccessStatus.verification_request_id || (cloudflareRequired ? "lucida" : null);
+  if (verificationRequest !== previousVerificationRequest) {
     cloudflareModalDismissed = false;
-    if (cloudflareModal) {
-      cloudflareModal.hidden = true;
-    }
+    previousVerificationRequest = verificationRequest;
   }
-  previousCloudflareRequired = cloudflareRequired;
+  if (cloudflareRequired && cloudflareModalLink) {
+    cloudflareModalLink.setAttribute("href", remoteUrl);
+  }
+  if (cloudflareModal) {
+    cloudflareModal.hidden = !cloudflareRequired || cloudflareModalDismissed;
+  }
 
   if (cloudflareRequired) {
     indicator.classList.remove("ready", "error");
@@ -1572,6 +1567,7 @@ async function pollJob(jobId) {
         ...lastAccessStatus,
         browser_snapshot: job.browser_snapshot,
         cloudflare_required: Boolean(job.cloudflare_required),
+        verification_request_id: job.verification_request_id,
         vnc_ready: Boolean(job.vnc_ready),
         remote_browser_url: job.remote_browser_url || lastAccessStatus.remote_browser_url,
       });
@@ -1617,10 +1613,25 @@ function renderJob(job) {
     const progress = percent === null
       ? '<div class="download-meter indeterminate"><span></span></div><span class="download-percent">Preparazione...</span>'
       : `<div class="download-meter"><span style="width:${percent}%"></span></div><span class="download-percent">${percent}%</span>`;
-    return `<div class="job-track">${escapeHtml(track.label)} · ${escapeHtml(track.status)}<div class="job-progress">${progress}</div></div>`;
+    return `<div class="job-track"><div class="job-track-heading"><span>${escapeHtml(track.label)}</span><span class="job-track-status">${escapeHtml(track.status)}</span></div><div class="job-progress">${progress}</div></div>`;
   }).join("");
-  const logs = [...(job.logs || []).slice(-5), job.browser_viewer_reason].filter(Boolean).map(escapeHtml).join("\n");
-  row.innerHTML = `<div class="job-header"><strong>${escapeHtml(job.title)} · ${escapeHtml(job.artist)}</strong><span class="job-status">${status}</span></div>${tracks}${job.error ? `<p class="job-error">${escapeHtml(job.error)}</p>` : ""}${job.browser_error ? `<p class="job-error">${escapeHtml(job.browser_error)}</p>` : ""}${logs ? `<pre class="job-log">${logs}</pre>` : ""}`;
+  const verification = {
+    automatic: "Verifica automatica in corso",
+    manual: job.cloudflare_required && job.vnc_ready
+      ? "Verifica manuale disponibile · Browser virtuale pronto" : "In attesa del browser virtuale",
+    complete: "Verifica completata",
+    failed: "Verifica fallita",
+    backoff: "Verifica sospesa temporaneamente",
+  }[job.verification_status];
+  const logs = [...(job.logs || []).slice(-5), job.browser_error, job.browser_viewer_reason]
+    .filter(Boolean).map(escapeHtml).join("\n");
+  const detailsOpen = row.querySelector("details")?.open ? " open" : "";
+  row.innerHTML = `
+    <div class="job-header"><strong>${escapeHtml(job.title)} · ${escapeHtml(job.artist)}</strong><span class="job-status">${escapeHtml(status)}</span></div>
+    ${verification ? `<p class="job-verification">${escapeHtml(verification)}</p>` : ""}
+    ${tracks}
+    ${job.status === "error" && job.error ? `<p class="job-error">${escapeHtml(job.error)}</p>` : ""}
+    ${logs ? `<details class="job-details"${detailsOpen}><summary>Dettagli</summary><pre class="job-log">${logs}</pre></details>` : ""}`;
 }
 
 /** Remove a finished job and restore the empty message when the queue is clear. */

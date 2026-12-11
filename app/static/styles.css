@@ -1555,7 +1555,7 @@ body.cards-reveal-ready .store-card {
 
 /* ---------- Download Jobs ---------- */
 .job-row {
-  padding: 12px 0;
+  padding: 8px 0;
   border-top: 1px solid var(--line);
 }
 
@@ -1573,6 +1573,38 @@ body.cards-reveal-ready .store-card {
 .job-status {
   color: var(--accent);
   font-weight: 700;
+  flex: none;
+  white-space: nowrap;
+}
+
+.job-header strong, .job-track-heading > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.job-track-heading {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.job-track-status {
+  flex: 0 1 auto;
+  max-width: 48%;
+  text-align: right;
+}
+
+.job-details, .job-verification {
+  margin: 4px 0 0;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.job-details summary {
+  cursor: pointer;
 }
 
 .job-error {
@@ -1582,14 +1614,14 @@ body.cards-reveal-ready .store-card {
 }
 
 .job-track {
-  margin-top: 10px;
+  margin-top: 6px;
   color: var(--muted);
   font-size: 12px;
 }
 
 .job-progress {
   max-width: 520px;
-  margin-top: 6px;
+  margin-top: 4px;
 }
 
 .download-meter {

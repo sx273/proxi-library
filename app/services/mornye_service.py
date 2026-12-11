@@ -13,6 +13,7 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+from app.services.atmos_container import finalize_container
 from app.services.atmos_validation import validate_atmos_file
 
 MORNYE_REGISTRY_URL = (
@@ -904,45 +905,48 @@ async def preview_mornye(item: dict[str, Any], kind: str) -> dict[str, Any]:
     }
 
 
-_WORD_TIMESTAMP_RE = re.compile(r"<\d{1,2}:\d{2}(?:\.\d{1,3})?>")
+_WORD_TIMESTAMP_RE = re.compile(r"<[0-9]+:[0-5][0-9](?:\.[0-9]{1,3})?>")
+_LRC_TIMED_LINE_RE = re.compile(r"^[\ufeff \t]*\[[0-9]+:[0-5][0-9](?:\.[0-9]{1,3})?\]")
 
 
 def _clean_word_level_lyrics(text: str) -> str:
-    """Strip inline word-level <mm:ss.xx> timestamps while preserving [mm:ss.xx] line timestamps and newlines."""
-    if not text or "<" not in text:
+    """Strip Enhanced LRC markers from timed lines, preserving all other text."""
+    if "<" not in text:
         return text
-    cleaned_lines: list[str] = []
-    for line in text.splitlines(keepends=True):
-        body = line.rstrip("\r\n")
-        eol = line[len(body):]
-        cleaned = _WORD_TIMESTAMP_RE.sub("", body)
-        cleaned = re.sub(r" {2,}", " ", cleaned).rstrip(" \t")
-        cleaned_lines.append(cleaned + eol)
-    return "".join(cleaned_lines)
+    return "".join(
+        _WORD_TIMESTAMP_RE.sub("", line) if _LRC_TIMED_LINE_RE.match(line) else line
+        for line in text.splitlines(keepends=True)
+    )
 
 
 def _clean_lrc_file(path: Path) -> None:
     """Clean inline word-level timestamps in a sidecar .lrc file."""
     try:
-        original = path.read_text(encoding="utf-8")
+        with path.open(encoding="utf-8", newline="") as stream:
+            original = stream.read()
     except (OSError, UnicodeDecodeError):
         return
     cleaned = _clean_word_level_lyrics(original)
     if cleaned != original:
         with contextlib.suppress(OSError):
-            path.write_text(cleaned, encoding="utf-8")
+            with path.open("w", encoding="utf-8", newline="") as stream:
+                stream.write(cleaned)
 
 
-def _clean_audio_file_lyrics(path: Path) -> None:
+def _clean_audio_file_lyrics(path: Path, *, strict: bool = False) -> None:
     """Strip inline word-level timestamps from embedded lyrics tags via mutagen."""
     try:
         import mutagen
     except ImportError:
+        if strict:
+            raise
         return
 
     try:
         audio = mutagen.File(str(path))
     except Exception:
+        if strict:
+            raise
         return
     if audio is None or getattr(audio, "tags", None) is None:
         return
@@ -1003,8 +1007,11 @@ def _clean_audio_file_lyrics(path: Path) -> None:
                     changed = True
 
     if changed:
-        with contextlib.suppress(Exception):
+        try:
             audio.save()
+        except Exception:
+            if strict:
+                raise
 
 
 def _collect_audio_files(root: Path) -> list[Path]:
@@ -1027,6 +1034,44 @@ def _unique_destination(target_dir: Path, filename: str, *, reserve_lrc: bool = 
         dest = target_dir / f"{stem} ({counter}){suffix}"
         counter += 1
     return dest
+
+
+def _finalize_atmos_track(src: Path) -> Path:
+    path = validate_atmos_file(src)
+    return finalize_container(path, _clean_audio_file_lyrics, validate_atmos_file)
+
+
+def _publish_atmos_files(downloaded: list[Path], target_dir: Path) -> list[str]:
+    """Stage complete files on the library filesystem and roll back failed publication."""
+    saved: list[str] = []
+    published: list[Path] = []
+    with tempfile.TemporaryDirectory(prefix=".proxi-atmos-", dir=target_dir) as directory:
+        staged = []
+        for index, src in enumerate(downloaded):
+            audio = Path(directory) / str(index)
+            shutil.copy2(src, audio)
+            lrc = src.with_suffix(".lrc")
+            lyrics = None
+            if lrc.is_file():
+                lyrics = audio.with_suffix(".lrc")
+                shutil.copyfile(lrc, lyrics)
+                _clean_lrc_file(lyrics)
+            staged.append((audio, lyrics, _safe_filename(src.stem, "Track") + ".m4a"))
+        try:
+            for audio, lyrics, name in staged:
+                destination = _unique_destination(target_dir, name, reserve_lrc=True)
+                if lyrics is not None:
+                    sidecar = destination.with_suffix(".lrc")
+                    os.replace(lyrics, sidecar)
+                    published.append(sidecar)
+                os.replace(audio, destination)
+                published.append(destination)
+                saved.append(str(destination))
+        except OSError:
+            for path in reversed(published):
+                path.unlink(missing_ok=True)
+            raise
+    return saved
 
 
 async def _relay_mornye_progress(
@@ -1550,7 +1595,7 @@ async def download_mornye(
                     for src in downloaded:
                         if not src.resolve().is_relative_to(attempt.resolve()):
                             raise ValueError("File esterno alla directory del tentativo")
-                        validated.append(await asyncio.to_thread(validate_atmos_file, src))
+                        validated.append(await asyncio.to_thread(_finalize_atmos_track, src))
                         reporter.log(f"{provider}: {src.name} — E-AC-3 JOC verificato")
                     downloaded = validated
                     break
@@ -1601,16 +1646,15 @@ async def download_mornye(
         target_dir = destination / "Artists" / artist_dir / album_dir
         target_dir.mkdir(parents=True, exist_ok=True)
 
-        for src in downloaded:
-            if fmt != "atmos":
+        if fmt == "atmos":
+            saved_files = _publish_atmos_files(downloaded, target_dir)
+        else:
+            for src in downloaded:
                 _clean_audio_file_lyrics(src)
-            extension = ".m4a" if fmt == "atmos" else src.suffix.lower()
-            clean_name = _safe_filename(src.stem, "Track") + extension
-            dest_file = _unique_destination(target_dir, clean_name, reserve_lrc=fmt == "atmos")
-            shutil.move(str(src), str(dest_file))
-            saved_files.append(str(dest_file))
-            if fmt == "atmos" and src.with_suffix(".lrc").is_file():
-                shutil.move(str(src.with_suffix(".lrc")), str(dest_file.with_suffix(".lrc")))
+                clean_name = _safe_filename(src.stem, "Track") + src.suffix.lower()
+                dest_file = _unique_destination(target_dir, clean_name)
+                shutil.move(str(src), str(dest_file))
+                saved_files.append(str(dest_file))
 
         remaining_lyrics = sorted(tmp_path.rglob("*.lrc")) if fmt == "flac" else []
         for lrc_path in remaining_lyrics:

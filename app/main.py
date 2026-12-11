@@ -1058,6 +1058,9 @@ class JobReporter:
 
     def begin_mornye_attempt(self) -> None:
         self.job.pop("manual_verification_requested", None)
+        self.job.pop("verification_request_id", None)
+        self.job.pop("verification_status", None)
+        self.job.pop("browser_error", None)
         self.job.pop("verification_backoff", None)
         self.job.pop("browser_viewer_reason", None)
         if _mornye_browser_job is self.job and not _access_state["running"]:
@@ -1242,17 +1245,36 @@ class _CloudflareLogHandler(logging.Handler):
         if job is not None:
             if "error in cloudflare bypass" in msg or "turnstile automatico fallito" in msg:
                 job["browser_error"] = _MORNYE_BROWSER_ERROR
+                if not job.get("manual_verification_requested"):
+                    job["verification_status"] = "failed"
             elif "verification paused" in msg:
                 job.pop("manual_verification_requested", None)
                 match = re.match(r"\[signed_session:([^\]]+)\] verification paused", msg)
                 job["verification_backoff"] = match[1] if match else None
+                job["verification_status"] = "backoff"
                 job.setdefault("browser_error", _MORNYE_VERIFICATION_BACKOFF)
             elif (
                 record.name == "mornye.core.signed_session_mobile"
                 and msg.startswith("[signed_session] verification required: https://")
             ):
                 job.pop("verification_backoff", None)
+                if not job.get("manual_verification_requested"):
+                    job["verification_request_id"] = uuid.uuid4().hex
                 job["manual_verification_requested"] = True
+                job["verification_status"] = "manual"
+            elif msg.startswith("[solver] chromium launch options prepared") and not job.get("manual_verification_requested"):
+                job["verification_status"] = "automatic"
+                job.pop("browser_error", None)
+            elif (
+                record.name == "mornye.core.signed_session_mobile"
+                and msg.startswith("[signed_session:")
+                and any(marker in msg for marker in ("] ticket requested by the extension", "] fetching audio"))
+                and job.get("verification_status") in ("manual", "automatic")
+            ):
+                job["verification_status"] = "complete"
+                job.pop("manual_verification_requested", None)
+                job.pop("browser_error", None)
+                job.pop("browser_viewer_reason", None)
 
 
 _cloudflare_log_handler = _CloudflareLogHandler()
@@ -1510,6 +1532,24 @@ async def _run_access_prepare() -> None:
             _mark_profile_cleanly_exited()
 
 
+def _browser_status() -> dict[str, Any]:
+    job = _mornye_browser_job
+    mornye_verification = job is not None and not _access_state["running"]
+    request_id = (
+        job.get("verification_request_id")
+        if mornye_verification and job.get("manual_verification_requested") else None
+    )
+    return {
+        "vnc_ready": _access_state["vnc_ready"],
+        "cloudflare_required": bool(
+            _access_state["cloudflare_required"] and (not mornye_verification or request_id)
+        ),
+        "verification_request_id": request_id,
+        "browser_snapshot": time.monotonic_ns() // 1000,
+        "remote_browser_url": _access_state.get("remote_browser_url", REMOTE_BROWSER_URL),
+    }
+
+
 async def _build_session_status() -> dict[str, Any]:
     """Verify lucidadl session/cookie files in LUCIDADL_HOME and return live prepare state."""
     lucidadl_home = Path(os.environ.get("LUCIDADL_HOME", "/data/lucidadl"))
@@ -1532,10 +1572,7 @@ async def _build_session_status() -> dict[str, Any]:
         "valid": ready,
         "session_exists": session_exists,
         "running": _access_state["running"],
-        "vnc_ready": _access_state["vnc_ready"],
-        "cloudflare_required": bool(_access_state.get("cloudflare_required")),
-        "browser_snapshot": time.monotonic_ns() // 1000,
-        "remote_browser_url": _access_state.get("remote_browser_url", REMOTE_BROWSER_URL),
+        **_browser_status(),
         "status": _access_state["status"],
         "message": _access_state["message"],
         "lucidadl_home": str(lucidadl_home),
@@ -2740,12 +2777,7 @@ async def get_job(job_id: str) -> dict[str, Any]:
     job = _jobs.get(job_id)
     if not job:
         raise HTTPException(status_code=404, detail="Download non trovato.")
-    payload = dict(job)
-    payload["cloudflare_required"] = bool(_access_state.get("cloudflare_required"))
-    payload["vnc_ready"] = bool(_access_state["vnc_ready"])
-    payload["browser_snapshot"] = time.monotonic_ns() // 1000
-    payload["remote_browser_url"] = _access_state.get("remote_browser_url", REMOTE_BROWSER_URL)
-    return payload
+    return {**job, **_browser_status()}
 
 
 @app.get("/api/recent")

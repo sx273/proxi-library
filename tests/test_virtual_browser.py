@@ -215,7 +215,9 @@ def test_manual_verification_alert_requires_window_and_rfb(
         "[signed_session] Verification required: https://example.test/verify?token=private", (), None,
     )
     main._cloudflare_log_handler.emit(record)
-    assert job == {"manual_verification_requested": True}
+    assert job["manual_verification_requested"] is True
+    assert job["verification_request_id"]
+    assert "private" not in repr(job)
 
     async def after_tick(_seconds):
         assert state["vnc_ready"] is available

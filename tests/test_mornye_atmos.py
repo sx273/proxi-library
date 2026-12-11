@@ -135,7 +135,7 @@ def _stub_postprocess_and_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -
     monkeypatch.setattr(ms.asyncio, "to_thread", inline)
     monkeypatch.setattr(ms.logger, "propagate", True)
     monkeypatch.setattr(ms, "_clean_audio_file_lyrics", lambda _p: None)
-    monkeypatch.setattr(ms, "validate_atmos_file", lambda p: p)
+    monkeypatch.setattr(ms, "_finalize_atmos_track", lambda p: p)
     async def resolve(*args, **kwargs):
         return ""
     monkeypatch.setattr(ms, "_resolve_apple_music_url", resolve)
@@ -368,7 +368,7 @@ def test_invalid_amazon_audio_never_published(monkeypatch, tmp_path):
             raise ValueError("AC-4 rilevato")
         return src
 
-    monkeypatch.setattr(ms, "validate_atmos_file", validate)
+    monkeypatch.setattr(ms, "_finalize_atmos_track", validate)
     reporter = _DummyReporter()
     saved = asyncio.run(ms.download_mornye(_sample_candidate(), [1], tmp_path, "atmos", reporter))
     assert [call["services"] for call in calls] == [["ext:amazon"], ["ext:apple-music"]]
@@ -394,3 +394,33 @@ def test_shared_verification_backoff_skips_only_matching_gateway(monkeypatch, tm
     assert saved
     assert [call["services"] for call in calls] == [["ext:amazon"], ["ext:tidal-web"]]
     assert any("ext:apple-music: sospensione" in line for line in reporter.logs)
+
+
+def test_enhanced_lyrics_keep_spacing_metadata_and_crlf(tmp_path):
+    start = "[ar:Nome  artista]\r\n[00:10.99]<00:10.99>Prima  <00:11.39>parola! <00:12.89>\r\n"
+    end = "[00:20.01]Riga  normale\r\nTesto libero <00:11.00>\r\n"
+    path = tmp_path / "track.lrc"
+    path.write_bytes((start + end).encode())
+    ms._clean_lrc_file(path)
+    assert path.read_bytes().decode() == "[ar:Nome  artista]\r\n[00:10.99]Prima  parola! \r\n" + end
+
+
+def test_atmos_publication_rolls_back_if_later_track_fails(monkeypatch, tmp_path):
+    source, library = tmp_path / "source", tmp_path / "library"
+    source.mkdir()
+    library.mkdir()
+    paths = [source / "01.m4a", source / "02.m4a"]
+    for path in paths:
+        path.write_bytes(b"audio")
+        path.with_suffix(".lrc").write_text("[00:10.99]<00:10.99>Parola")
+    replace = ms.os.replace
+
+    def fail_second(src, dest):
+        if dest.name == "02.m4a":
+            raise OSError("filesystem failure")
+        replace(src, dest)
+
+    monkeypatch.setattr(ms.os, "replace", fail_second)
+    with pytest.raises(OSError, match="filesystem failure"):
+        ms._publish_atmos_files(paths, library)
+    assert not list(library.iterdir())
