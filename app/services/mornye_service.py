@@ -1107,30 +1107,60 @@ def _is_apple_music_source(url_or_id: str) -> bool:
     return "music.apple.com" in lowered or lowered.startswith("apple-music:")
 
 
+def _extract_numeric_apple_id(raw_id: Any) -> str:
+    """Extract a bare numeric Apple Music catalog ID from an id string."""
+    val = str(raw_id or "").strip()
+    if ":" in val:
+        val = val.split(":")[-1].strip()
+    if val.lower().startswith("apple_"):
+        val = val[6:].strip()
+    return val if val.isdigit() else ""
+
+
 def _pick_apple_music_url(
     candidates: list[Any],
     title: str,
     artist: str,
     kind: str,
 ) -> str:
-    """Select the best matching Apple Music URL from search candidates."""
+    """Select the best matching Apple Music URL from search/availability candidates."""
     target_title = title.casefold().strip()
     target_artist = artist.casefold().strip()
     fallback_url = ""
+    seg = "album" if kind == "album" else "song"
 
     for cand in candidates:
-        norm = _normalize_item(cand, kind) if not (isinstance(cand, dict) and "source_ext" in cand) else cand
-        cand_url = str(
-            norm.get("album_url" if kind == "album" else "external_url")
-            or norm.get("url")
-            or norm.get("external_url")
-            or ""
-        ).strip()
-        if not cand_url:
-            raw_id = str(norm.get("id") or "").split(":")[-1].strip()
-            if raw_id.isdigit():
-                seg = "album" if kind == "album" else "song"
-                cand_url = f"https://music.apple.com/us/{seg}/{raw_id}"
+        if isinstance(cand, dict):
+            raw_ext_url = _extract_url_value(
+                cand.get("external_urls")
+                or cand.get("external_url")
+                or cand.get("album_url" if kind == "album" else "url")
+                or cand.get("url")
+            )
+            if _is_apple_music_source(raw_ext_url):
+                cand_url = raw_ext_url
+            else:
+                cand_url = ""
+            if not cand_url:
+                raw_id = _extract_numeric_apple_id(
+                    cand.get("album_id" if kind == "album" else "track_id")
+                    or cand.get("id")
+                )
+                if raw_id:
+                    cand_url = f"https://music.apple.com/us/{seg}/{raw_id}"
+            norm = _normalize_item(cand, kind) if "source_ext" not in cand else cand
+        else:
+            norm = _normalize_item(cand, kind)
+            cand_url = str(
+                norm.get("album_url" if kind == "album" else "external_url")
+                or norm.get("url")
+                or norm.get("external_url")
+                or ""
+            ).strip()
+            if not _is_apple_music_source(cand_url):
+                raw_id = _extract_numeric_apple_id(norm.get("id"))
+                cand_url = f"https://music.apple.com/us/{seg}/{raw_id}" if raw_id else ""
+
         if not cand_url:
             continue
         if not fallback_url:
@@ -1144,18 +1174,80 @@ def _pick_apple_music_url(
     return fallback_url
 
 
-def _search_apple_music_extension_sync(query: str, kind: str) -> list[Any]:
-    """Query ext:apple-music customSearch synchronously for a track or album."""
+def _search_apple_music_extension_sync(
+    query: str,
+    kind: str,
+    *,
+    title: str = "",
+    artist: str = "",
+    isrc: str = "",
+) -> list[Any]:
+    """Query ext:apple-music synchronously using signed_requests=True (checkAvailability / searchTracks / customSearch)."""
     from mornye.extensions.provider import JSExtensionProvider
 
-    provider = JSExtensionProvider("apple-music", timeout_s=8, signed_requests=False)
+    provider = JSExtensionProvider("apple-music", timeout_s=15, signed_requests=True)
     try:
-        filt = "albums" if kind == "album" else "songs"
-        res = provider._call("customSearch", query, {"filter": filt, "limit": 5})
-        if isinstance(res, dict):
-            return list(res.get("albums" if kind == "album" else "tracks") or res.get("items") or [])
-        if isinstance(res, list):
-            return res
+        if kind == "track" and (isrc or title):
+            with contextlib.suppress(Exception):
+                avail = provider.check_availability(
+                    isrc=isrc,
+                    track_name=title or query,
+                    artist_name=artist,
+                    options={
+                        "quality": "DOLBY_ATMOS",
+                        "requestedQuality": "DOLBY_ATMOS",
+                        "allowFallback": False,
+                    },
+                )
+                if isinstance(avail, dict) and avail.get("available"):
+                    ext_url = _extract_url_value(
+                        avail.get("external_urls")
+                        or avail.get("external_url")
+                        or avail.get("url")
+                    )
+                    track_id = _extract_numeric_apple_id(
+                        avail.get("track_id") or avail.get("id")
+                    )
+                    if _is_apple_music_source(ext_url) or track_id:
+                        return [
+                            {
+                                "id": track_id or avail.get("track_id") or avail.get("id") or "",
+                                "track_id": track_id,
+                                "title": title or query,
+                                "artist": artist,
+                                "external_url": ext_url
+                                if _is_apple_music_source(ext_url)
+                                else f"https://music.apple.com/us/song/{track_id}",
+                            }
+                        ]
+
+        if kind == "track":
+            with contextlib.suppress(Exception):
+                res = provider._call("searchTracks", query, 5)
+                items = (
+                    list(res.get("tracks") or res.get("items") or [])
+                    if isinstance(res, dict)
+                    else (list(res) if isinstance(res, list) else [])
+                )
+                if items:
+                    return items
+
+        filters = ("albums",) if kind == "album" else ("tracks", "songs")
+        for filt in filters:
+            with contextlib.suppress(Exception):
+                res = provider._call("customSearch", query, {"filter": filt, "limit": 5})
+                if isinstance(res, dict):
+                    items = list(
+                        res.get("albums" if kind == "album" else "tracks")
+                        or res.get("items")
+                        or []
+                    )
+                elif isinstance(res, list):
+                    items = res
+                else:
+                    items = []
+                if items:
+                    return items
         return []
     finally:
         with contextlib.suppress(Exception):
@@ -1167,13 +1259,32 @@ async def _resolve_apple_music_url(
     artist: str,
     kind: str,
     album: str = "",
+    isrc: str = "",
 ) -> str:
-    """Resolve an Apple Music URL by title + artist so ext:apple-music is prioritized for Atmos."""
+    """Resolve an Apple Music URL via ext:apple-music (signed_requests=True) or Apple Music metadata."""
     query = " ".join(part for part in (title, artist) if part).strip()
     if not query and album:
         query = " ".join(part for part in (album, artist) if part).strip()
-    if not query:
+    if not query and not isrc:
         return ""
+
+    try:
+        items = await asyncio.wait_for(
+            asyncio.to_thread(
+                _search_apple_music_extension_sync,
+                query,
+                kind,
+                title=title or album,
+                artist=artist,
+                isrc=isrc,
+            ),
+            timeout=18.0,
+        )
+        matched = _pick_apple_music_url(items, title or album, artist, kind)
+        if matched:
+            return matched
+    except Exception as exc:
+        logger.debug("Apple Music extension resolve skipped (%s): %s", query, exc)
 
     try:
         from mornye.api_mixins.search import search_metadata_async
@@ -1190,17 +1301,77 @@ async def _resolve_apple_music_url(
     except Exception as exc:
         logger.debug("Apple Music metadata resolve skipped (%s): %s", query, exc)
 
-    try:
-        items = await asyncio.wait_for(
-            asyncio.to_thread(_search_apple_music_extension_sync, query, kind),
-            timeout=10.0,
-        )
-        matched = _pick_apple_music_url(items, title or album, artist, kind)
-        if matched:
-            return matched
-    except Exception as exc:
-        logger.debug("Apple Music extension resolve skipped (%s): %s", query, exc)
     return ""
+
+
+async def _run_mornye_download_request(
+    *,
+    urls: list[str],
+    tmp_path: Path,
+    services: list[str],
+    quality: str,
+    allow_fallback: bool,
+    transcode_to: str | None,
+    selected_tracks: list[dict[str, Any]],
+    reporter: Any,
+    log_label: str,
+) -> tuple[Any, list[Path]]:
+    """Execute a single AsyncMornye.download_request attempt and collect produced audio files."""
+    from mornye import DownloadRequest
+
+    client = await _open_mornye(
+        output_dir=str(tmp_path),
+        services=services,
+        quality=quality,
+        allow_fallback=allow_fallback,
+        transcode_to=transcode_to,
+        use_track_numbers=True,
+        use_album_track_numbers=True,
+        filename_format="{title}",
+        dolby_to_ac3=False,
+    )
+
+    stop_progress = asyncio.Event()
+    progress_task = asyncio.create_task(
+        _relay_mornye_progress(reporter, selected_tracks, stop_progress)
+    )
+    report = None
+    try:
+        async with client:
+            reporter.log(log_label)
+            for tr in selected_tracks:
+                reporter.status(str(tr["number"]), "Download in corso...")
+            req = DownloadRequest(
+                sources=urls,
+                config=client.application_config(),
+            )
+            report = await client.download_request(req)
+    finally:
+        stop_progress.set()
+        with contextlib.suppress(Exception):
+            await progress_task
+
+    if report is not None:
+        for skipped in report.skipped:
+            reporter.log(
+                f"Saltata ({skipped.provider or 'mornye'}): {skipped.reason or 'già presente'}"
+            )
+        for failure in report.failed:
+            reporter.log(
+                f"Errore ({failure.provider or 'mornye'}): {failure.reason or 'download non riuscito'}"
+            )
+
+    downloaded = _collect_audio_files(tmp_path)
+    if report is not None:
+        seen_paths = {p.resolve() for p in downloaded}
+        for res in report.succeeded:
+            if res.file_path:
+                p = Path(res.file_path)
+                if p.is_file() and p.resolve() not in seen_paths:
+                    downloaded.append(p)
+                    seen_paths.add(p.resolve())
+
+    return report, downloaded
 
 
 async def download_mornye(
@@ -1218,12 +1389,10 @@ async def download_mornye(
     fmt = "atmos" if audio_format == "atmos" else "flac"
 
     if fmt == "atmos":
-        services = ATMOS_SERVICES
         quality = "DOLBY_ATMOS"
         allow_fallback = False
         transcode_to = None
     else:
-        services = FLAC_SERVICES
         quality = "HI_RES_LOSSLESS"
         allow_fallback = True
         transcode_to = "flac"
@@ -1248,22 +1417,29 @@ async def download_mornye(
         and len(selected_tracks) == len(preview["tracks"])
         and bool(album_url)
     )
+    original_urls: list[str] = []
+    urls: list[str] = []
+
     if download_all_album:
+        original_urls = [album_url]
         if fmt == "atmos" and not _is_apple_music_source(album_url):
             am_album_url = await _resolve_apple_music_url(
                 str(preview.get("album") or preview.get("title") or item.get("title") or "").strip(),
                 str(preview.get("artist") or item.get("artist") or "").strip(),
                 "album",
+                isrc=str(item.get("isrc") or "").strip(),
             )
             if am_album_url:
                 reporter.log(f"Priorità Dolby Atmos: risolto album su Apple Music ({am_album_url})")
                 urls = [am_album_url]
             else:
+                reporter.log(
+                    "Apple Music (ext:apple-music): URL album non risolto, uso sorgente originale"
+                )
                 urls = [album_url]
         else:
             urls = [album_url]
     else:
-        urls = []
         for tr in selected_tracks:
             tr_url = str(
                 tr.get("external_url")
@@ -1272,18 +1448,26 @@ async def download_mornye(
                 or item.get("url")
                 or ""
             ).strip()
+            if tr_url:
+                original_urls.append(tr_url)
             if fmt == "atmos" and not _is_apple_music_source(tr_url):
                 tr_title = str(tr.get("title") or "").strip()
                 tr_artist = str(tr.get("artist") or preview.get("artist") or item.get("artist") or "").strip()
+                tr_isrc = str(tr.get("isrc") or item.get("isrc") or "").strip()
                 am_tr_url = await _resolve_apple_music_url(
                     tr_title,
                     tr_artist,
                     "track",
                     album=str(preview.get("album") or "").strip(),
+                    isrc=tr_isrc,
                 )
                 if am_tr_url:
-                    reporter.log(f"Priorità Dolby Atmos: risolta traccia su Apple Music ({tr_title})")
+                    reporter.log(f"Priorità Dolby Atmos: risolta traccia su Apple Music ({tr_title} -> {am_tr_url})")
                     tr_url = am_tr_url
+                else:
+                    reporter.log(
+                        f"Apple Music (ext:apple-music): URL traccia non risolto ({tr_title}), uso sorgente originale"
+                    )
             if tr_url:
                 urls.append(tr_url)
 
@@ -1295,76 +1479,82 @@ async def download_mornye(
     saved_files: list[str] = []
     with tempfile.TemporaryDirectory(prefix="mornye_") as tmp_dir:
         tmp_path = Path(tmp_dir)
-        from mornye import DownloadRequest
-
-        client = await _open_mornye(
-            output_dir=str(tmp_path),
-            services=services,
-            quality=quality,
-            allow_fallback=allow_fallback,
-            transcode_to=transcode_to,
-            use_track_numbers=True,
-            use_album_track_numbers=True,
-            filename_format="{title}",
-            dolby_to_ac3=False,
-        )
-
-        stop_progress = asyncio.Event()
-        progress_task = asyncio.create_task(
-            _relay_mornye_progress(reporter, selected_tracks, stop_progress)
-        )
-        report = None
-        try:
-            async with client:
+        if fmt == "atmos":
+            report, downloaded = await _run_mornye_download_request(
+                urls=urls,
+                tmp_path=tmp_path,
+                services=["ext:apple-music"],
+                quality=quality,
+                allow_fallback=allow_fallback,
+                transcode_to=transcode_to,
+                selected_tracks=selected_tracks,
+                reporter=reporter,
+                log_label=f"Avvio download Mornye (Dolby Atmos - ext:apple-music): {preview['title']}",
+            )
+            if not downloaded:
+                apple_reasons = (
+                    "; ".join(
+                        f"{f.provider}: {f.reason}"
+                        for f in (report.failed if report is not None else [])
+                        if f.reason
+                    )
+                    or "nessun file prodotto da ext:apple-music"
+                )
                 reporter.log(
-                    f"Avvio download Mornye ({'Dolby Atmos' if fmt == 'atmos' else 'FLAC'}): {preview['title']}"
+                    f"ext:apple-music non disponibile ({apple_reasons}); fallback su ext:tidal-web..."
+                )
+                fallback_urls = original_urls or urls
+                fallback_report, downloaded = await _run_mornye_download_request(
+                    urls=fallback_urls,
+                    tmp_path=tmp_path,
+                    services=["ext:tidal-web"],
+                    quality=quality,
+                    allow_fallback=allow_fallback,
+                    transcode_to=transcode_to,
+                    selected_tracks=selected_tracks,
+                    reporter=reporter,
+                    log_label=f"Fallback download Mornye (Dolby Atmos - ext:tidal-web): {preview['title']}",
+                )
+                if not downloaded:
+                    tidal_reasons = (
+                        "; ".join(
+                            f"{f.provider}: {f.reason}"
+                            for f in (fallback_report.failed if fallback_report is not None else [])
+                            if f.reason
+                        )
+                        or "nessun file prodotto da ext:tidal-web"
+                    )
+                    failure_reasons = (
+                        f"Dolby Atmos non disponibile (ext:apple-music: {apple_reasons}; "
+                        f"ext:tidal-web: {tidal_reasons})"
+                    )
+                    for tr in selected_tracks:
+                        reporter.finish(str(tr["number"]), False, failure_reasons)
+                    raise RuntimeError(failure_reasons)
+        else:
+            report, downloaded = await _run_mornye_download_request(
+                urls=urls,
+                tmp_path=tmp_path,
+                services=FLAC_SERVICES,
+                quality=quality,
+                allow_fallback=allow_fallback,
+                transcode_to=transcode_to,
+                selected_tracks=selected_tracks,
+                reporter=reporter,
+                log_label=f"Avvio download Mornye (FLAC): {preview['title']}",
+            )
+            if not downloaded:
+                failure_reasons = (
+                    "; ".join(
+                        f"{f.provider}: {f.reason}"
+                        for f in (report.failed if report is not None else [])
+                        if f.reason
+                    )
+                    or "Mornye non ha prodotto alcun file audio."
                 )
                 for tr in selected_tracks:
-                    reporter.status(str(tr["number"]), "Download in corso...")
-                req = DownloadRequest(
-                    sources=urls,
-                    config=client.application_config(),
-                )
-                report = await client.download_request(req)
-        finally:
-            stop_progress.set()
-            with contextlib.suppress(Exception):
-                await progress_task
-
-        if report is not None:
-            for skipped in report.skipped:
-                reporter.log(
-                    f"Saltata ({skipped.provider or 'mornye'}): {skipped.reason or 'già presente'}"
-                )
-            for failure in report.failed:
-                reporter.log(
-                    f"Errore ({failure.provider or 'mornye'}): {failure.reason or 'download non riuscito'}"
-                )
-
-        downloaded = _collect_audio_files(tmp_path)
-        if report is not None:
-            seen_paths = {p.resolve() for p in downloaded}
-            for res in report.succeeded:
-                if res.file_path:
-                    p = Path(res.file_path)
-                    if p.is_file() and p.resolve() not in seen_paths:
-                        downloaded.append(p)
-                        seen_paths.add(p.resolve())
-
-        if not downloaded:
-            failure_reasons = (
-                "; ".join(
-                    f"{f.provider}: {f.reason}"
-                    for f in (report.failed if report is not None else [])
-                    if f.reason
-                )
-                or "Mornye non ha prodotto alcun file audio."
-            )
-            if fmt == "atmos":
-                failure_reasons = f"Dolby Atmos non disponibile ({failure_reasons})"
-            for tr in selected_tracks:
-                reporter.finish(str(tr["number"]), False, failure_reasons)
-            raise RuntimeError(failure_reasons)
+                    reporter.finish(str(tr["number"]), False, failure_reasons)
+                raise RuntimeError(failure_reasons)
 
         artist_dir = _safe_filename(preview.get("artist") or "Unknown Artist", "Unknown Artist")
         album_dir = _safe_filename(
