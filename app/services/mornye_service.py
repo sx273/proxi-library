@@ -9,10 +9,11 @@ import logging
 import os
 import re
 import shutil
-import subprocess
 import tempfile
 from pathlib import Path
 from typing import Any
+
+from app.services.atmos_validation import validate_atmos_file
 
 MORNYE_REGISTRY_URL = (
     "https://raw.githubusercontent.com/mornyeapp/Mornye-Extension/main/registry-unified.json"
@@ -33,7 +34,7 @@ SEARCH_SERVICES = [
     "ext:tidal-web",
     "ext:amazon",
 ]
-ATMOS_SERVICES = ["ext:apple-music", "ext:tidal-web"]
+ATMOS_SERVICES = ["ext:amazon", "ext:apple-music", "ext:tidal-web"]
 FLAC_SERVICES = ["ext:qobuz-web", "ext:apple-music", "ext:deezer", "ext:tidal-web"]
 AUDIO_EXTENSIONS = {
     ".flac",
@@ -45,6 +46,7 @@ AUDIO_EXTENSIONS = {
     ".ogg",
     ".wav",
     ".ec3",
+    ".eac3",
     ".eac3",
     ".ac4",
     ".ac3",
@@ -191,7 +193,7 @@ def _has_atmos_marker(obj: Any) -> bool:
         return False
     if isinstance(obj, str):
         upper = obj.upper()
-        return "ATMOS" in upper or "EC3" in upper or "EAC3" in upper or "AC4" in upper or "AC-4" in upper
+        return "ATMOS" in upper or "JOC" in upper
     if isinstance(obj, (list, tuple, set)):
         return any(_has_atmos_marker(item) for item in obj)
     if isinstance(obj, dict):
@@ -704,7 +706,8 @@ async def _probe_atmos_availability(item: dict[str, Any], kind: str) -> bool:
         except Exception:
             return False
 
-    for ext_id in ("apple-music", "tidal-web"):
+    for service in ATMOS_SERVICES:
+        ext_id = service.removeprefix("ext:")
         if await _probe_ext(ext_id, title, artist, isrc, kind, album):
             return True
 
@@ -720,7 +723,8 @@ async def _probe_atmos_availability(item: dict[str, Any], kind: str) -> bool:
             tr_isrc = str(tr.get("isrc") or "").strip()
             if not tr_title and not tr_isrc:
                 continue
-            for ext_id in ("apple-music", "tidal-web"):
+            for service in ATMOS_SERVICES:
+                ext_id = service.removeprefix("ext:")
                 if await _probe_ext(
                     ext_id,
                     tr_title,
@@ -929,65 +933,6 @@ def _clean_lrc_file(path: Path) -> None:
             path.write_text(cleaned, encoding="utf-8")
 
 
-def _postprocess_atmos_mp4(src: Path) -> Path:
-    """Validate Atmos MP4 audio codec with ffprobe and remux compatible streams to .m4a."""
-    probe = subprocess.run(
-        [
-            "ffprobe",
-            "-v",
-            "error",
-            "-select_streams",
-            "a:0",
-            "-show_entries",
-            "stream=codec_name",
-            "-of",
-            "default=noprint_wrappers=1:nokey=1",
-            str(src),
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if probe.returncode != 0:
-        raise RuntimeError(
-            f"ffprobe fallito su {src.name}: {probe.stderr.strip() or 'errore sconosciuto'}"
-        )
-
-    codec = probe.stdout.strip().lower()
-    if codec == "ac4":
-        src.unlink(missing_ok=True)
-        raise RuntimeError(
-            f"Il file {src.name} usa il codec AC-4, non compatibile con iOS/Navidrome."
-        )
-
-    out_path = src.with_suffix(".m4a")
-    remux = subprocess.run(
-        [
-            "ffmpeg",
-            "-y",
-            "-i",
-            str(src),
-            "-map",
-            "0",
-            "-c",
-            "copy",
-            "-movflags",
-            "+faststart",
-            str(out_path),
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if remux.returncode != 0 or not out_path.is_file():
-        raise RuntimeError(
-            f"Conversione .mp4 -> .m4a fallita per {src.name}: {remux.stderr.strip() or 'errore ffmpeg'}"
-        )
-
-    src.unlink(missing_ok=True)
-    return out_path
-
-
 def _clean_audio_file_lyrics(path: Path) -> None:
     """Strip inline word-level timestamps from embedded lyrics tags via mutagen."""
     try:
@@ -1073,15 +1018,12 @@ def _collect_audio_files(root: Path) -> list[Path]:
     )
 
 
-def _unique_destination(target_dir: Path, filename: str) -> Path:
-    """Return a clean non-colliding file path inside target_dir."""
+def _unique_destination(target_dir: Path, filename: str, *, reserve_lrc: bool = False) -> Path:
+    """Choose one free stem for the audio and its optional lyrics sidecar."""
     dest = target_dir / filename
-    if not dest.exists():
-        return dest
-    stem = dest.stem
-    suffix = dest.suffix
+    stem, suffix = dest.stem, dest.suffix
     counter = 1
-    while dest.exists():
+    while dest.exists() or (reserve_lrc and dest.with_suffix(".lrc").exists()):
         dest = target_dir / f"{stem} ({counter}){suffix}"
         counter += 1
     return dest
@@ -1450,11 +1392,22 @@ async def _run_mornye_download_request(
             reporter.log(log_label)
             for tr in selected_tracks:
                 reporter.status(str(tr["number"]), "Download in corso...")
-            req = DownloadRequest(
-                sources=urls,
-                config=client.application_config(),
-            )
-            report = await client.download_request(req)
+            if services == ["ext:amazon"] and quality == "DOLBY_ATMOS":
+                from mornye import DownloadOptions, MornyeConfig
+                from mornye.application import DownloadService
+
+                options = DownloadOptions(
+                    output_dir=str(tmp_path), services=services, quality=quality,
+                    extension_quality={"amazon": "eac3"}, allow_fallback=False,
+                    fallback_services=False, dolby_to_ac3=False, transcode_to=None,
+                    filename_format="{title}", use_track_numbers=True,
+                    use_album_track_numbers=True, create_playlist_subfolders=False,
+                )
+                req = DownloadRequest(sources=urls, config=MornyeConfig.from_legacy_options(options))
+                report = await DownloadService.from_legacy_options(options).download(req)
+            else:
+                req = DownloadRequest(sources=urls, config=client.application_config())
+                report = await client.download_request(req)
     finally:
         stop_progress.set()
         with contextlib.suppress(Exception):
@@ -1525,59 +1478,16 @@ async def download_mornye(
         and len(selected_tracks) == len(preview["tracks"])
         and bool(album_url)
     )
-    original_urls: list[str] = []
-    urls: list[str] = []
-
     if download_all_album:
-        original_urls = [album_url]
-        if fmt == "atmos" and not _is_apple_music_source(album_url):
-            am_album_url = await _resolve_apple_music_url(
-                str(preview.get("album") or preview.get("title") or item.get("title") or "").strip(),
-                str(preview.get("artist") or item.get("artist") or "").strip(),
-                "album",
-                isrc=str(item.get("isrc") or "").strip(),
-            )
-            if am_album_url:
-                reporter.log(f"Priorità Dolby Atmos: risolto album su Apple Music ({am_album_url})")
-                urls = [am_album_url]
-            else:
-                reporter.log(
-                    "Apple Music (ext:apple-music): URL album non risolto, uso sorgente originale"
-                )
-                urls = [album_url]
-        else:
-            urls = [album_url]
+        urls = [album_url]
     else:
-        for tr in selected_tracks:
-            tr_url = str(
-                tr.get("external_url")
-                or tr.get("url")
-                or item.get("external_url")
-                or item.get("url")
-                or ""
-            ).strip()
-            if tr_url:
-                original_urls.append(tr_url)
-            if fmt == "atmos" and not _is_apple_music_source(tr_url):
-                tr_title = str(tr.get("title") or "").strip()
-                tr_artist = str(tr.get("artist") or preview.get("artist") or item.get("artist") or "").strip()
-                tr_isrc = str(tr.get("isrc") or item.get("isrc") or "").strip()
-                am_tr_url = await _resolve_apple_music_url(
-                    tr_title,
-                    tr_artist,
-                    "track",
-                    album=str(preview.get("album") or "").strip(),
-                    isrc=tr_isrc,
-                )
-                if am_tr_url:
-                    reporter.log(f"Priorità Dolby Atmos: risolta traccia su Apple Music ({tr_title} -> {am_tr_url})")
-                    tr_url = am_tr_url
-                else:
-                    reporter.log(
-                        f"Apple Music (ext:apple-music): URL traccia non risolto ({tr_title}), uso sorgente originale"
-                    )
-            if tr_url:
-                urls.append(tr_url)
+        urls = [
+            str(tr.get("external_url") or tr.get("url") or item.get("external_url") or item.get("url") or "").strip()
+            for tr in selected_tracks
+        ]
+        if fmt == "atmos" and (not all(urls) or len(set(urls)) != len(selected_tracks)):
+            raise RuntimeError("Servono URL distinti per tutte le tracce Atmos selezionate.")
+        urls = [url for url in urls if url]
 
     if not urls:
         for tr in selected_tracks:
@@ -1588,47 +1498,50 @@ async def download_mornye(
     with tempfile.TemporaryDirectory(prefix="mornye_") as tmp_dir:
         tmp_path = Path(tmp_dir)
         if fmt == "atmos":
-            report, downloaded = await _run_mornye_download_request(
-                urls=urls,
-                tmp_path=tmp_path,
-                services=["ext:apple-music"],
-                quality=quality,
-                allow_fallback=allow_fallback,
-                transcode_to=transcode_to,
-                selected_tracks=selected_tracks,
-                reporter=reporter,
-                log_label=f"Avvio download Mornye (Dolby Atmos - ext:apple-music): {preview['title']}",
-            )
-            if not downloaded:
-                apple_reasons = _format_mornye_failures(
-                    report, "nessun file prodotto da ext:apple-music"
-                )
-                reporter.log(
-                    f"ext:apple-music non disponibile ({apple_reasons}); fallback su ext:tidal-web..."
-                )
-                fallback_urls = original_urls or urls
-                fallback_report, downloaded = await _run_mornye_download_request(
-                    urls=fallback_urls,
-                    tmp_path=tmp_path,
-                    services=["ext:tidal-web"],
-                    quality=quality,
-                    allow_fallback=allow_fallback,
-                    transcode_to=transcode_to,
-                    selected_tracks=selected_tracks,
-                    reporter=reporter,
-                    log_label=f"Fallback download Mornye (Dolby Atmos - ext:tidal-web): {preview['title']}",
-                )
-                if not downloaded:
-                    tidal_reasons = _format_mornye_failures(
-                        fallback_report, "nessun file prodotto da ext:tidal-web"
+            failures = []
+            for index, provider in enumerate(ATMOS_SERVICES):
+                label = "eac3" if provider == "ext:amazon" else quality
+                attempt = tmp_path / provider.removeprefix("ext:")
+                attempt.mkdir()
+                try:
+                    sources = list(urls)
+                    if provider == "ext:apple-music":
+                        for i, url in enumerate(urls):
+                            if not _is_apple_music_source(url):
+                                meta = preview if download_all_album else selected_tracks[i]
+                                sources[i] = await _resolve_apple_music_url(
+                                    meta.get("title", ""), meta.get("artist") or preview.get("artist", ""),
+                                    "album" if download_all_album else "track",
+                                    album=preview.get("album", ""), isrc=meta.get("isrc", ""),
+                                ) or url
+                    report, downloaded = await _run_mornye_download_request(
+                        urls=sources, tmp_path=attempt, services=[provider], quality=quality,
+                        allow_fallback=False, transcode_to=None, selected_tracks=selected_tracks,
+                        reporter=reporter, log_label=f"{provider}: richiesta {label}",
                     )
-                    failure_reasons = (
-                        f"Dolby Atmos non disponibile (ext:apple-music: {apple_reasons}; "
-                        f"ext:tidal-web: {tidal_reasons})"
-                    )
-                    for tr in selected_tracks:
-                        reporter.finish(str(tr["number"]), False, failure_reasons)
-                    raise RuntimeError(failure_reasons)
+                    if report.failed or not report.succeeded:
+                        raise ValueError(_format_mornye_failures(report, "nessun download riuscito"))
+                    if len(downloaded) != len(selected_tracks):
+                        raise ValueError(f"{len(downloaded)} file per {len(selected_tracks)} tracce richieste")
+                    validated = []
+                    for src in downloaded:
+                        if not src.resolve().is_relative_to(attempt.resolve()):
+                            raise ValueError("File esterno alla directory del tentativo")
+                        validated.append(await asyncio.to_thread(validate_atmos_file, src))
+                        reporter.log(f"{provider}: {src.name} — E-AC-3 JOC verificato")
+                    downloaded = validated
+                    break
+                except Exception as exc:
+                    failures.append(f"{provider}: {exc}")
+                    reporter.log(f"{provider} ({label}): {exc}")
+                    if index + 1 < len(ATMOS_SERVICES):
+                        reporter.log(f"Fallback su {ATMOS_SERVICES[index + 1]}")
+            else:
+                failure_reasons = "Dolby Atmos non disponibile (" + "; ".join(failures) + ")"
+                for tr in selected_tracks:
+                    reporter.finish(str(tr["number"]), False, failure_reasons)
+                raise RuntimeError(failure_reasons)
+
         else:
             report, downloaded = await _run_mornye_download_request(
                 urls=urls,
@@ -1658,15 +1571,18 @@ async def download_mornye(
         target_dir.mkdir(parents=True, exist_ok=True)
 
         for src in downloaded:
-            if fmt == "atmos" and src.suffix.lower() == ".mp4":
-                src = _postprocess_atmos_mp4(src)
-            _clean_audio_file_lyrics(src)
-            clean_name = _safe_filename(src.stem, "Track") + src.suffix.lower()
-            dest_file = _unique_destination(target_dir, clean_name)
+            if fmt != "atmos":
+                _clean_audio_file_lyrics(src)
+            extension = ".m4a" if fmt == "atmos" else src.suffix.lower()
+            clean_name = _safe_filename(src.stem, "Track") + extension
+            dest_file = _unique_destination(target_dir, clean_name, reserve_lrc=fmt == "atmos")
             shutil.move(str(src), str(dest_file))
             saved_files.append(str(dest_file))
+            if fmt == "atmos" and src.with_suffix(".lrc").is_file():
+                shutil.move(str(src.with_suffix(".lrc")), str(dest_file.with_suffix(".lrc")))
 
-        for lrc_path in sorted(tmp_path.rglob("*.lrc")):
+        remaining_lyrics = sorted(tmp_path.rglob("*.lrc")) if fmt == "flac" else []
+        for lrc_path in remaining_lyrics:
             if not lrc_path.is_file():
                 continue
             _clean_lrc_file(lrc_path)
@@ -1679,4 +1595,6 @@ async def download_mornye(
             reporter.progress(key, 100, 100)
             reporter.finish(key, True, f"Completata: {tr['title']}")
 
+    if fmt == "atmos":
+        reporter.log(f"{provider} ({label}): {len(saved_files)} M4A, Dolby Atmos E-AC-3 JOC verificato")
     return saved_files

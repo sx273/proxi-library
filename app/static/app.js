@@ -1588,7 +1588,7 @@ async function pollJob(jobId) {
       }
       if (job.status === "complete") {
         await Promise.all([loadRecent(), loadStoreDiscover({ refresh: false }), loadAccessStatus()]);
-        showToast("Download completato.");
+        showToast(job.format === "atmos" ? job.logs?.at(-1) || "Download completato." : "Download completato.");
       } else {
         showToast([job.error || "Download non riuscito.", job.browser_error].filter(Boolean).join(" "));
         await loadAccessStatus();
@@ -1848,7 +1848,7 @@ function bindEvents() {
         if (confirmText) {
           confirmText.textContent =
             chosen === "atmos"
-              ? "Sei sicuro di voler scaricare in Dolby Atmos?"
+              ? "Scaricare in Dolby Atmos? Priorità Amazon E-AC-3, poi Apple Music e TIDAL. Saranno salvati solo file con JOC verificato."
               : "Sei sicuro di voler scaricare in FLAC?";
         }
         if (pickerStep) pickerStep.hidden = true;

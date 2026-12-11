@@ -65,8 +65,10 @@ def _install_fake_mornye(monkeypatch: pytest.MonkeyPatch, calls: list[dict], beh
                     "quality": self.kwargs["quality"],
                     "allow_fallback": self.kwargs["allow_fallback"],
                     "transcode_to": self.kwargs["transcode_to"],
-                    "sync_extensions": self.kwargs["sync_extensions"],
+                    "sync_extensions": self.kwargs.get("sync_extensions", False),
                     "sources": list(req.sources),
+                    "extension_quality": self.kwargs.get("extension_quality"),
+                    "dolby_to_ac3": self.kwargs["dolby_to_ac3"],
                 }
             )
             behavior = behaviors[idx]
@@ -84,6 +86,15 @@ def _install_fake_mornye(monkeypatch: pytest.MonkeyPatch, calls: list[dict], beh
             )
 
     fake_mornye = SimpleNamespace(AsyncMornye=FakeAsyncMornye, DownloadRequest=FakeDownloadRequest)
+    def from_options(options):
+        engine = FakeAsyncMornye(**vars(options))
+        return SimpleNamespace(download=engine.download_request)
+
+    fake_mornye.DownloadOptions = SimpleNamespace
+    fake_mornye.MornyeConfig = SimpleNamespace(from_legacy_options=lambda opts: vars(opts))
+    monkeypatch.setitem(sys.modules, "mornye.application", SimpleNamespace(
+        DownloadService=SimpleNamespace(from_legacy_options=from_options),
+    ))
     monkeypatch.setitem(sys.modules, "mornye", fake_mornye)
 
 
@@ -118,8 +129,16 @@ def _sample_candidate(url: str = "https://music.apple.com/us/song/123456") -> di
 @pytest.fixture(autouse=True)
 def _stub_postprocess_and_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setenv("MORNYE_DATA_DIR", str(tmp_path / "mornye_data"))
+    async def inline(callback, *args, **kwargs):
+        return callback(*args, **kwargs)
+
+    monkeypatch.setattr(ms.asyncio, "to_thread", inline)
+    monkeypatch.setattr(ms.logger, "propagate", True)
     monkeypatch.setattr(ms, "_clean_audio_file_lyrics", lambda _p: None)
-    monkeypatch.setattr(ms, "_postprocess_atmos_mp4", lambda p: p)
+    monkeypatch.setattr(ms, "validate_atmos_file", lambda p: p)
+    async def resolve(*args, **kwargs):
+        return ""
+    monkeypatch.setattr(ms, "_resolve_apple_music_url", resolve)
 
     async def _noop_relay(*_args, **_kwargs) -> None:
         return None
@@ -127,7 +146,7 @@ def _stub_postprocess_and_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -
     monkeypatch.setattr(ms, "_relay_mornye_progress", _noop_relay)
 
 
-def test_atmos_apple_success(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def test_atmos_amazon_eac3_success(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     calls: list[dict] = []
     _install_fake_mornye(monkeypatch, calls, [{"create_file": "01 Atmos Track.m4a"}])
     reporter = _DummyReporter()
@@ -138,7 +157,10 @@ def test_atmos_apple_success(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) ->
 
     assert len(saved) == 1
     assert len(calls) == 1
-    assert calls[0]["services"] == ["ext:apple-music"]
+    assert calls[0]["services"] == ["ext:amazon"]
+    assert calls[0]["extension_quality"] == {"amazon": "eac3"}
+    assert calls[0]["dolby_to_ac3"] is False
+    assert Path(saved[0]).read_bytes() == b"fake-audio-payload"
     assert calls[0]["quality"] == "DOLBY_ATMOS"
     assert calls[0]["allow_fallback"] is False
     assert calls[0]["transcode_to"] is None
@@ -152,6 +174,7 @@ def test_atmos_tidal_fallback_success(monkeypatch: pytest.MonkeyPatch, tmp_path:
         monkeypatch,
         calls,
         [
+            {},
             {
                 "failed": [
                     SimpleNamespace(
@@ -179,13 +202,14 @@ def test_atmos_tidal_fallback_success(monkeypatch: pytest.MonkeyPatch, tmp_path:
     )
 
     assert len(saved) == 1
-    assert len(calls) == 2
-    assert calls[0]["services"] == ["ext:apple-music"]
-    assert calls[1]["services"] == ["ext:tidal-web"]
+    assert len(calls) == 3
+    assert calls[0]["services"] == ["ext:amazon"]
+    assert calls[1]["services"] == ["ext:apple-music"]
+    assert calls[2]["services"] == ["ext:tidal-web"]
     assert calls[1]["quality"] == "DOLBY_ATMOS"
     assert calls[1]["allow_fallback"] is False
     assert calls[1]["transcode_to"] is None
-    assert any("fallback su ext:tidal-web" in line for line in reporter.logs)
+    assert any("Fallback su ext:tidal-web" in line for line in reporter.logs)
 
 
 def test_atmos_tidal_502_and_token_redaction(
@@ -196,6 +220,7 @@ def test_atmos_tidal_502_and_token_redaction(
         monkeypatch,
         calls,
         [
+            {},
             {
                 "failed": [
                     SimpleNamespace(
@@ -246,6 +271,7 @@ def test_atmos_both_providers_fail(monkeypatch: pytest.MonkeyPatch, tmp_path: Pa
         monkeypatch,
         calls,
         [
+            {},
             {"failed": [SimpleNamespace(provider="apple", reason="download_failed")]},
             {"failed": [SimpleNamespace(provider="tidal", reason="no_atmos_stream")]},
         ],
@@ -303,3 +329,49 @@ def test_install_extensions_sync_updates_stale_and_skips_current(
     assert "apple-music" not in installed_calls
     assert "tidal-web" not in installed_calls
     assert set(installed_calls) == {"utilities", "qobuz-web", "amazon", "deezer"}
+
+
+def test_album_rejects_partial_amazon_and_keeps_only_validated_sidecars(monkeypatch, tmp_path):
+    candidate = _sample_candidate()
+    candidate["kind"] = "album"
+    candidate["preview"]["tracks"].append(dict(candidate["preview"]["tracks"][0], number=2))
+    calls = []
+
+    async def download(**kwargs):
+        provider = kwargs["services"][0]
+        calls.append(provider)
+        root = kwargs["tmp_path"]
+        names = ["01.m4a"] if provider == "ext:amazon" else ["01.m4a", "02.mp4"]
+        files = [root / name for name in names]
+        for path in files:
+            path.write_bytes(provider.encode())
+            path.with_suffix(".lrc").write_text(provider)
+        return SimpleNamespace(failed=[], succeeded=[object()]), files
+
+    monkeypatch.setattr(ms, "_run_mornye_download_request", download)
+    saved = asyncio.run(ms.download_mornye(candidate, [1, 2], tmp_path, "atmos", _DummyReporter()))
+    assert calls == ["ext:amazon", "ext:apple-music"]
+    assert [Path(f).name for f in saved] == ["01.m4a", "02.m4a"]
+    for file in map(Path, saved):
+        assert file.read_bytes() == b"ext:apple-music"
+        assert file.with_suffix(".lrc").read_text() == "ext:apple-music"
+
+
+def test_invalid_amazon_audio_never_published(monkeypatch, tmp_path):
+    calls = []
+    _install_fake_mornye(monkeypatch, calls, [
+        {"create_file": "rejected.mp4"}, {"create_file": "verified.m4a"}
+    ])
+
+    def validate(src):
+        if src.name == "rejected.mp4":
+            raise ValueError("AC-4 rilevato")
+        return src
+
+    monkeypatch.setattr(ms, "validate_atmos_file", validate)
+    reporter = _DummyReporter()
+    saved = asyncio.run(ms.download_mornye(_sample_candidate(), [1], tmp_path, "atmos", reporter))
+    assert [call["services"] for call in calls] == [["ext:amazon"], ["ext:apple-music"]]
+    assert [Path(file).name for file in saved] == ["verified.m4a"]
+    assert any("AC-4 rilevato" in line for line in reporter.logs)
+    assert not list(tmp_path.rglob("rejected.*"))

@@ -7,7 +7,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 WORKDIR /app
 
 RUN apt-get update \
- && apt-get install -y --no-install-recommends xvfb xauth x11-utils x11vnc novnc libatomic1 ca-certificates nodejs ffmpeg \
+ && apt-get install -y --no-install-recommends xvfb xauth x11-utils x11vnc novnc libatomic1 ca-certificates nodejs ffmpeg mediainfo \
  && rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt ./requirements.txt
