@@ -327,32 +327,51 @@ def _normalize_item(raw: Any, kind: str) -> dict[str, Any]:
     }
 
 
-def _installed_extension_ids(em: Any) -> set[str]:
-    """Read installed extension IDs from ExtensionManager.list_installed()."""
+def _installed_extension_versions(em: Any) -> dict[str, str]:
+    """Read installed extension IDs and versions from ExtensionManager.list_installed()."""
     try:
         entries = em.list_installed()
     except Exception:
-        return set()
-    ids: set[str] = set()
+        return {}
+    versions: dict[str, str] = {}
     for entry in entries or []:
         if isinstance(entry, str):
-            ids.add(entry)
+            versions[entry] = ""
         else:
             ext_id = str(_extract_attr(entry, "name", "id", "slug", default="")).strip()
             if ext_id:
-                ids.add(ext_id)
-    return ids
+                versions[ext_id] = str(_extract_attr(entry, "version", default="")).strip()
+    return versions
+
+
+def _installed_extension_ids(em: Any) -> set[str]:
+    """Read installed extension IDs from ExtensionManager.list_installed()."""
+    return set(_installed_extension_versions(em))
 
 
 def _install_extensions_sync() -> dict[str, Any]:
-    """Verify and install required Mornye extensions from the unified registry."""
+    """Verify, update, and install required Mornye extensions from the unified registry."""
     configure_mornye_env()
     from mornye.extensions import ExtensionManager
 
     em = ExtensionManager(auto_install_downloads=False)
     installed = _installed_extension_ids(em)
     newly_installed: list[str] = []
+    updated: dict[str, str] = {}
     failed: dict[str, str] = {}
+
+    # Update already-installed extensions only when registry version/sha256 differs.
+    if installed and hasattr(em, "update_all"):
+        try:
+            update_status = em.update_all(registry_url=MORNYE_REGISTRY_URL) or {}
+            for ext_id, status in update_status.items():
+                status_str = str(status)
+                if status_str.startswith("updated"):
+                    updated[ext_id] = status_str
+                elif status_str.startswith("error:"):
+                    failed[ext_id] = status_str.removeprefix("error:").strip()
+        except Exception as exc:
+            failed["update_all"] = str(exc)
 
     for ext_id in REQUIRED_EXTENSIONS:
         if ext_id in installed:
@@ -363,16 +382,19 @@ def _install_extensions_sync() -> dict[str, Any]:
         except Exception as exc:
             failed[ext_id] = str(exc)
 
+    versions = _installed_extension_versions(em)
     return {
         "ok": len(failed) == 0,
         "installed": sorted(installed | set(newly_installed)),
+        "versions": versions,
         "newly_installed": newly_installed,
+        "updated": updated,
         "failed": failed,
     }
 
 
 async def ensure_extensions_installed() -> dict[str, Any]:
-    """Install missing Mornye extensions at startup without blocking FastAPI."""
+    """Install missing and update stale Mornye extensions at startup without blocking FastAPI."""
     configure_mornye_env()
     try:
         result = await asyncio.wait_for(
@@ -384,15 +406,25 @@ async def ensure_extensions_installed() -> dict[str, Any]:
                 "✔  Mornye extensions installed: %s",
                 ", ".join(result["newly_installed"]),
             )
+        if result.get("updated"):
+            logger.info(
+                "✔  Mornye extensions updated: %s",
+                ", ".join(f"{k} ({v})" for k, v in sorted(result["updated"].items())),
+            )
         if result["failed"]:
             logger.warning(
                 "⚠  Mornye extensions partial failure: %s",
                 result["failed"],
             )
-        elif not result["newly_installed"]:
+        elif not result["newly_installed"] and not result.get("updated"):
+            versions = result.get("versions") or {}
+            ver_summary = ", ".join(
+                f"{k}={v or '?'}" for k, v in sorted(versions.items())
+            )
             logger.info(
-                "✔  Mornye extensions ready (%d)",
+                "✔  Mornye extensions ready (%d%s)",
                 len(result["installed"]),
+                f": {ver_summary}" if ver_summary else "",
             )
         return result
     except ImportError as exc:
@@ -1304,6 +1336,83 @@ async def _resolve_apple_music_url(
     return ""
 
 
+def _sanitize_log_url(url: str) -> str:
+    """Strip query/fragment from a URL before logging so tokens or credentials never leak."""
+    raw = str(url or "").strip()
+    if not raw:
+        return ""
+    return raw.split("?", 1)[0].split("#", 1)[0]
+
+
+def _format_mornye_failures(report: Any, fallback_msg: str) -> str:
+    """Build a concise provider: reason summary from a Mornye DownloadReport."""
+    failures = getattr(report, "failed", None) if report is not None else None
+    reasons = [
+        f"{getattr(f, 'provider', None) or 'mornye'}: {getattr(f, 'reason', '')}"
+        for f in (failures or [])
+        if getattr(f, "reason", None)
+    ]
+    return "; ".join(reasons) or fallback_msg
+
+
+def _log_mornye_report_details(
+    report: Any,
+    *,
+    services: list[str],
+    quality: str,
+    allow_fallback: bool,
+    urls: list[str],
+    reporter: Any,
+) -> None:
+    """Emit structured, credential-safe diagnostic logs for Mornye skipped/failed items."""
+    if report is None:
+        return
+    for skipped in getattr(report, "skipped", None) or []:
+        provider = getattr(skipped, "provider", None) or "mornye"
+        reason = getattr(skipped, "reason", None) or "già presente"
+        reporter.log(f"Saltata ({provider}): {reason}")
+        logger.debug(
+            "Mornye skipped [services=%s quality=%s provider=%s]: %s",
+            services,
+            quality,
+            provider,
+            reason,
+        )
+    for failure in getattr(report, "failed", None) or []:
+        provider = getattr(failure, "provider", None) or "mornye"
+        reason = getattr(failure, "reason", None) or "download non riuscito"
+        attempts = getattr(failure, "attempts", None)
+        retryable = getattr(failure, "retryable", None)
+        source = _sanitize_log_url(getattr(failure, "source", None) or (urls[0] if urls else ""))
+        reporter.log(f"Errore ({provider}): {reason}")
+        logger.warning(
+            "Mornye download failure [services=%s quality=%s allow_fallback=%s provider=%s attempts=%s retryable=%s source=%s]: %s",
+            services,
+            quality,
+            allow_fallback,
+            provider,
+            attempts,
+            retryable,
+            source,
+            reason,
+        )
+        if "502" in str(reason):
+            logger.warning(
+                "Mornye upstream HTTP 502 from gateway/provider [provider=%s services=%s] — "
+                "check Mornye gateway (/dl/tid or api.zarz.moe) availability",
+                provider,
+                services,
+            )
+        elif str(reason) == "download_failed":
+            logger.warning(
+                "Mornye returned generic 'download_failed' [provider=%s services=%s] — "
+                "underlying provider/extension error was masked by Mornye DownloadService; "
+                "verify extension version and signed-session gateway",
+                provider,
+                services,
+            )
+
+
 async def _run_mornye_download_request(
     *,
     urls: list[str],
@@ -1351,15 +1460,14 @@ async def _run_mornye_download_request(
         with contextlib.suppress(Exception):
             await progress_task
 
-    if report is not None:
-        for skipped in report.skipped:
-            reporter.log(
-                f"Saltata ({skipped.provider or 'mornye'}): {skipped.reason or 'già presente'}"
-            )
-        for failure in report.failed:
-            reporter.log(
-                f"Errore ({failure.provider or 'mornye'}): {failure.reason or 'download non riuscito'}"
-            )
+    _log_mornye_report_details(
+        report,
+        services=services,
+        quality=quality,
+        allow_fallback=allow_fallback,
+        urls=urls,
+        reporter=reporter,
+    )
 
     downloaded = _collect_audio_files(tmp_path)
     if report is not None:
@@ -1492,13 +1600,8 @@ async def download_mornye(
                 log_label=f"Avvio download Mornye (Dolby Atmos - ext:apple-music): {preview['title']}",
             )
             if not downloaded:
-                apple_reasons = (
-                    "; ".join(
-                        f"{f.provider}: {f.reason}"
-                        for f in (report.failed if report is not None else [])
-                        if f.reason
-                    )
-                    or "nessun file prodotto da ext:apple-music"
+                apple_reasons = _format_mornye_failures(
+                    report, "nessun file prodotto da ext:apple-music"
                 )
                 reporter.log(
                     f"ext:apple-music non disponibile ({apple_reasons}); fallback su ext:tidal-web..."
@@ -1516,13 +1619,8 @@ async def download_mornye(
                     log_label=f"Fallback download Mornye (Dolby Atmos - ext:tidal-web): {preview['title']}",
                 )
                 if not downloaded:
-                    tidal_reasons = (
-                        "; ".join(
-                            f"{f.provider}: {f.reason}"
-                            for f in (fallback_report.failed if fallback_report is not None else [])
-                            if f.reason
-                        )
-                        or "nessun file prodotto da ext:tidal-web"
+                    tidal_reasons = _format_mornye_failures(
+                        fallback_report, "nessun file prodotto da ext:tidal-web"
                     )
                     failure_reasons = (
                         f"Dolby Atmos non disponibile (ext:apple-music: {apple_reasons}; "
@@ -1544,13 +1642,8 @@ async def download_mornye(
                 log_label=f"Avvio download Mornye (FLAC): {preview['title']}",
             )
             if not downloaded:
-                failure_reasons = (
-                    "; ".join(
-                        f"{f.provider}: {f.reason}"
-                        for f in (report.failed if report is not None else [])
-                        if f.reason
-                    )
-                    or "Mornye non ha prodotto alcun file audio."
+                failure_reasons = _format_mornye_failures(
+                    report, "Mornye non ha prodotto alcun file audio."
                 )
                 for tr in selected_tracks:
                     reporter.finish(str(tr["number"]), False, failure_reasons)
