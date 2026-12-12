@@ -16,10 +16,10 @@ import sys
 import time
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlencode, urlparse
 
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 import httpx
@@ -191,9 +191,10 @@ _MORNYE_VERIFICATION_BACKOFF = "Mornye ha sospeso i tentativi di verifica dopo u
 _connectivity_cache: dict[str, Any] = {"checked_at": 0.0, "online": True}
 _artwork_cache: dict[tuple[str, str], list[dict[str, Any]]] = {}
 _preview_cache: dict[tuple[str, str], tuple[float, str]] = {}
-_library_cache: dict[str, Any] = {"checked_at": 0.0, "data": None}
+_library_cache: dict[str, Any] = {"checked_at": 0.0, "data": None, "generation": 0}
 _artist_info_cache: dict[str, tuple[float, dict[str, Any]]] = {}
-_store_cache: dict[tuple[str, str, str], tuple[float, dict[str, Any]]] = {}
+_store_cache: dict[tuple[str, str, str, str], tuple[float, dict[str, Any]]] = {}
+_store_scan_task: asyncio.Task | None = None
 _artist_releases_cache: dict[tuple[str, str], tuple[float, list[dict[str, Any]]]] = {}
 
 FALLBACK_ARTISTS = [
@@ -588,9 +589,11 @@ def _core_title(value: str) -> str:
 
 def _invalidate_library_cache() -> None:
     """Clear cached Navidrome library and store discovery results after downloads."""
-    _library_cache["checked_at"] = 0.0
-    _library_cache["data"] = None
+    global _store_scan_task
+    _store_scan_task = None
+    _library_cache.update(checked_at=0.0, data=None, generation=_library_cache["generation"] + 1)
     _store_cache.clear()
+    _artist_releases_cache.clear()
 
 
 def _library_scan_roots() -> list[Path]:
@@ -653,6 +656,7 @@ def _parse_audio_path(
 def _scan_navidrome_library(force: bool = False) -> dict[str, Any]:
     """Recursively index Navidrome audio files and SQLite download history."""
     now = time.monotonic()
+    generation = _library_cache["generation"]
     if (
         not force
         and _library_cache["data"] is not None
@@ -773,8 +777,8 @@ def _scan_navidrome_library(force: bool = False) -> dict[str, Any]:
         "album_keys": album_keys,
         "scanned_files": scanned_files,
     }
-    _library_cache["checked_at"] = now
-    _library_cache["data"] = data
+    if _library_cache["generation"] == generation:
+        _library_cache.update(checked_at=now, data=data)
     return data
 
 
@@ -891,12 +895,13 @@ async def _fetch_deezer_preview(
     return preview_url
 
 
-async def _fetch_deezer_artist_info(artist_name: str) -> dict[str, Any]:
-    """Fetch artist portrait, recent albums, top tracks, and related artists from Deezer."""
+async def _fetch_deezer_artist_info(artist_name: str, *, portrait_only: bool = False) -> dict[str, Any]:
+    """Fetch a portrait and, when needed, recent albums and related artists."""
     norm_key = _normalized_text(artist_name)
     now = time.monotonic()
-    if norm_key in _artist_info_cache:
-        cached_at, cached_data = _artist_info_cache[norm_key]
+    cache_key = f"portrait:{norm_key}" if portrait_only else norm_key
+    if cache_key in _artist_info_cache:
+        cached_at, cached_data = _artist_info_cache[cache_key]
         if (now - cached_at) < STORE_CACHE_TTL_SECONDS * 4:
             return cached_data
 
@@ -905,7 +910,6 @@ async def _fetch_deezer_artist_info(artist_name: str) -> dict[str, Any]:
         "name": artist_name,
         "picture_url": "",
         "albums": [],
-        "tracks": [],
         "related": [],
     }
     try:
@@ -931,10 +935,9 @@ async def _fetch_deezer_artist_info(artist_name: str) -> dict[str, Any]:
                 info["name"] = str(chosen.get("name") or artist_name)
                 if _is_artwork_url(picture):
                     info["picture_url"] = picture
-                if artist_id:
-                    albums_resp, top_resp, related_resp = await asyncio.gather(
+                if artist_id and not portrait_only:
+                    albums_resp, related_resp = await asyncio.gather(
                         client.get(f"https://api.deezer.com/artist/{artist_id}/albums", params={"limit": 12}),
-                        client.get(f"https://api.deezer.com/artist/{artist_id}/top", params={"limit": 10}),
                         client.get(f"https://api.deezer.com/artist/{artist_id}/related", params={"limit": 8}),
                         return_exceptions=True,
                     )
@@ -950,17 +953,6 @@ async def _fetch_deezer_artist_info(artist_name: str) -> dict[str, Any]:
                                 }
                                 for a in albums
                                 if a.get("title")
-                            ]
-                    if isinstance(top_resp, httpx.Response) and top_resp.status_code == 200:
-                        tracks = top_resp.json().get("data", [])
-                        if isinstance(tracks, list):
-                            info["tracks"] = [
-                                {
-                                    "title": str(t.get("title") or ""),
-                                    "preview": str(t.get("preview") or ""),
-                                }
-                                for t in tracks
-                                if t.get("title")
                             ]
                     if isinstance(related_resp, httpx.Response) and related_resp.status_code == 200:
                         related = related_resp.json().get("data", [])
@@ -982,7 +974,7 @@ async def _fetch_deezer_artist_info(artist_name: str) -> dict[str, Any]:
 
     if len(_artist_info_cache) >= 200:
         _artist_info_cache.pop(next(iter(_artist_info_cache)))
-    _artist_info_cache[norm_key] = (now, info)
+    _artist_info_cache[cache_key] = (now, info)
     return info
 
 
@@ -1063,6 +1055,8 @@ class JobReporter:
         self.job.pop("browser_error", None)
         self.job.pop("verification_backoff", None)
         self.job.pop("browser_viewer_reason", None)
+        for track in self.job["tracks"].values():
+            track.update(status="In attesa", phase="queued", progress=None)
         if _mornye_browser_job is self.job and not _access_state["running"]:
             _access_state["cloudflare_required"] = False
 
@@ -1071,12 +1065,20 @@ class JobReporter:
 
     def start(self, key: str, label: str) -> None:
         """Record that a track has entered the download queue."""
-        self.job["tracks"][key] = {"label": label, "status": "In preparazione", "progress": None}
+        self.job["tracks"][key] = {"label": label, "status": "In attesa", "phase": "queued", "progress": None}
 
     def status(self, key: str, message: str) -> None:
         """Update the current provider status for a track."""
         if key in self.job["tracks"]:
-            self.job["tracks"][key]["status"] = message
+            track = self.job["tracks"][key]
+            track["status"] = message
+            phase = {
+                "Download in corso...": "downloading",
+                "Trasferimento completato": "transferred",
+                "Finalizzazione e validazione": "finalizing",
+            }.get(message)
+            if phase:
+                track["phase"] = phase
 
     def _clear_recovered_verification(self) -> None:
         if _mornye_browser_job is self.job and self.job.get("verification_status") == "failed":
@@ -1084,20 +1086,24 @@ class JobReporter:
             self.job.pop("browser_error", None)
             self.job.pop("browser_viewer_reason", None)
 
-    def progress(self, key: str, downloaded: int, total: int | None) -> None:
+    def progress(self, key: str, downloaded: float, total: float | None) -> None:
         """Expose byte-level transfer progress when lucidadl provides it."""
         if key in self.job["tracks"]:
-            percent = round(downloaded * 100 / total) if total else None
+            percent = min(100, max(0, int(downloaded * 100 / total))) if total else None
             previous = self.job["tracks"][key]["progress"]
             if percent and (previous is None or percent > previous):
                 self._clear_recovered_verification()
-            self.job["tracks"][key]["progress"] = percent
+            track = self.job["tracks"][key]
+            track["progress"] = percent
+            if downloaded > 0 and track["phase"] == "queued":
+                track["phase"] = "downloading"
 
     def finish(self, key: str, ok: bool, line: str) -> None:
         """Mark a track complete or failed and retain lucidadl's message."""
         if key in self.job["tracks"]:
             self.job["tracks"][key]["status"] = "Completata" if ok else "Errore"
             self.job["tracks"][key]["progress"] = 100 if ok else None
+            self.job["tracks"][key]["phase"] = "complete" if ok else "error"
         self.log(line)
 
     def close(self) -> None:
@@ -1863,7 +1869,7 @@ async def _enrich_store_items(
     service: str,
     query_hint: str = "",
 ) -> list[dict[str, Any]]:
-    """Enrich lucida.to items with artwork, Deezer 30s previews, and candidate IDs."""
+    """Register Store candidates and resolve artwork. Audio previews are fetched on play."""
     if not pairs:
         return []
     artwork_albums, artwork_tracks = (
@@ -1871,11 +1877,15 @@ async def _enrich_store_items(
             _fetch_artwork_catalog(query_hint, "album"),
             _fetch_artwork_catalog(query_hint, "track"),
         )
-        if query_hint
+        if query_hint and not (
+            service == "proxi-mornye" and all(
+                _is_artwork_url(str(item.get("artwork_url") or item.get("cover_url") or ""))
+                for _, item in pairs
+            )
+        )
         else ([], [])
     )
     art_sem = asyncio.Semaphore(4)
-    prev_sem = asyncio.Semaphore(4)
 
     async def resolve_art(kind: str, item: dict[str, Any]) -> str:
         existing_art = str(item.get("artwork_url") or item.get("cover_url") or "").strip()
@@ -1885,34 +1895,24 @@ async def _enrich_store_items(
             item, kind, query_hint, artwork_albums, artwork_tracks, art_sem
         )
 
-    async def resolve_prev(kind: str, item: dict[str, Any]) -> str:
-        if kind != "track":
-            return ""
-        async with prev_sem:
-            return await _fetch_deezer_preview(
-                str(item.get("title") or ""), str(item.get("artist") or "")
-            )
-
-    artworks, previews = await asyncio.gather(
-        asyncio.gather(*(resolve_art(kind, item) for kind, item in pairs)),
-        asyncio.gather(*(resolve_prev(kind, item) for kind, item in pairs)),
-    )
-    library = _scan_navidrome_library()
+    artworks = await asyncio.gather(*(resolve_art(kind, item) for kind, item in pairs))
+    library = await _scan_store_library(False)
     return [
         _register_candidate(
-            kind, item, service, artwork_url=art, preview_url=prev, library=library
+            kind, item, service, artwork_url=art,
+            preview_url=str(item.get("preview_url") or ""), library=library
         )
-        for (kind, item), art, prev in zip(pairs, artworks, previews)
+        for (kind, item), art in zip(pairs, artworks)
     ]
 
 
 @app.get("/api/preview-audio")
-async def preview_audio(title: str, artist: str = "") -> dict[str, str]:
+async def preview_audio(title: str, artist: str = "", refresh: bool = True) -> dict[str, str]:
     """Fetch a fresh 30-second Deezer preview URL on demand."""
     clean_title = title.strip()
     if not clean_title:
         raise HTTPException(status_code=422, detail="Titolo mancante per l'anteprima audio.")
-    url = await _fetch_deezer_preview(clean_title, artist.strip(), force_refresh=True)
+    url = await _fetch_deezer_preview(clean_title, artist.strip(), force_refresh=refresh)
     return {"preview_url": url}
 
 
@@ -2023,8 +2023,38 @@ async def _build_artist_releases(
     return enriched, session_error
 
 
+async def _store_request(request: Request, operation):
+    async def disconnected():
+        while (await request.receive())["type"] != "http.disconnect":
+            pass
+
+    work = asyncio.create_task(operation)
+    watcher = asyncio.create_task(disconnected())
+    try:
+        done, _ = await asyncio.wait((work, watcher), return_when=asyncio.FIRST_COMPLETED)
+        if work in done:
+            return work.result()
+        return Response(status_code=499)
+    finally:
+        for task in (work, watcher):
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(work, watcher, return_exceptions=True)
+
+
+async def _scan_store_library(force: bool):
+    global _store_scan_task
+    if _store_scan_task is None or _store_scan_task.done():
+        _store_scan_task = asyncio.create_task(asyncio.to_thread(_scan_navidrome_library, force))
+    return await asyncio.shield(_store_scan_task)
+
+
 @app.get("/api/store/artist-releases")
-async def store_artist_releases(artist: str, refresh: bool = False) -> dict[str, Any]:
+async def store_artist_releases(request: Request, artist: str, refresh: bool = False):
+    return await _store_request(request, _store_artist_releases(artist, refresh))
+
+
+async def _store_artist_releases(artist: str, refresh: bool) -> dict[str, Any]:
     """Return latest releases for a given artist verified as downloadable on lucida.to."""
     artist_name = artist.strip()
     if not artist_name:
@@ -2068,17 +2098,41 @@ async def store_artist_releases(artist: str, refresh: bool = False) -> dict[str,
             await client.aclose()
 
 
+def _cache_store_payload(key: tuple[str, str, str, str], payload: dict[str, Any]) -> None:
+    if key not in _store_cache and len(_store_cache) >= 24:
+        _store_cache.pop(next(iter(_store_cache)))
+    _store_cache[key] = (time.monotonic(), payload)
+
+
 @app.get("/api/store/discover")
 async def store_discover(
+    request: Request,
     mode: str = "taste",
     refresh: bool = False,
     artist: str = "",
-) -> dict[str, Any]:
+    section: Literal["all", "artists", "recommended", "random"] = "all",
+):
+    return await _store_request(request, _store_discover(mode, refresh, artist, section))
+
+
+async def _store_discover(mode: str, refresh: bool, artist: str, section: str) -> dict[str, Any]:
     """Build the Store feed from the Navidrome library and verify items on lucida.to."""
     mode = "random" if mode == "random" else "taste"
     settings = _read_settings()
     service = settings["service"]
-    library = await asyncio.to_thread(_scan_navidrome_library, refresh)
+    cache_key = (service, "" if section == "artists" else mode, section, _normalized_text(artist))
+    now = time.monotonic()
+    session_ready = section == "artists" or service == "proxi-mornye" or bool(load_clearance()[1])
+    cached = _store_cache.get(cache_key)
+    if session_ready and not refresh and cached and now - cached[0] < STORE_CACHE_TTL_SECONDS:
+        payload = cached[1]
+        items = payload["latest_releases"] + payload["recommended"] + payload["random_tracks"]
+        if all(item["id"] in _candidates for item in items):
+            for item in items:
+                _candidates[item["id"]]["expires_at"] = time.time() + CANDIDATE_TTL_SECONDS
+            return payload
+
+    library = await _scan_store_library(refresh and section == "all")
 
     artist_names = list(library["artist_names"])
     if len(artist_names) < 4:
@@ -2098,54 +2152,44 @@ async def store_discover(
     if _normalized_text(active_artist) not in {_normalized_text(n) for n in carousel_names}:
         carousel_names = [active_artist] + carousel_names[:7]
 
-    artist_infos = await asyncio.gather(
-        *(_fetch_deezer_artist_info(name) for name in carousel_names)
-    )
-    artist_cards = [
-        {
-            "name": name,
-            "picture_url": info.get("picture_url", ""),
-            "track_count": next(
-                (entry["count"] for entry in library["artists"] if entry["norm"] == _normalized_text(name)),
-                0,
-            ),
+    artist_cards = []
+    artist_infos = []
+    if section in ("all", "artists"):
+        artist_infos = await asyncio.gather(
+            *(_fetch_deezer_artist_info(name, portrait_only=section == "artists") for name in carousel_names)
+        )
+        counts = {entry["norm"]: entry["count"] for entry in library["artists"]}
+        artist_cards = [
+            {"name": name, "picture_url": info.get("picture_url", ""),
+             "track_count": counts.get(_normalized_text(name), 0)}
+            for name, info in zip(carousel_names, artist_infos)
+        ]
+    if section == "artists":
+        payload = {
+            "service": service, "artists": artist_cards, "active_artist": active_artist,
+            "library_stats": {"artists": len(library["artists"]), "files": library["scanned_files"]},
+            "latest_releases": [], "recommended": [], "random_tracks": [],
         }
-        for name, info in zip(carousel_names, artist_infos)
-    ]
+        if _library_cache["data"] is library:
+            _cache_store_payload(cache_key, payload)
+        return payload
 
-    if service != "proxi-mornye":
-        _clearance, user_agent = load_clearance()
-        if not user_agent:
-            return {
-                "lucida_ready": False,
-                "service": service,
-                "mode": mode,
-                "library_stats": {
-                    "artists": len(library["artists"]),
-                    "files": library["scanned_files"],
-                },
-                "artists": artist_cards,
-                "active_artist": active_artist,
-                "latest_releases": [],
-                "recommended": [],
-                "random_tracks": [],
-                "message": "Sessione lucida.to non pronta. Prepara la sessione per esplorare i brani scaricabili.",
-            }
-
-    cache_key = (service, mode, _normalized_text(active_artist))
-    now = time.monotonic()
-    if not refresh and cache_key in _store_cache:
-        cached_at, cached_payload = _store_cache[cache_key]
-        if (now - cached_at) < STORE_CACHE_TTL_SECONDS:
-            all_items = (
-                cached_payload.get("latest_releases", [])
-                + cached_payload.get("recommended", [])
-                + cached_payload.get("random_tracks", [])
-            )
-            if all(item["id"] in _candidates for item in all_items):
-                for item in all_items:
-                    _candidates[item["id"]]["expires_at"] = time.time() + CANDIDATE_TTL_SECONDS
-                return cached_payload
+    if not session_ready:
+        return {
+            "lucida_ready": False,
+            "service": service,
+            "mode": mode,
+            "library_stats": {
+                "artists": len(library["artists"]),
+                "files": library["scanned_files"],
+            },
+            "artists": artist_cards,
+            "active_artist": active_artist,
+            "latest_releases": [],
+            "recommended": [],
+            "random_tracks": [],
+            "message": "Sessione lucida.to non pronta. Prepara la sessione per esplorare i brani scaricabili.",
+        }
 
     client: LucidaClient | None = None
     if service != "proxi-mornye":
@@ -2171,29 +2215,37 @@ async def store_discover(
     try:
         _prune_candidates()
         sem = asyncio.Semaphore(3)
-        latest_releases, latest_session_err = await _build_artist_releases(
-            client, active_artist, service, sem, force=refresh
-        )
+        latest_releases, latest_session_err = [], False
+        if section == "all":
+            latest_releases, latest_session_err = await _build_artist_releases(
+                client, active_artist, service, sem, force=refresh
+            )
+        include_random = section != "recommended"
+        include_recommended = section != "random"
 
         # Build query seeds for Recommended (18 items = 3 pages x 6) and Random Tracks (not in library)
         rec_queries: list[str] = []
         if service == "proxi-mornye":
-            if mode == "taste":
+            if include_recommended and mode == "taste":
                 for name in carousel_names[:5]:
                     if _normalized_text(name) not in {_normalized_text(q) for q in rec_queries}:
                         rec_queries.append(name)
             genre_pool = list(RANDOM_DISCOVERY_QUERIES)
             random.shuffle(genre_pool)
-            for seed in genre_pool:
+            for seed in genre_pool if include_recommended else ():
                 if _normalized_text(seed) not in {_normalized_text(q) for q in rec_queries}:
                     rec_queries.append(seed)
                 if len(rec_queries) >= 9:
                     break
             random_queries = random.sample(
                 RANDOM_DISCOVERY_QUERIES, k=min(5, len(RANDOM_DISCOVERY_QUERIES))
-            )
+            ) if include_random else []
         else:
-            if mode == "taste":
+            if include_recommended and mode == "taste":
+                if not artist_infos:
+                    artist_infos = await asyncio.gather(
+                        *(_fetch_deezer_artist_info(name) for name in carousel_names[:4])
+                    )
                 related_pool: list[str] = []
                 for info in artist_infos[:4]:
                     related_pool.extend(info.get("related", [])[:4])
@@ -2208,11 +2260,11 @@ async def store_discover(
                         if not _is_owned(library, alb["title"], info["name"], alb["title"], kind="album"):
                             rec_queries.append(f"{info['name']} {alb['title']}")
                             break
-            charts = await _fetch_deezer_charts()
+            charts = await _fetch_deezer_charts() if include_random or mode == "random" or len(rec_queries) < 6 else {}
             chart_seeds = [f"{item['artist']} {item['title']}" for item in charts.get("albums", [])[:10]]
             chart_seeds += [f"{item['artist']} {item['title']}" for item in charts.get("tracks", [])[:12]]
             random.shuffle(chart_seeds)
-            if mode == "random" or len(rec_queries) < 6:
+            if include_recommended and (mode == "random" or len(rec_queries) < 6):
                 genre_pool = list(RANDOM_DISCOVERY_QUERIES)
                 random.shuffle(genre_pool)
                 for seed in chart_seeds + genre_pool:
@@ -2221,9 +2273,9 @@ async def store_discover(
                     if len(rec_queries) >= 9:
                         break
 
-            random_queries = list(chart_seeds[:4]) + random.sample(
+            random_queries = (list(chart_seeds[:4]) + random.sample(
                 RANDOM_DISCOVERY_QUERIES, k=min(4, len(RANDOM_DISCOVERY_QUERIES))
-            )
+            )) if include_random else []
 
         # Deduplicate query list to minimize redundant calls
         all_queries: list[str] = []
@@ -2282,17 +2334,17 @@ async def store_discover(
                 if _is_owned(library, title, item_artist, album_name, kind=kind):
                     continue
                 key = (kind, _normalized_text(title), _normalized_text(item_artist))
-                if key not in rec_seen and len(rec_pairs) < 18:
+                if include_recommended and key not in rec_seen and len(rec_pairs) < 18:
                     rec_seen.add(key)
                     rec_pairs.append((kind, item))
-                elif kind == "track":
+                elif include_random and kind == "track":
                     tkey = (_normalized_text(title), _normalized_text(item_artist))
                     if tkey not in random_seen and len(random_track_pairs) < 10:
                         random_seen.add(tkey)
                         random_track_pairs.append(("track", item))
 
         # Backfill random_tracks from unused tracks if needed
-        if len(random_track_pairs) < 8:
+        if include_random and len(random_track_pairs) < 8:
             for res in valid_responses:
                 for item in res.get("tracks") or []:
                     title = str(item.get("title") or "").strip()
@@ -2348,9 +2400,8 @@ async def store_discover(
             "random_tracks": random_tracks,
             "message": "",
         }
-        if len(_store_cache) >= 24:
-            _store_cache.pop(next(iter(_store_cache)))
-        _store_cache[cache_key] = (now, payload)
+        if _library_cache["data"] is library:
+            _cache_store_payload(cache_key, payload)
         return payload
     finally:
         if client is not None:
@@ -2710,7 +2761,7 @@ async def _run_download_serial(job_id: str, candidate_id: str) -> None:
 @app.post("/api/candidates/{candidate_id}/download", status_code=202)
 async def confirm_download(
     candidate_id: str, body: DownloadRequest | None = None
-) -> dict[str, str]:
+) -> dict[str, Any]:
     """Queue a download only after the selected result has been previewed."""
     _prune_candidates()
     candidate = _candidates.get(candidate_id)
@@ -2774,7 +2825,13 @@ async def confirm_download(
         "track_numbers": sorted(requested_numbers),
         "format": audio_format,
         "status": "queued",
-        "tracks": {},
+        "tracks": {
+            str(track["number"]): {
+                "label": f"{track['number']:02d}. {track['title']}",
+                "status": "In attesa", "phase": "queued", "progress": None,
+            }
+            for track in selected_tracks
+        },
         "logs": [],
         "files": [],
         "error": None,
@@ -2782,7 +2839,7 @@ async def confirm_download(
     async with _jobs_lock:
         _jobs[job_id] = job
     asyncio.create_task(_run_download(job_id, candidate_id))
-    return {"id": job_id}
+    return {"id": job_id, "job": job}
 
 
 @app.get("/api/jobs/{job_id}")

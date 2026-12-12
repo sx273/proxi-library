@@ -1175,13 +1175,10 @@ async def _relay_mornye_progress(
                 if status_val == "downloading":
                     reporter.status(key, "Download in corso...")
                     if total_mb > 0:
-                        pct = max(1, min(99, round(progress_mb * 100 / total_mb)))
-                        reporter.progress(key, pct, 100)
+                        reporter.progress(key, progress_mb, total_mb)
                 elif status_val == "completed":
                     reporter.progress(key, 100, 100)
-                    reporter.status(key, "Completata")
-                elif status_val == "failed":
-                    reporter.status(key, "Errore")
+                    reporter.status(key, "Trasferimento completato")
     finally:
         await broadcaster.unsubscribe(queue)
 
@@ -1517,8 +1514,6 @@ async def _run_mornye_download_request(
     try:
         async with client:
             reporter.log(log_label)
-            for tr in selected_tracks:
-                reporter.status(str(tr["number"]), "Download in corso...")
             if services == ["ext:amazon"] and quality == "DOLBY_ATMOS":
                 from mornye import DownloadOptions, MornyeConfig
                 from mornye.application import DownloadService
@@ -1600,7 +1595,7 @@ async def download_mornye(
     for tr in selected_tracks:
         key = str(tr["number"])
         reporter.start(key, f"{tr['number']:02d}. {tr['title']}")
-        reporter.status(key, f"Mornye ({'Dolby Atmos' if fmt == 'atmos' else 'FLAC'})")
+        reporter.status(key, "In attesa")
 
     album_url = str(
         item.get("album_url") or item.get("external_url") or item.get("url") or ""
@@ -1662,6 +1657,8 @@ async def download_mornye(
                         raise ValueError(_format_mornye_failures(report, "nessun download riuscito"))
                     if len(downloaded) != len(selected_tracks):
                         raise ValueError(f"{len(downloaded)} file per {len(selected_tracks)} tracce richieste")
+                    for tr in selected_tracks:
+                        reporter.status(str(tr["number"]), "Finalizzazione e validazione")
                     if any(not src.resolve().is_relative_to(attempt.resolve()) for src in downloaded):
                         raise ValueError("File esterno alla directory del tentativo")
                     matched = match_edition_tracks(downloaded, edition_tracks) if edition else {}
@@ -1714,10 +1711,15 @@ async def download_mornye(
                     reporter.finish(str(tr["number"]), False, failure_reasons)
                 raise RuntimeError(failure_reasons)
 
+        completed_numbers = {tr["number"] for tr in selected_tracks}
+        if fmt == "flac":
+            for tr in selected_tracks:
+                reporter.status(str(tr["number"]), "Finalizzazione e validazione")
         if fmt == "flac" and edition:
             if any(not src.resolve().is_relative_to(tmp_path.resolve()) for src in downloaded):
                 raise ValueError("File esterno alla directory del tentativo")
             matched = match_edition_tracks(downloaded, edition_tracks)
+            completed_numbers = {track["number"] for track in matched.values()}
             for src in downloaded:
                 _clean_audio_file_lyrics(src, strict=True, album_tags=edition["tags"], track=matched[src])
 
@@ -1751,8 +1753,10 @@ async def download_mornye(
 
         for tr in selected_tracks:
             key = str(tr["number"])
-            reporter.progress(key, 100, 100)
-            reporter.finish(key, True, f"Completata: {tr['title']}")
+            if tr["number"] in completed_numbers:
+                reporter.finish(key, True, f"Completata: {tr['title']}")
+            else:
+                reporter.finish(key, False, f"File non pubblicato: {tr['title']}")
 
     if fmt == "atmos":
         reporter.log(f"{provider} ({label}): {len(saved_files)} M4A, Dolby Atmos E-AC-3 JOC verificato")

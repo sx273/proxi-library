@@ -16,10 +16,10 @@
       href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap"
       rel="stylesheet"
     />
-    <link rel="stylesheet" href="/static/styles.css?v=10" />
+    <link rel="stylesheet" href="/static/styles.css?v=11" />
   </head>
   <body>
-    <div id="splashOverlay" class="splash-overlay" role="button" tabindex="0" aria-label="Salta animazione iniziale">
+    <div id="splashOverlay" class="splash-overlay" aria-hidden="true" inert>
       <div class="splash-aura" aria-hidden="true"></div>
       <div class="splash-stage">
         <div class="splash-note" aria-hidden="true">
@@ -212,6 +212,7 @@
           </div>
         </div>
 
+        <p id="recommendedStatus" class="store-request-status" role="status"></p>
         <div class="recommended-scroller" id="recommendedScroller">
           <div class="recommended-pages" id="recommendedPages">
             <p class="empty-state">Ricerca brani e album su lucida.to in corso...</p>
@@ -383,6 +384,6 @@
     </div>
 
     <div class="toast" id="toast" role="status" aria-live="polite"></div>
-    <script src="/static/app.js?v=14" defer></script>
+    <script src="/static/app.js?v=15" defer></script>
   </body>
 </html>

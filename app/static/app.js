@@ -33,6 +33,7 @@ let confirmIsInteractiveAlbum = false;
 let confirmDolbyAtmos = false;
 let confirmPendingFormat = null;
 let confirmCloseTimer = null;
+let albumPreviewRequest = null;
 let lockedScrollY = 0;
 let suppressCarouselClick = false;
 let toastTimer = null;
@@ -58,10 +59,8 @@ let storeMode = "taste";
 let storeArtists = [];
 let activeArtistIndex = 0;
 let artistAutoTimer = null;
-let storeLoadToken = 0;
 let artistResumeTimer = null;
 let artistUserPaused = false;
-let artistReleaseRequestId = 0;
 const storeItemMap = new Map();
 
 // Audio preview state
@@ -70,79 +69,22 @@ let currentPreview = null; // { key, title, artist, artwork_url, preview_url, re
 const PLAY_ICON_SVG = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5.5v13l10.5-6.5z"/></svg>';
 const PAUSE_ICON_SVG = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7.5 5.5h3.5v13H7.5zM13.5 5.5H17v13h-3.5z"/></svg>';
 
-/** Initialize the Apple Music style animated splash screen with click-to-skip. */
+/** Run the existing intro as a non-interactive decoration. */
 function initSplash() {
+  document.body.classList.add("cards-reveal-ready");
   const overlay = document.querySelector("#splashOverlay");
-  if (!overlay) {
-    document.body.classList.add("cards-reveal-ready");
+  if (!overlay) return;
+  if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+    overlay.remove();
     return;
   }
-  document.body.classList.add("splash-active");
   const note = overlay.querySelector(".splash-note");
   const wordmark = overlay.querySelector(".splash-wordmark");
-
-  if (note && wordmark) {
-    const offset = Math.round(wordmark.getBoundingClientRect().width / 2 + 7);
-    if (offset > 20) {
-      note.style.setProperty("--note-offset", `${offset}px`);
-    }
-  }
-
-  let finished = false;
-  let leaveTimer = null;
-  let revealTimer = null;
-  let hideTimer = null;
-
-  const enableCardsReveal = () => {
-    document.body.classList.remove("splash-active");
-    document.body.classList.add("cards-reveal-ready");
-  };
-
-  const dismiss = (immediate = false) => {
-    if (finished) return;
-    finished = true;
-    clearTimeout(leaveTimer);
-    clearTimeout(revealTimer);
-    clearTimeout(hideTimer);
-    if (immediate) {
-      overlay.classList.add("is-leaving", "is-leaving-fast");
-      enableCardsReveal();
-      setTimeout(() => {
-        overlay.hidden = true;
-        overlay.remove();
-      }, 320);
-      return;
-    }
-    overlay.classList.add("is-leaving");
-    // Trigger card cascade during the final phase of the 1.3s splash blur-out.
-    revealTimer = setTimeout(enableCardsReveal, 920);
-    setTimeout(() => {
-      overlay.hidden = true;
-      overlay.remove();
-    }, 1360);
-  };
-
-  if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
-    dismiss(true);
-    return;
-  }
-
-  leaveTimer = setTimeout(() => dismiss(false), 2500);
-  hideTimer = setTimeout(() => {
-    enableCardsReveal();
-    if (!overlay.hidden) {
-      overlay.hidden = true;
-      overlay.remove();
-    }
-  }, 3950);
-
-  overlay.addEventListener("click", () => dismiss(true));
-  overlay.addEventListener("keydown", (event) => {
-    if (event.key === "Enter" || event.key === " " || event.key === "Escape") {
-      event.preventDefault();
-      dismiss(true);
-    }
-  });
+  note?.style.setProperty("--note-offset", `${Math.round((wordmark?.getBoundingClientRect().width || 0) / 2 + 7)}px`);
+  note?.addEventListener("animationend", () => {
+    overlay.classList.add("is-leaving", "is-leaving-fast");
+    overlay.addEventListener("transitionend", () => overlay.remove(), { once: true });
+  }, { once: true });
 }
 
 /** Send a JSON request and turn API errors into readable messages. */
@@ -228,7 +170,10 @@ function clearSearchResultsUI() {
 
 /** Load the configured provider and destination into the page and dialog. */
 async function loadSettings() {
-  const settings = await request("/api/settings");
+  applySettings(await request("/api/settings"));
+}
+
+function applySettings(settings) {
   currentSettings = settings;
   document.querySelector("#musicFolder").value = settings.music_folder;
   document.querySelector("#musicRootLabel").textContent = settings.music_root;
@@ -250,9 +195,9 @@ async function switchSource(service) {
     currentSettings = updated;
     clearSearchResultsUI();
     syncSourceUI(updated.service);
-    await loadAccessStatus();
+    loadStoreDiscover({ refresh: true });
+    loadAccessStatus();
     showToast(`Sorgente impostata su ${serviceName(updated.service)}.`);
-    await loadStoreDiscover({ refresh: true });
   } catch (error) {
     showToast(error.message);
   }
@@ -494,8 +439,8 @@ function stopAudioPreview() {
   syncPlayButtonsUI();
 }
 
-async function fetchFreshPreviewUrl(title, artist) {
-  const params = new URLSearchParams({ title: title || "", artist: artist || "" });
+async function fetchFreshPreviewUrl(title, artist, refresh = true) {
+  const params = new URLSearchParams({ title: title || "", artist: artist || "", refresh: String(refresh) });
   const payload = await request(`/api/preview-audio?${params.toString()}`);
   return payload.preview_url || "";
 }
@@ -545,7 +490,7 @@ async function toggleAudioPreview(track) {
       unlockPromise.catch(() => {});
     }
     try {
-      url = await fetchFreshPreviewUrl(currentPreview.title, currentPreview.artist);
+      url = await fetchFreshPreviewUrl(currentPreview.title, currentPreview.artist, false);
       if (!currentPreview || currentPreview.key !== key) return;
       currentPreview.preview_url = url;
     } catch {
@@ -553,6 +498,7 @@ async function toggleAudioPreview(track) {
     }
   }
 
+  if (!currentPreview || currentPreview.key !== key) return;
   if (!url) {
     showToast("Anteprima audio 30s non disponibile per questo brano.");
     stopAudioPreview();
@@ -658,17 +604,6 @@ function updateArtistPositionsOnly() {
   });
 }
 
-function iosSpinnerMarkup(label = "Caricamento") {
-  const dots = Array.from({ length: 12 }, (_, idx) => `<span style="--dot-index:${idx}"></span>`).join("");
-  return `<div class="store-ios-spinner" role="status" aria-label="${escapeHtml(label)}">${dots}</div>`;
-}
-
-function showLatestReleasesLoading() {
-  const grid = document.querySelector("#latestReleasesGrid");
-  if (!grid) return;
-  grid.innerHTML = `<div class="latest-releases-loading">${iosSpinnerMarkup("Caricamento brani artista")}</div>`;
-}
-
 function applyArtistReleasesPayload(artistName, payload) {
   const grid = document.querySelector("#latestReleasesGrid");
   document.querySelector("#latestArtistName").textContent = artistName;
@@ -686,16 +621,13 @@ function applyArtistReleasesPayload(artistName, payload) {
   syncPlayButtonsUI();
 }
 
-async function selectArtist(index, { fetchReleases = true } = {}) {
+function selectArtist(index, { fetchReleases = true } = {}) {
   if (!storeArtists.length) return;
   const total = storeArtists.length;
   const targetIndex = ((index % total) + total) % total;
-  const targetArtist = storeArtists[targetIndex];
   activeArtistIndex = targetIndex;
   updateArtistPositionsOnly();
-  document.querySelector("#latestArtistName").textContent = targetArtist.name;
-  if (!fetchReleases) return;
-  await loadArtistReleases(targetArtist.name);
+  if (fetchReleases) loadStoreSection("latest");
 }
 
 function pauseArtistCarousel() {
@@ -715,23 +647,14 @@ function scheduleResumeArtistCarousel(delayMs = 3200) {
 }
 
 function startArtistAutoAdvance() {
-  clearInterval(artistAutoTimer);
-  artistAutoTimer = setInterval(() => {
-    if (artistUserPaused || storeArtists.length <= 1 || document.hidden) return;
-    selectArtist(activeArtistIndex + 1);
-  }, 4500);
-}
-
-async function loadArtistReleases(artistName) {
-  const reqId = ++artistReleaseRequestId;
-  showLatestReleasesLoading();
-  try {
-    const payload = await request(`/api/store/artist-releases?artist=${encodeURIComponent(artistName)}`);
-    if (reqId !== artistReleaseRequestId) return;
-    applyArtistReleasesPayload(artistName, payload);
-  } catch (error) {
-    if (reqId !== artistReleaseRequestId) return;
-    document.querySelector("#latestReleasesGrid").innerHTML = `<p class="empty-state">${escapeHtml(error.message)}</p>`;
+  const canRotate = storeVisible("carousel") && !artistUserPaused && storeArtists.length > 1;
+  if (!canRotate) {
+    clearInterval(artistAutoTimer);
+    artistAutoTimer = null;
+  } else if (artistAutoTimer === null) {
+    artistAutoTimer = setInterval(() => {
+      if (storeVisible("carousel")) selectArtist(activeArtistIndex + 1);
+    }, 4500);
   }
 }
 
@@ -781,6 +704,8 @@ function renderRecommended(items) {
   for (let i = 0; i < Math.min(items.length, 18); i += 6) {
     pages.push(items.slice(i, i + 6));
   }
+  const scroller = document.querySelector("#recommendedScroller");
+  const scrollLeft = scroller.scrollLeft;
   pagesEl.innerHTML = pages
     .map(
       (chunk) =>
@@ -794,7 +719,9 @@ function renderRecommended(items) {
         `<button class="page-dot ${idx === 0 ? "is-active" : ""}" type="button" data-page="${idx}" aria-label="Pagina ${idx + 1}"></button>`
     )
     .join("");
-  document.querySelector("#recommendedScroller").scrollLeft = 0;
+  scroller.scrollLeft = scrollLeft;
+  const page = Math.min(pages.length - 1, Math.round(scroller.scrollLeft / (scroller.clientWidth || 1)));
+  dotsEl.querySelectorAll(".page-dot").forEach((dot, idx) => dot.classList.toggle("is-active", idx === page));
 }
 
 function renderRandomTracks(items) {
@@ -824,159 +751,227 @@ function renderRandomTracks(items) {
     .join("");
 }
 
-/** Ensure the Store sections are wrapped in a stage with an iOS-style dot spinner overlay. */
-function ensureStoreStage() {
-  let stage = document.querySelector("#storeDiscoverStage");
-  if (stage) return stage;
+const storeSections = {
+  artists: ["#storeArtistsSection", "#artistStage"],
+  latest: ["#latestReleasesSection", "#latestReleasesGrid"],
+  recommended: ["#recommendedSection", "#recommendedPages"],
+  random: ["#randomTracksSection", "#randomTracksList"],
+};
+const visibleStoreSections = new Set();
+const storeRequests = new Map();
+const storeCache = new Map();
+const renderedStore = new Map();
+const pendingStoreRefresh = new Set();
+const storeRetryAfter = new Map();
+const STORE_CACHE_MS = 4 * 60 * 1000;
+const STORE_DISPLAY_MS = 12 * 60 * 1000;
+let storeSource = null;
+let storeExpiryTimer = null;
 
-  const artistSection = document.querySelector("#artistCarousel")?.closest("section");
-  const latestSection = document.querySelector("#latestReleasesSection");
-  const recommendedSection = document.querySelector("#recommendedPages")?.closest("section");
-  const randomSection = document.querySelector("#randomTracksList")?.closest("section");
-  const sections = [artistSection, latestSection, recommendedSection, randomSection].filter(Boolean);
-  if (!sections.length) return null;
-
-  const parent = sections[0].parentElement;
-  if (!parent) return null;
-
-  stage = document.createElement("div");
-  stage.id = "storeDiscoverStage";
-  stage.className = "store-discover-stage";
-
-  const content = document.createElement("div");
-  content.id = "storeDiscoverContent";
-  content.className = "store-discover-content";
-
-  const overlay = document.createElement("div");
-  overlay.id = "storeSpinnerOverlay";
-  overlay.className = "store-spinner-overlay";
-  overlay.setAttribute("aria-hidden", "true");
-  overlay.innerHTML = iosSpinnerMarkup("Caricamento Store");
-
-  parent.insertBefore(stage, sections[0]);
-  sections.forEach((section) => content.appendChild(section));
-  stage.appendChild(content);
-  stage.appendChild(overlay);
-  return stage;
+function storeUncovered() {
+  return !document.hidden && !confirmDialog.open && !settingsDialog.open
+    && document.querySelector("#cloudflare-modal").hidden;
 }
 
-function setStoreLoading(loading) {
-  const stage = ensureStoreStage();
-  if (!stage) return;
-  if (loading) {
-    stage.classList.add("is-store-loading");
-  } else {
-    requestAnimationFrame(() => {
-      requestAnimationFrame(() => {
-        stage.classList.remove("is-store-loading");
-      });
-    });
+function storeVisible(section) {
+  return visibleStoreSections.has(section) && storeUncovered();
+}
+
+function prepareStoreSkeletons() {
+  for (const [section, [, target]] of Object.entries(storeSections)) {
+    const grid = document.querySelector(target);
+    grid.innerHTML = `<div class="store-skeleton store-skeleton-${section}" aria-hidden="true">${"<span></span>".repeat(section === "artists" ? 1 : 3)}</div>`;
+    grid.setAttribute("aria-busy", "true");
   }
 }
 
-/** Wait for visible Store carousel and latest release images to settle (with a max safety timeout). */
-function waitForStoreImages(timeoutMs = 2500) {
-  const imgs = [
-    ...document.querySelectorAll("#artistStage img"),
-    ...document.querySelectorAll("#latestReleasesGrid img"),
-  ];
-  const pending = imgs.filter((img) => !img.complete);
-  if (!pending.length) return Promise.resolve();
-
-  const imagePromises = pending.map(
-    (img) =>
-      new Promise((resolve) => {
-        const done = () => resolve();
-        img.addEventListener("load", done, { once: true });
-        img.addEventListener("error", done, { once: true });
-      })
-  );
-
-  return Promise.race([
-    Promise.all(imagePromises),
-    new Promise((resolve) => setTimeout(resolve, timeoutMs)),
-  ]);
+function scheduleStoreExpiry() {
+  clearTimeout(storeExpiryTimer);
+  const next = Math.min(...Object.keys(storeSections)
+    .filter(storeVisible)
+    .map((section) => renderedStore.get(section)?.at + STORE_DISPLAY_MS)
+    .filter((expiry) => expiry > Date.now()));
+  if (Number.isFinite(next)) {
+    storeExpiryTimer = setTimeout(syncStoreVisibility, next - Date.now());
+  }
 }
 
-/** Load Store artists, latest releases, 3x6 recommendations, and random tracks. */
-async function loadStoreDiscover({ refresh = false } = {}) {
-  const token = ++storeLoadToken;
-  setStoreLoading(true);
-  const refreshBtn = document.querySelector("#refreshStoreBtn");
-  const pagesEl = document.querySelector("#recommendedPages");
-  const latestGrid = document.querySelector("#latestReleasesGrid");
-  const randomList = document.querySelector("#randomTracksList");
-
-  if (refreshBtn) refreshBtn.disabled = true;
-  if (refresh) {
-    pagesEl.innerHTML =
-      currentSettings.service === "proxi-mornye"
-        ? '<p class="empty-state">Ricerca consigliati su Proxi-Mornye...</p>'
-        : '<p class="empty-state">Ricerca consigliati verificati su lucida.to...</p>';
-    randomList.innerHTML = '<p class="empty-state">Aggiornamento brani casuali...</p>';
+function syncStoreVisibility() {
+  startArtistAutoAdvance();
+  document.querySelector("#artistCarousel").classList.toggle("store-offscreen", !storeVisible("carousel"));
+  for (const [section, [selector]] of Object.entries(storeSections)) {
+    const visible = storeVisible(section);
+    document.querySelector(selector).classList.toggle("store-offscreen", !visible);
+    if (!visible) cancelStoreRequest(section);
+    else loadStoreSection(section);
   }
+  scheduleStoreExpiry();
+}
 
-  try {
-    const activeArtist = storeArtists[activeArtistIndex]?.name || "";
-    const params = new URLSearchParams({
-      mode: storeMode,
-      refresh: refresh ? "true" : "false",
-    });
-    if (activeArtist && !refresh) {
-      params.set("artist", activeArtist);
+function watchStoreVisibility() {
+  const observer = new IntersectionObserver((entries) => {
+    for (const entry of entries) {
+      if (entry.intersectionRatio > 0) visibleStoreSections.add(entry.target.dataset.storeSection);
+      else visibleStoreSections.delete(entry.target.dataset.storeSection);
     }
-    const payload = await request(`/api/store/discover?${params.toString()}`);
-    if (token !== storeLoadToken) return;
+    syncStoreVisibility();
+  });
+  for (const [section, [selector]] of Object.entries(storeSections)) {
+    const element = document.querySelector(selector);
+    element.dataset.storeSection = section;
+    observer.observe(element);
+  }
+  const carousel = document.querySelector("#artistCarousel");
+  carousel.dataset.storeSection = "carousel";
+  observer.observe(carousel);
+  let uncovered = storeUncovered();
+  const panels = new MutationObserver(() => {
+    const next = storeUncovered();
+    if (next !== uncovered) {
+      uncovered = next;
+      syncStoreVisibility();
+    }
+  });
+  for (const element of [confirmDialog, settingsDialog, document.querySelector("#cloudflare-modal")]) {
+    panels.observe(element, { attributeFilter: ["open", "hidden"] });
+  }
+  document.addEventListener("visibilitychange", () => {
+    uncovered = storeUncovered();
+    syncStoreVisibility();
+  });
+}
 
+function storeLoading(section, loading, message = "") {
+  const grid = document.querySelector(storeSections[section][1]);
+  grid.setAttribute("aria-busy", String(loading));
+  if (section === "recommended") {
+    document.querySelector("#refreshStoreBtn").disabled = loading;
+    document.querySelector("#recommendedStatus").textContent = message || (loading ? "Aggiornamento…" : "");
+  }
+}
+
+function cancelStoreRequest(section) {
+  const current = storeRequests.get(section);
+  if (!current) return;
+  storeRequests.delete(section);
+  current.controller.abort();
+  storeLoading(section, false);
+}
+
+function applyStoreSection(section, key, payload, at) {
+  if (section === "artists") {
+    const selected = storeArtists[activeArtistIndex]?.name;
     storeArtists = payload.artists || [];
-    activeArtistIndex = 0;
-    if (payload.active_artist && storeArtists.length) {
-      const idx = storeArtists.findIndex(
-        (a) => a.name.toLowerCase() === payload.active_artist.toLowerCase()
-      );
-      if (idx >= 0) activeArtistIndex = idx;
-    }
+    activeArtistIndex = Math.max(0, storeArtists.findIndex((artist) => artist.name === selected));
     renderArtistCarousel();
-    startArtistAutoAdvance();
-
     const stats = payload.library_stats || {};
-    document.querySelector("#artistsSubtitle").textContent =
-      stats.files > 0
-        ? `${stats.artists || storeArtists.length} artisti · ${stats.files} file indicizzati in Navidrome`
-        : "Artisti suggeriti per iniziare la libreria";
-
-    if (!payload.lucida_ready) {
-      latestGrid.innerHTML = `<p class="empty-state">${escapeHtml(payload.message || "Prepara la sessione lucida.to per caricare il catalogo.")}</p>`;
-      pagesEl.innerHTML = `<p class="empty-state">${escapeHtml(payload.message || "Sessione lucida.to non pronta.")}</p>`;
-      document.querySelector("#recommendedDots").innerHTML = "";
-      randomList.innerHTML = '<p class="empty-state">Prepara la sessione lucida.to per sbloccare i brani casuali.</p>';
-      await Promise.all([loadAccessStatus(), waitForStoreImages(2500)]);
-      return;
+    document.querySelector("#artistsSubtitle").textContent = stats.files
+      ? `${stats.artists} artisti · ${stats.files} file indicizzati in Navidrome`
+      : "Artisti suggeriti per iniziare la libreria";
+  } else if (section === "latest") {
+    applyArtistReleasesPayload(payload.artist, payload);
+  } else if (payload.lucida_ready === false) {
+    const grid = document.querySelector(storeSections[section][1]);
+    if (!renderedStore.has(section)) {
+      grid.innerHTML = `<p class="empty-state">${escapeHtml(payload.message || "Sessione lucida.to non pronta.")}</p>`;
     }
-
-    const latest = payload.latest_releases || [];
-    document.querySelector("#latestArtistName").textContent =
-      payload.active_artist || storeArtists[activeArtistIndex]?.name || "Artista";
-    if (latest.length) {
-      latest.forEach((item) => storeItemMap.set(item.id, item));
-      latestGrid.innerHTML = latest.map((item, idx) => storeCardMarkup(item, idx % 6)).join("");
-    } else {
-      latestGrid.innerHTML = '<p class="empty-state">Nessuna uscita recente trovata su questa sorgente.</p>';
-    }
-
+    storeLoading(section, false, payload.message || "Sessione lucida.to non pronta.");
+  } else if (section === "recommended") {
     renderRecommended(payload.recommended || []);
+  } else {
     renderRandomTracks(payload.random_tracks || []);
-    syncPlayButtonsUI();
-    await waitForStoreImages(2500);
-  } catch (error) {
-    showToast(error.message);
-    pagesEl.innerHTML = `<p class="empty-state">${escapeHtml(error.message)}</p>`;
-  } finally {
-    if (refreshBtn) refreshBtn.disabled = false;
-    if (token === storeLoadToken) {
-      setStoreLoading(false);
-    }
   }
+  renderedStore.set(section, { key, at });
+  const ids = new Set(Array.from(document.querySelectorAll(".store-section [data-item-id]"),
+    (element) => element.dataset.itemId));
+  for (const id of storeItemMap.keys()) {
+    if (!ids.has(id)) storeItemMap.delete(id);
+  }
+  syncPlayButtonsUI();
+}
+
+async function loadStoreSection(section) {
+  if (!storeSource || !storeVisible(section)) return;
+  const artist = section === "latest" ? storeArtists[activeArtistIndex]?.name : null;
+  if (section === "latest" && !artist) return;
+  const mode = section === "recommended" ? storeMode : "random";
+  const key = JSON.stringify([storeSource, section, artist || mode]);
+  const pending = storeRequests.get(section);
+  const refresh = pendingStoreRefresh.has(section);
+  if (pending?.key === key) return;
+  cancelStoreRequest(section);
+  const rendered = renderedStore.get(section);
+  const cached = storeCache.get(key);
+  if (!refresh && Date.now() < (storeRetryAfter.get(section) || 0)) return;
+  if (!refresh && rendered?.key === key && Date.now() - rendered.at < STORE_DISPLAY_MS) return;
+  if (!refresh && cached && Date.now() - cached.at < STORE_CACHE_MS) {
+    applyStoreSection(section, key, cached.payload, cached.at);
+    return;
+  }
+
+  const controller = new AbortController();
+  const operation = { key, controller };
+  storeRequests.set(section, operation);
+  storeLoading(section, true);
+  let message = "";
+  try {
+    const path = section === "latest"
+      ? `/api/store/artist-releases?artist=${encodeURIComponent(artist)}`
+      : `/api/store/discover?${new URLSearchParams({ section, mode, refresh: String(refresh) })}`;
+    const payload = await request(path, { signal: controller.signal });
+    if (storeRequests.get(section) !== operation || !storeVisible(section)) return;
+    if (payload.service && payload.service !== storeSource) return;
+    pendingStoreRefresh.delete(section);
+    storeRetryAfter.delete(section);
+    if (storeCache.size >= 32) storeCache.delete(storeCache.keys().next().value);
+    const at = Date.now();
+    storeCache.set(key, { payload, at });
+    applyStoreSection(section, key, payload, at);
+    if (section === "recommended" && payload.lucida_ready === false) message = payload.message || "Sessione non pronta.";
+  } catch (error) {
+    if (controller.signal.aborted || storeRequests.get(section) !== operation) return;
+    pendingStoreRefresh.delete(section);
+    storeRetryAfter.set(section, Date.now() + 15000);
+    message = error.message;
+    if (!renderedStore.has(section)) {
+      document.querySelector(storeSections[section][1]).innerHTML = `<p class="empty-state">${escapeHtml(message)}</p>`;
+    }
+  } finally {
+    if (storeRequests.get(section) === operation) {
+      storeRequests.delete(section);
+      storeLoading(section, false, message);
+    }
+    if (!controller.signal.aborted && section === "artists") {
+      startArtistAutoAdvance();
+      loadStoreSection("latest");
+    }
+    if (!controller.signal.aborted) scheduleStoreExpiry();
+  }
+}
+
+function invalidateStore() {
+  for (const section of storeRequests.keys()) cancelStoreRequest(section);
+  storeCache.clear();
+  storeRetryAfter.clear();
+  for (const rendered of renderedStore.values()) rendered.at = 0;
+  clearTimeout(storeExpiryTimer);
+}
+
+function loadStoreDiscover({ refresh = false } = {}) {
+  if (storeSource !== currentSettings.service) {
+    invalidateStore();
+    pendingStoreRefresh.clear();
+    storeSource = currentSettings.service;
+    storeArtists = [];
+    activeArtistIndex = 0;
+    storeItemMap.clear();
+    renderedStore.clear();
+    prepareStoreSkeletons();
+    document.querySelector("#recommendedDots").innerHTML = "";
+  } else if (refresh) {
+    invalidateStore();
+  }
+  syncStoreVisibility();
 }
 
 /** ---------- Quick Download (+) & Store Album Preview Modal ---------- */
@@ -1009,10 +1004,8 @@ async function quickDownloadItem(item, triggerButton) {
       method: "POST",
       body: JSON.stringify({ track_numbers: numbers }),
     });
-    activeJobs.add(job.id);
-    document.querySelector("#activitySection").hidden = false;
     showToast(`Download avviato: ${item.title}`);
-    pollJob(job.id);
+    showNewDownload(job);
   } catch (error) {
     showToast(error.message);
     loadAccessStatus();
@@ -1190,6 +1183,11 @@ function renderConfirmSheet({
 
 async function openStoreAlbumModal(item) {
   if (!item) return;
+  albumPreviewRequest?.abort();
+  const controller = new AbortController();
+  albumPreviewRequest = controller;
+  const isCurrent = () => albumPreviewRequest === controller && confirmDialog.open
+    && !confirmDialog.classList.contains("is-leaving") && confirmCandidate === item.id;
   confirmIsInteractiveAlbum = true;
   confirmCandidate = item.id;
   confirmTrackNumbers = [];
@@ -1207,13 +1205,16 @@ async function openStoreAlbumModal(item) {
   openConfirmModal();
 
   extractArtworkColor(item.artwork_url || "").then((color) => {
-    if (confirmCandidate === item.id) {
+    if (isCurrent()) {
       confirmDialog.style.setProperty("--sheet-bg", color);
     }
   });
 
   try {
-    const preview = await request(`/api/candidates/${item.id}/preview`, { method: "POST" });
+    const preview = await request(`/api/candidates/${item.id}/preview`, {
+      method: "POST", signal: controller.signal,
+    });
+    if (!isCurrent()) return;
     const availableCount = preview.available_count || 0;
     const label = preview.tracks.length === 1 ? "traccia" : "tracce";
     const artUrl = preview.artwork_url || item.artwork_url || "";
@@ -1228,13 +1229,14 @@ async function openStoreAlbumModal(item) {
     });
     if (artUrl && artUrl !== item.artwork_url) {
       extractArtworkColor(artUrl).then((color) => {
-        if (confirmCandidate === item.id) {
+        if (isCurrent()) {
           confirmDialog.style.setProperty("--sheet-bg", color);
         }
       });
     }
     syncPlayButtonsUI();
   } catch (error) {
+    if (controller.signal.aborted || !isCurrent()) return;
     renderConfirmSheet({
       title: item.title,
       artist: item.artist,
@@ -1544,11 +1546,8 @@ async function startDownload(audioFormat = "flac") {
         format: audioFormat === "atmos" ? "atmos" : "flac",
       }),
     });
-    closeConfirmModal();
-    activeJobs.add(result.id);
-    document.querySelector("#activitySection").hidden = false;
     showToast("Download avviato sul server.");
-    pollJob(result.id);
+    showNewDownload(result);
   } catch (error) {
     showToast(error.message);
   } finally {
@@ -1556,6 +1555,23 @@ async function startDownload(audioFormat = "flac") {
       syncModalTrackSelection(confirmDialog.dataset.allOwned === "true");
     }
   }
+}
+
+function showNewDownload({ id, job }) {
+  if (confirmDialog.open) {
+    clearTimeout(confirmCloseTimer);
+    confirmDialog.close();
+    unlockBodyScroll();
+  }
+  activeJobs.add(id);
+  const row = renderJob(job);
+  row.classList.add("is-new");
+  setTimeout(() => row.classList.remove("is-new"), 1600);
+  requestAnimationFrame(() => row.scrollIntoView({
+    behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth",
+    block: "start",
+  }));
+  pollJob(id);
 }
 
 /** Poll one job until lucidadl reports completion or an error. */
@@ -1576,13 +1592,17 @@ async function pollJob(jobId) {
     if (["complete", "error"].includes(job.status)) {
       activeJobs.delete(jobId);
       if (job.status === "complete") {
-        await Promise.all([loadRecent(), loadStoreDiscover({ refresh: false }), loadAccessStatus()]);
-        showToast(job.format === "atmos" ? job.logs?.at(-1) || "Download completato." : "Download completato.");
+        invalidateStore();
+        void Promise.allSettled([loadRecent(), loadAccessStatus()]);
+        const partial = Object.values(job.tracks || {}).some((track) => track.phase === "error");
+        showToast(partial ? "Download parziale. Alcune tracce non sono state pubblicate."
+          : job.format === "atmos" ? job.logs?.at(-1) || "Download completato." : "Download completato.");
       } else {
         showToast([job.error || "Download non riuscito.", job.browser_error, job.browser_viewer_reason].filter(Boolean).join(" "));
         await loadAccessStatus();
       }
-      removeFinishedJob(jobId);
+      const finished = document.querySelectorAll("#jobList [data-finished]");
+      Array.from(finished).slice(3).forEach((row) => row.remove());
       return;
     }
   } catch (error) {
@@ -1607,13 +1627,31 @@ function renderJob(job) {
     row.dataset.job = job.id;
     list.prepend(row);
   }
-  const status = ({ queued: "In coda", downloading: "Download in corso", complete: "Completato", error: "Non riuscito" })[job.status] || job.status;
-  const tracks = Object.values(job.tracks || {}).map((track) => {
-    const percent = track.progress === null ? null : Math.max(0, Math.min(100, track.progress));
-    const progress = percent === null
-      ? '<div class="download-meter indeterminate"><span></span></div><span class="download-percent">Preparazione...</span>'
-      : `<div class="download-meter"><span style="width:${percent}%"></span></div><span class="download-percent">${percent}%</span>`;
-    return `<div class="job-track"><div class="job-track-heading"><span>${escapeHtml(track.label)}</span><span class="job-track-status">${escapeHtml(track.status)}</span></div><div class="job-progress">${progress}</div></div>`;
+  const allTracks = Object.values(job.tracks || {});
+  const completed = allTracks.filter((track) => track.phase === "complete").length;
+  const finalizing = allTracks.some((track) => track.phase === "finalizing");
+  const terminal = job.status === "complete" || job.status === "error";
+  row.toggleAttribute("data-finished", terminal);
+  const status = ({
+    queued: "In coda",
+    downloading: finalizing ? "Finalizzazione" : "Download in corso",
+    complete: completed < allTracks.length ? "Parziale" : "Completato",
+    error: "Non riuscito",
+  })[job.status] || job.status;
+  const albumProgress = allTracks.length > 1 ? ` · ${completed}/${allTracks.length} tracce` : "";
+  const tracks = allTracks.map((track) => {
+    const percent = Number.isFinite(track.progress) ? Math.max(0, Math.min(100, track.progress)) : null;
+    const phase = terminal && job.status === "error" && track.phase !== "complete" ? "error" : track.phase;
+    const label = ({
+      error: "File non pubblicato", finalizing: "Finalizzazione", transferred: "Trasferito",
+    })[phase] || track.status;
+    const tick = phase === "complete" ? '<span class="job-track-tick" aria-hidden="true">✓</span> ' : "";
+    const progress = phase === "transferred" || phase === "downloading"
+      ? `<div class="job-progress">${percent === null
+        ? '<div class="download-meter indeterminate"><span></span></div>'
+        : `<div class="download-meter"><span style="width:${percent}%"></span></div><span class="download-percent">${percent}%</span>`}</div>`
+      : "";
+    return `<div class="job-track"><div class="job-track-heading"><span>${escapeHtml(track.label)}</span><span class="job-track-status${phase === "error" ? " is-error" : ""}">${tick}${escapeHtml(label)}</span></div>${progress}</div>`;
   }).join("");
   const verification = {
     automatic: "Verifica automatica in corso",
@@ -1627,20 +1665,12 @@ function renderJob(job) {
     .filter(Boolean).map(escapeHtml).join("\n");
   const detailsOpen = row.querySelector("details")?.open ? " open" : "";
   row.innerHTML = `
-    <div class="job-header"><strong>${escapeHtml(job.title)} · ${escapeHtml(job.artist)}</strong><span class="job-status">${escapeHtml(status)}</span></div>
+    <div class="job-header"><strong>${escapeHtml(job.title)} · ${escapeHtml(job.artist)}</strong><span class="job-status">${escapeHtml(status + albumProgress)}</span></div>
     ${verification ? `<p class="job-verification">${escapeHtml(verification)}</p>` : ""}
     ${tracks}
     ${job.status === "error" && job.error ? `<p class="job-error">${escapeHtml(job.error)}</p>` : ""}
     ${logs ? `<details class="job-details"${detailsOpen}><summary>Dettagli</summary><pre class="job-log">${logs}</pre></details>` : ""}`;
-}
-
-/** Remove a finished job and restore the empty message when the queue is clear. */
-function removeFinishedJob(jobId) {
-  const list = document.querySelector("#jobList");
-  [...list.querySelectorAll(".job-row")].find((row) => row.dataset.job === jobId)?.remove();
-  if (!list.querySelector(".job-row")) {
-    list.innerHTML = '<p class="empty-state">Tutto vuoto qui!</p>';
-  }
+  return row;
 }
 
 /** Load and display the twelve newest completed downloads. */
@@ -1720,23 +1750,25 @@ async function saveSettings(event) {
   event.preventDefault();
   const message = document.querySelector("#settingsMessage");
   const previousService = currentSettings.service;
+  const previousFolder = currentSettings.music_folder;
   message.textContent = "Salvataggio...";
   try {
-    await request("/api/settings", {
+    const updated = await request("/api/settings", {
       method: "PUT",
       body: JSON.stringify({
         service: document.querySelector("#serviceSelect").value,
         music_folder: document.querySelector("#musicFolder").value,
       }),
     });
-    await loadSettings();
+    applySettings(updated);
     settingsDialog.close();
     showToast("Impostazioni salvate.");
     if (currentSettings.service !== previousService) {
       clearSearchResultsUI();
-      syncSourceUI(currentSettings.service);
-      await loadAccessStatus();
-      await loadStoreDiscover({ refresh: true });
+      loadAccessStatus();
+    }
+    if (currentSettings.service !== previousService || currentSettings.music_folder !== previousFolder) {
+      loadStoreDiscover({ refresh: true });
     }
   } catch (error) {
     message.textContent = error.message;
@@ -1766,7 +1798,7 @@ async function syncPrepareStatus() {
     if (state.running) {
       accessPollTimer = setTimeout(syncPrepareStatus, 1200);
     } else if (state.status === "ready" || state.ready) {
-      await loadStoreDiscover({ refresh: false });
+      loadStoreDiscover({ refresh: true });
     }
   } catch (error) {
     document.querySelector("#settingsMessage").textContent = error.message;
@@ -1788,7 +1820,7 @@ async function prepareAccess() {
     if (state.running) {
       accessPollTimer = setTimeout(syncPrepareStatus, 800);
     } else if (state.ready) {
-      await loadStoreDiscover({ refresh: false });
+      loadStoreDiscover({ refresh: true });
     }
   } catch (error) {
     message.textContent = error.message;
@@ -1913,6 +1945,10 @@ function bindEvents() {
     }
   });
   confirmDialog.addEventListener("close", () => {
+    if (!confirmDialog.open) {
+      albumPreviewRequest?.abort();
+      albumPreviewRequest = null;
+    }
     confirmDialog.classList.remove("is-entering", "is-leaving");
     unlockBodyScroll();
   });
@@ -2063,11 +2099,6 @@ function bindEvents() {
       const total = storeArtists.length;
       const step = targetProgress < 0 ? 1 : -1;
       nextIndex = ((activeArtistIndex + step) % total + total) % total;
-      const nextArtist = storeArtists[nextIndex];
-      if (nextArtist) {
-        document.querySelector("#latestArtistName").textContent = nextArtist.name;
-        loadArtistReleases(nextArtist.name);
-      }
     }
 
     isSnapAnimating = true;
@@ -2083,6 +2114,7 @@ function bindEvents() {
       if (targetProgress !== 0 && storeArtists.length > 0) {
         activeArtistIndex = nextIndex;
         updateArtistPositionsOnly();
+        loadStoreSection("latest");
       }
       clearCarouselInlineStyles();
       void artistStageEl.offsetWidth;
@@ -2165,12 +2197,16 @@ function bindEvents() {
       document.querySelectorAll(".mode-pill").forEach((b) =>
         b.classList.toggle("is-active", b.dataset.mode === storeMode)
       );
-      loadStoreDiscover({ refresh: true });
+      pendingStoreRefresh.delete("recommended");
+      storeRetryAfter.delete("recommended");
+      loadStoreSection("recommended");
     });
   });
 
   document.querySelector("#refreshStoreBtn").addEventListener("click", () => {
-    loadStoreDiscover({ refresh: true });
+    pendingStoreRefresh.add("recommended");
+    cancelStoreRequest("recommended");
+    loadStoreSection("recommended");
   });
 
   const recScroller = document.querySelector("#recommendedScroller");
@@ -2293,8 +2329,8 @@ function bindEvents() {
 /** Initialize dashboard data and Store discovery. */
 async function initialize() {
   initSplash();
-  ensureStoreStage();
-  setStoreLoading(true);
+  prepareStoreSkeletons();
+  watchStoreVisibility();
   syncRemoteBrowserLinks();
   const cloudflareModalClose = document.querySelector("#cloudflareModalClose");
   const cloudflareModal = document.querySelector("#cloudflare-modal");
@@ -2308,12 +2344,9 @@ async function initialize() {
   window.addEventListener("online", loadAccessStatus);
   window.addEventListener("offline", loadAccessStatus);
   setInterval(loadAccessStatus, 20000);
-  try {
-    await Promise.all([loadSettings(), loadRecent(), loadAccessStatus()]);
-    await loadStoreDiscover({ refresh: false });
-  } catch (error) {
-    showToast(error.message);
-  }
+  loadSettings().then(() => loadStoreDiscover()).catch((error) => showToast(error.message));
+  loadRecent().catch((error) => showToast(error.message));
+  loadAccessStatus();
 }
 
 initialize();

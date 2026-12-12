@@ -94,14 +94,14 @@ button {
 /* ---------- Splash Screen Apple Music ---------- */
 .splash-overlay {
   position: fixed;
-  inset: 0;
-  z-index: 9999;
+  inset: auto 16px 16px auto;
+  z-index: 1;
   display: grid;
   place-items: center;
-  background: var(--splash-bg);
-  cursor: pointer;
-  user-select: none;
-  -webkit-tap-highlight-color: transparent;
+  pointer-events: none;
+  opacity: 0.3;
+  scale: 0.62;
+  transform-origin: bottom right;
 }
 
 .splash-aura {
@@ -408,87 +408,57 @@ button {
   gap: 16px;
 }
 
-/* ---------- Store Dedicated Loading & Aggressive Blur Reveal ---------- */
-.store-discover-stage {
-  position: relative;
-  min-height: 360px;
+/* Store placeholders use the same surfaces and proportions as loaded cards. */
+.store-skeleton {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-column: 1 / -1;
+  gap: 12px;
+  width: 100%;
 }
 
-.store-discover-content {
-  display: flex;
-  flex-direction: column;
-  gap: 28px;
-  opacity: 1;
-  filter: blur(0px);
-  transform: scale(1);
-  transition:
-    opacity 900ms cubic-bezier(0.16, 1, 0.3, 1),
-    filter 900ms cubic-bezier(0.16, 1, 0.3, 1),
-    transform 900ms cubic-bezier(0.16, 1, 0.3, 1);
-  will-change: opacity, filter, transform;
+.store-skeleton span {
+  aspect-ratio: 1;
+  border-radius: 14px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--glass-border);
 }
 
-.store-discover-stage.is-store-loading .store-discover-content {
-  opacity: 0;
-  filter: blur(26px);
-  transform: scale(0.97);
-  pointer-events: none;
-  transition: none;
-}
-
-.store-spinner-overlay {
+.store-skeleton-artists {
   position: absolute;
-  inset: 0;
-  z-index: 5;
-  display: flex;
-  justify-content: center;
-  align-items: flex-start;
-  padding-top: clamp(96px, 22vh, 210px);
-  pointer-events: none;
-  opacity: 0;
-  transform: scale(0.92);
-  transition:
-    opacity 360ms ease,
-    transform 360ms ease;
+  inset: 10px 0;
+  place-items: center;
+  grid-template-columns: 1fr;
 }
 
-.store-discover-stage.is-store-loading .store-spinner-overlay {
-  opacity: 1;
-  transform: scale(1);
+.store-skeleton-artists span {
+  height: 100%;
+  max-height: 100%;
 }
 
-.store-ios-spinner {
-  position: sticky;
-  top: 42vh;
-  width: 44px;
-  height: 44px;
+.store-skeleton-random {
+  grid-template-columns: 1fr;
+  padding: 12px;
 }
 
-.store-ios-spinner span {
-  position: absolute;
-  top: 50%;
-  left: 50%;
-  width: 5px;
-  height: 5px;
-  margin: -2.5px 0 0 -2.5px;
-  border-radius: 50%;
-  background: var(--ink);
-  opacity: 0.16;
-  transform: rotate(calc(var(--dot-index) * 30deg)) translateY(-15px);
-  animation: storeIosDotFade 1s linear infinite;
-  animation-delay: calc((var(--dot-index) - 12) * (1s / 12));
+.store-skeleton-random span {
+  aspect-ratio: auto;
+  height: 42px;
 }
 
-@keyframes storeIosDotFade {
-  0% {
-    opacity: 0.92;
-    transform: rotate(calc(var(--dot-index) * 30deg)) translateY(-15px) scale(1.15);
-  }
-  75%,
-  100% {
-    opacity: 0.14;
-    transform: rotate(calc(var(--dot-index) * 30deg)) translateY(-15px) scale(0.88);
-  }
+.store-request-status {
+  min-height: 1.3em;
+  margin: 0;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.store-offscreen .store-card {
+  animation-play-state: paused !important;
+}
+
+.artist-carousel.store-offscreen .artist-card {
+  transition: none !important;
 }
 
 .hero-header {
@@ -863,19 +833,6 @@ p {
   min-height: 240px;
 }
 
-.latest-releases-loading {
-  grid-column: 1 / -1;
-  min-height: inherit;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-}
-
-.latest-releases-loading .store-ios-spinner {
-  position: relative;
-  top: auto;
-}
-
 /* ---------- Consigliati per te (3 pages x 6 cards) ---------- */
 .recommended-controls {
   display: flex;
@@ -944,7 +901,7 @@ p {
 
 @keyframes storeCardReveal {
   0% {
-    opacity: 0;
+    opacity: 0.45;
     transform: translateY(10px) scale(0.96);
     filter: blur(8px);
   }
@@ -958,11 +915,6 @@ p {
     transform: translateY(0) scale(1);
     filter: none;
   }
-}
-
-body.splash-active .store-card {
-  opacity: 0;
-  transform: translateY(10px) scale(0.96);
 }
 
 body.cards-reveal-ready .store-card {
@@ -1555,8 +1507,33 @@ body.cards-reveal-ready .store-card {
 
 /* ---------- Download Jobs ---------- */
 .job-row {
+  scroll-margin-top: 85px;
   padding: 8px 0;
   border-top: 1px solid var(--line);
+}
+
+.job-row.is-new {
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
+  border-radius: 8px;
+}
+
+.job-track-tick {
+  color: #2ca56a;
+  color: light-dark(#137443, #56d991);
+  font-weight: 700;
+}
+
+.job-track-status.is-error {
+  color: var(--accent);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html { scroll-behavior: auto; }
+
+  body.cards-reveal-ready .store-card {
+    animation: none;
+  }
 }
 
 .job-row:first-child {
@@ -2390,10 +2367,6 @@ body.modal-scroll-lock {
 
   .layout {
     padding: 8px 16px 110px;
-    gap: 22px;
-  }
-
-  .store-discover-content {
     gap: 22px;
   }
 
