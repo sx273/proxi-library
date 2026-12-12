@@ -2694,8 +2694,7 @@ def _preview_track_identity(track):
     return {**_public_identity(track, "track"),
             "disc_number": intelligence.positive(fields.get("disc_number") or fields.get("discNumber")),
             "track_number": intelligence.positive(fields.get("track_number") or fields.get("trackNumber")),
-            "explicit": fields.get("explicit"),
-            "availability": {"flac": None, "atmos": track.get("catalog_atmos")}}
+            "explicit": fields.get("explicit")}
 
 
 async def _preview_with_ownership(candidate_id: str, candidate: dict[str, Any]) -> dict[str, Any]:
@@ -2736,55 +2735,6 @@ async def preview_candidate(request: Request, candidate_id: str):
     return await _cancel_on_disconnect(request, _load_candidate_preview(candidate_id))
 
 
-@app.post("/api/candidates/{candidate_id}/atmos")
-async def candidate_album_atmos(candidate_id: str, numbers: list[int]):
-    """Resolve missing evidence in one bounded batch per album selection."""
-    _prune_candidates()
-    candidate = _candidates.get(candidate_id)
-    if not candidate or candidate["service"] != "proxi-mornye" or not candidate.get("preview"):
-        raise HTTPException(404, "Risultato scaduto. Riavvia l’anteprima.")
-    preview = candidate["preview"]
-    tracks = {track["number"]: track for track in preview["tracks"] if track["available"]}
-    selected = set(numbers)
-    if not selected or not selected <= tracks.keys():
-        raise HTTPException(422, "Seleziona tracce disponibili.")
-    async with candidate.setdefault("atmos_check_lock", asyncio.Lock()):
-        if candidate.get("preview") is not preview:
-            return {"tracks": {}}
-        now = time.monotonic()
-        unknown = [track for track in tracks.values() if track["availability"]["atmos"] is None]
-        pending = selected & {track["number"] for track in unknown
-                              if now - track.get("atmos_checked_at", float("-inf")) >= 60}
-        check_edition = candidate["kind"] == "album" and now - candidate.get(
-            "atmos_edition_checked_at", float("-inf")
-        ) >= 60
-        if pending and candidate["kind"] == "album":
-            scope = unknown if check_edition else [track for track in unknown if track["number"] in pending]
-            album = {
-                "title": preview["title"], "artist": preview["artist"],
-                "album_url": candidate["item"].get("album_url") or candidate["item"].get("url"),
-                "raw": candidate["item"].get("raw"),
-                "count": len(preview["tracks"]) if candidate.get("complete_tracklist") else None,
-            }
-            evidence = await mornye_service.probe_atmos_album(
-                album, scope, check_edition=check_edition, selected=pending,
-            )
-            if candidate.get("preview") is not preview:
-                return {"tracks": {}}
-            checked = time.monotonic()
-            if check_edition:
-                candidate["atmos_edition_checked_at"] = checked
-            for number in pending | evidence.keys():
-                tracks[number]["atmos_checked_at"] = checked
-                if evidence.get(number) is not None:
-                    tracks[number]["availability"]["atmos"] = evidence[number]
-            logger.info("Atmos catalogue: album=%r selection=%d confirmed=%d unknown=%d",
-                        preview["album"], len(selected),
-                        sum(tracks[n]["availability"]["atmos"] is True for n in selected),
-                        sum(tracks[n]["availability"]["atmos"] is None for n in selected))
-        return {"tracks": {number: track["availability"]["atmos"] for number, track in tracks.items()}}
-
-
 async def _load_candidate_preview(candidate_id: str) -> dict[str, Any]:
     """Resolve availability and reuse recent album metadata with current ownership."""
     _prune_candidates()
@@ -2792,7 +2742,7 @@ async def _load_candidate_preview(candidate_id: str) -> dict[str, Any]:
     if not candidate:
         raise HTTPException(status_code=404, detail="Risultato scaduto. Ripeti la ricerca.")
     if (
-        candidate.get("preview")
+        candidate["kind"] == "album" and candidate.get("preview")
         and time.monotonic() - candidate.get("preview_loaded_at", -60) < 60
     ):
         return await _preview_with_ownership(candidate_id, candidate)
@@ -2857,7 +2807,6 @@ async def _load_candidate_preview(candidate_id: str) -> dict[str, Any]:
         candidate["complete_tracklist"] = mornye_preview.get("complete_tracklist", False)
         candidate["track_urls"] = track_urls
         candidate["preview_loaded_at"] = time.monotonic()
-        candidate.pop("atmos_edition_checked_at", None)
         return await _preview_with_ownership(candidate_id, candidate)
 
     client, country = await _open_client(candidate["service"])
@@ -3138,12 +3087,6 @@ async def confirm_download(
 
     if candidate["service"] == "proxi-mornye" and mornye_service.suspended_sources(audio_format)["blocked"]:
         raise HTTPException(409, "Tutte le sorgenti per questo formato sono temporaneamente sospese.")
-    if audio_format == "atmos":
-        evidence = [track.get("availability", {}).get("atmos") for track in selected_tracks]
-        if candidate["service"] != "proxi-mornye" or any(value is False for value in evidence):
-            raise HTTPException(409, "Dolby Atmos non disponibile per tutte le tracce selezionate.")
-        if any(value is not True for value in evidence):
-            raise HTTPException(409, "Dolby Atmos non ancora confermato per tutte le tracce selezionate.")
     job_id = uuid.uuid4().hex
     job = {
         "id": job_id,

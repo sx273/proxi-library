@@ -1466,11 +1466,15 @@ function renderConfirmSheet({
   tracks = null,
   selectedNumbers = null,
   allAlreadyOwned = false,
+  dolbyAtmos = null,
   errorMessage = "",
 }) {
+  confirmDolbyAtmos = Boolean(dolbyAtmos);
   confirmPendingFormat = null;
   confirmDialog.dataset.allOwned = allAlreadyOwned ? "true" : "false";
   confirmSheetTracks = tracks;
+  const mornye = currentSettings.service === "proxi-mornye";
+  const dual = mornye && confirmDolbyAtmos;
   const heroArt = artworkUrl
     ? `<img class="sheet-cover" src="/api/artwork?url=${encodeURIComponent(artworkUrl)}" alt="${escapeHtml(title)}">`
     : '<div class="sheet-cover sheet-cover-fallback" aria-hidden="true">♫</div>';
@@ -1558,7 +1562,9 @@ function renderConfirmSheet({
     meta, tracks && "Lossless",
   ].filter(Boolean).join("  ·  ");
   confirmDialog.querySelector("#confirmOwnership").innerHTML = ownershipMark({ ownership });
-  setConfirmAtmos(false);
+  confirmDialog.dataset.dolbyAtmos = String(dual);
+  const atmosButton = confirmDialog.querySelector('[data-choose-format="atmos"]');
+  atmosButton.setAttribute("aria-hidden", String(!dual));
   const list = confirmDialog.querySelector("#confirmTracks");
   const finishShimmer = fadeSkeletons(list);
   list.innerHTML = tracksBody;
@@ -1572,6 +1578,7 @@ function renderConfirmSheet({
   }
   if (tracks) {
     syncModalTrackSelection(allAlreadyOwned);
+    if (updating && mornye && confirmDolbyAtmos) refreshMenuSuspension("atmos");
   }
 }
 
@@ -1625,6 +1632,7 @@ async function openStoreAlbumModal(item, origin, loadedPreview = null) {
       artworkUrl: artUrl,
       tracks: preview.tracks,
       allAlreadyOwned: Boolean(preview.already_downloaded),
+      dolbyAtmos: preview.dolby_atmos,
     });
     syncPlayButtonsUI();
     void refreshVisibleOwnership();
@@ -1642,75 +1650,18 @@ async function openStoreAlbumModal(item, origin, loadedPreview = null) {
   }
 }
 
-function setConfirmAtmos(available) {
-  const changed = confirmDolbyAtmos !== available;
-  confirmDolbyAtmos = available;
-  confirmDialog.dataset.dolbyAtmos = String(available);
-  confirmDialog.querySelector('[data-choose-format="atmos"]').setAttribute("aria-hidden", String(!available));
-  if (!available && confirmPendingFormat === "atmos") closeFormatPickerOverlay();
-  if (changed && available && confirmDialog.open) void refreshMenuSuspension("atmos");
-}
-
-function selectionSupportsAtmos(tracks, numbers) {
-  return numbers.length > 0 && numbers.every(number =>
-    tracks?.some(track => track.number === number && track.availability?.atmos === true)
-  );
-}
-
-const checkedAtmosTracks = new WeakMap();
-let pendingAtmosCheck = null;
-
-async function refineSelectedAtmos() {
-  const panel = confirmSheetItem;
-  const tracks = confirmSheetTracks;
-  if (!confirmDialog.open || panel?.kind !== "album" || currentSettings.service !== "proxi-mornye"
-      || !tracks || pendingAtmosCheck?.panel === panel) return;
-  const selected = tracks.filter(track => confirmTrackNumbers.includes(track.number));
-  if (selected.some(track => track.availability?.atmos === false)) return;
-  const unresolved = selected.filter(track => track.availability?.atmos == null);
-  const pending = unresolved.filter(track => Date.now() - (checkedAtmosTracks.get(track) ?? -Infinity) >= 60000);
-  if (!pending.length) return;
-
-  const operation = { panel };
-  const id = confirmCandidate;
-  pendingAtmosCheck = operation;
-  try {
-    const result = await request(`/api/candidates/${encodeURIComponent(id)}/atmos`, {
-      method: "POST",
-      body: JSON.stringify(pending.map(track => track.number)),
-    });
-    if (confirmDialog.open && confirmSheetItem === panel && confirmCandidate === id) {
-      for (const track of tracks) {
-        const status = result.tracks?.[track.number];
-        if (typeof status === "boolean") track.availability = { ...track.availability, atmos: status };
-      }
-    }
-  } catch {
-    // A failed catalogue check leaves availability unknown.
-  } finally {
-    pending.forEach(track => checkedAtmosTracks.set(track, Date.now()));
-    if (pendingAtmosCheck === operation) pendingAtmosCheck = null;
-    if (confirmDialog.open && confirmSheetItem === panel && confirmCandidate === id) {
-      syncModalTrackSelection(confirmDialog.dataset.allOwned === "true");
-    }
-  }
-}
-
 function syncModalTrackSelection(allAlreadyOwned = false) {
   const container = document.querySelector("#confirmTracks");
   if (!container) return;
   const choices = [...container.querySelectorAll(".track-choice:not(:disabled)")];
   const selected = choices.filter((c) => c.checked);
   confirmTrackNumbers = selected.map((c) => Number(c.value));
-  setConfirmAtmos(currentSettings.service === "proxi-mornye" &&
-    selectionSupportsAtmos(confirmSheetTracks, confirmTrackNumbers));
   const count = container.querySelector(".modal-selection-count");
   container.querySelector("#sheetToggleSelectAll").disabled = selected.length === choices.length;
   container.querySelector("#sheetClearSelection").disabled = !selected.length;
   count.textContent = !choices.length && allAlreadyOwned ? "Già in libreria"
     : selected.length === 1 ? "1 selezionata" : `${selected.length} selezionate`;
   renderMenuSuspensions();
-  void refineSelectedAtmos();
 }
 
 /** ---------- Search Results & Tracklist Preview ---------- */
@@ -2014,7 +1965,6 @@ function openConfirmModal() {
     renderMenuSuspensions();
     refreshMenuSuspension("flac");
     if (atmosphereAvailable) refreshMenuSuspension("atmos");
-    else void refineSelectedAtmos();
   }
   albumMotion?.cancel();
   albumMotion = reducedMotion.matches ? null : confirmDialog.animate([
@@ -2066,6 +2016,7 @@ function openConfirmation(row) {
     ownership: preview.ownership,
     selectedNumbers: confirmTrackNumbers,
     allAlreadyOwned: Boolean(preview.already_downloaded),
+    dolbyAtmos: preview.dolby_atmos,
   });
   openConfirmModal();
   syncPlayButtonsUI();
@@ -2206,8 +2157,7 @@ function closeFormatPickerOverlay() {
 
 /** Submit the user's explicit confirmation and start polling the new download. */
 async function startDownload(audioFormat = "flac") {
-  if (!confirmCandidate || downloadSubmitting || menuSuspensions.get(audioFormat)?.blocked
-      || (audioFormat === "atmos" && !confirmDolbyAtmos)) return;
+  if (!confirmCandidate || downloadSubmitting || menuSuspensions.get(audioFormat)?.blocked) return;
   if (!confirmTrackNumbers.length) {
     showToast("Seleziona almeno una traccia.");
     return;
