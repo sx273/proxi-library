@@ -1,7 +1,7 @@
 name: proxi-library-mornye
 services:
   proxi-library-mornye:
-    image: ghcr.io/sx273/proxi-library:newengine
+    image: ghcr.io/sx273/proxi-library:newengine-ui
     container_name: proxi-library-mornye
     restart: unless-stopped
     network_mode: bridge

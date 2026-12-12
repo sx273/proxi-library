@@ -2,7 +2,7 @@
 <html lang="it">
   <head>
     <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
     <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)" />
@@ -17,7 +17,7 @@
       rel="stylesheet"
     />
     <link rel="preload" href="/static/note_home.png" as="image" media="(prefers-reduced-motion: no-preference)">
-    <link rel="stylesheet" href="/static/styles.css?v=16" />
+    <link rel="stylesheet" href="/static/styles.css?v=17" />
   </head>
   <body>
     <div id="splashOverlay" class="splash-overlay" aria-hidden="true" inert>
@@ -34,7 +34,7 @@
 
     <div class="ambient-bg" aria-hidden="true"></div>
 
-    <header class="topbar">
+    <header id="store" class="topbar">
       <a class="brand" href="/" aria-label="Proxy-Library, home">
         <span class="brand-mark" aria-hidden="true">
           <svg viewBox="0 0 84 84" xmlns="http://www.w3.org/2000/svg">
@@ -164,11 +164,13 @@
         </div>
 
         <div class="artist-carousel" id="artistCarousel" tabindex="0" aria-roledescription="carousel">
+          <div class="artist-light" aria-hidden="true"><i></i><i></i></div>
           <div class="artist-stage" id="artistStage">
             <p class="empty-state">Caricamento artisti...</p>
           </div>
         </div>
 
+        <div class="artist-dots" aria-hidden="true"><i></i><i></i><i></i></div>
         <div class="latest-releases glass-card" id="latestReleasesSection">
           <div class="latest-header">
             <div>
@@ -240,7 +242,7 @@
         </div>
       </section>
 
-      <section class="recent-section glass-card">
+      <section id="recent" class="recent-section glass-card">
         <div class="section-heading recent-heading">
           <div>
             <p class="eyebrow">APPENA AGGIUNTE</p>
@@ -259,6 +261,11 @@
       </footer>
     </main>
 
+    <nav class="dock" aria-label="Sezioni">
+      <a href="#store" aria-current="location"><svg viewBox="0 0 24 24"><path d="M4 10v11h16V10M2 8l2-5h16l2 5a3.35 3.35 0 0 1-6.67 0 3.34 3.34 0 0 1-6.66 0A3.35 3.35 0 0 1 2 8ZM9 21v-6h6v6"/></svg>Store</a>
+      <a href="#activitySection"><svg viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M3 16v4h18v-4"/></svg>Download</a>
+      <a href="#recent"><svg viewBox="0 0 24 24"><path d="M3 11a9 9 0 1 1 2 7M3 5v6h6m3-4v5l4 2"/></svg>Recenti</a>
+    </nav>
     <div class="mini-player glass-card" id="miniPlayer" hidden aria-live="polite">
       <div class="mini-player-art" id="miniPlayerArt"></div>
       <div class="mini-player-info">
@@ -331,7 +338,7 @@
       </form>
     </dialog>
 
-    <dialog class="confirm-dialog" id="confirmDialog">
+    <dialog aria-labelledby="confirmTitle" class="confirm-dialog" id="confirmDialog">
       <div class="confirm-inner">
         <p class="eyebrow">ANTEPRIMA &amp; DOWNLOAD</p>
         <h2 id="confirmTitle">Aggiungere alla raccolta?</h2>
@@ -374,6 +381,6 @@
     </dialog>
 
     <div class="toast" id="toast" role="status" aria-live="polite"></div>
-    <script src="/static/app.js?v=20" defer></script>
+    <script src="/static/app.js?v=21" defer></script>
   </body>
 </html>

@@ -1,5 +1,6 @@
 services:
   proxi-library:
+    image: ghcr.io/sx273/proxi-library:newengine-ui
     build: .
     container_name: proxi-library
     restart: unless-stopped

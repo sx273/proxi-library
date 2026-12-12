@@ -162,9 +162,7 @@ function syncSourceUI(service) {
   const serviceSelectEl = document.querySelector("#serviceSelect");
   if (serviceSelectEl) serviceSelectEl.value = service;
   if (searchInput) {
-    searchInput.placeholder = isMornye
-      ? "Cerca artista, brano o album su Proxi-Mornye..."
-      : "Cerca artista, brano o album su lucida.to...";
+    searchInput.placeholder = "Cerca artista, brano o album";
   }
   const verifiedChip = document.querySelector("#verifiedSourceChip");
   if (verifiedChip) {
@@ -556,6 +554,80 @@ function getSignedSlotOffset(index, activeIndex, total) {
   return diff;
 }
 
+const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
+const artworkPalette = new Map();
+
+function sampleArtwork(image) {
+  if (!image?.naturalWidth) return null;
+  if (artworkPalette.has(image.src)) return artworkPalette.get(image.src);
+  try {
+    const canvas = document.createElement("canvas");
+    canvas.width = canvas.height = 16;
+    const ctx = canvas.getContext("2d");
+    ctx.drawImage(image, 0, 0, 16, 16);
+    const pixels = ctx.getImageData(0, 0, 16, 16).data;
+    const bins = new Map();
+    const base = [0, 0, 0];
+    let count = 0;
+    for (let i = 0; i < pixels.length; i += 4) {
+      const [r,g,b,a] = pixels.subarray(i, i + 4);
+      if (a < 128) continue;
+      const weight = i >= 672 ? 3 : 1;
+      count += weight;
+      base[0] += r * weight;
+      base[1] += g * weight;
+      base[2] += b * weight;
+      const chroma = Math.max(r,g,b) - Math.min(r,g,b);
+      if (chroma < 28) continue;
+      const key = (r >> 6) * 16 + (g >> 6) * 4 + (b >> 6);
+      const bin = bins.get(key) || { score: 0, color: [r,g,b] };
+      bin.score += chroma * weight;
+      bins.set(key, bin);
+    }
+    if (!count) return null;
+    const dominant = [...bins.values()].sort((a,b) => b.score - a.score)[0];
+    const rgb = values => "rgb(" + values.map(Math.round).join(" ") + ")";
+    const [r,g,b] = dominant?.color || [72,67,79];
+    const factor = Math.min(1, 117 / (.299*r + .587*g + .114*b));
+    const palette = {
+      base: rgb(base.map(value => value / count)),
+      accent: dominant ? rgb(dominant.color) : null,
+      // Limit luminance on bright artwork without desaturating deep hues.
+      shade: rgb([r,g,b].map(value => value * factor)),
+    };
+    if (artworkPalette.size >= 48) artworkPalette.delete(artworkPalette.keys().next().value);
+    artworkPalette.set(image.src, palette);
+    return palette;
+  } catch {
+    return null;
+  }
+}
+
+function whenLoaded(image, callback) {
+  if (!image) return;
+  if (image.complete) callback();
+  else image.addEventListener("load", callback, { once: true });
+}
+
+function lightArtist(stage) {
+  const active = stage.querySelector('[data-pos="active"]');
+  stage.querySelectorAll(".artist-card").forEach(card => {
+    card.tabIndex = Math.abs(Number(card.dataset.slotOffset)) <= 1 ? 0 : -1;
+  });
+  const image = active?.querySelector("img");
+  const reflection = stage.querySelector(".artist-reflection");
+  if (reflection) reflection.style.backgroundImage = "none";
+  const lights = stage.parentElement.querySelectorAll(".artist-light i");
+  const next = lights[0].classList.contains("lit") ? lights[1] : lights[0];
+  if (!image) lights.forEach(light => light.classList.remove("lit"));
+  whenLoaded(image, () => {
+    if (!image.naturalWidth || !active.isConnected || active.dataset.pos !== "active") return;
+    if (reflection) reflection.style.backgroundImage = 'url("' + image.src + '")';
+    next.style.setProperty("--light", sampleArtwork(image)?.accent || "#ff305a");
+    lights.forEach(light => light.classList.toggle("lit", light === next));
+  });
+}
+
 function renderArtistCarousel() {
   const stage = document.querySelector("#artistStage");
   if (!storeArtists.length) {
@@ -577,6 +649,8 @@ function renderArtistCarousel() {
       </button>`;
     })
     .join("");
+  stage.insertAdjacentHTML("beforeend", '<span class="artist-reflection" aria-hidden="true"></span>');
+  lightArtist(stage);
 }
 
 function updateArtistPositionsOnly() {
@@ -593,6 +667,7 @@ function updateArtistPositionsOnly() {
     card.dataset.pos = getCardPosition(index, activeArtistIndex, total);
     card.dataset.slotOffset = String(getSignedSlotOffset(index, activeArtistIndex, total));
   });
+  lightArtist(stage);
 }
 
 function applyArtistReleasesPayload(artistName, payload) {
@@ -608,7 +683,7 @@ function applyArtistReleasesPayload(artistName, payload) {
     return;
   }
   items.forEach((item) => storeItemMap.set(item.id, item));
-  grid.innerHTML = items.map((item, idx) => storeCardMarkup(item, idx % 6)).join("");
+  grid.innerHTML = items.map(storeCardMarkup).join("");
   syncPlayButtonsUI();
 }
 
@@ -638,7 +713,7 @@ function scheduleResumeArtistCarousel(delayMs = 3200) {
 }
 
 function startArtistAutoAdvance() {
-  const canRotate = storeVisible("carousel") && !artistUserPaused && storeArtists.length > 1;
+  const canRotate = storeVisible("carousel") && !reducedMotion.matches && !artistUserPaused && storeArtists.length > 1;
   if (!canRotate) {
     clearInterval(artistAutoTimer);
     artistAutoTimer = null;
@@ -650,7 +725,7 @@ function startArtistAutoAdvance() {
 }
 
 /** ---------- Store Cards, Consigliati per te (3x6) & Brani casuali ---------- */
-function storeCardMarkup(item, index = 0) {
+function storeCardMarkup(item) {
   const isTrack = item.kind === "track";
   const badge = isTrack ? "Brano" : "Album";
   const previewKey = `store:${item.id}`;
@@ -661,10 +736,10 @@ function storeCardMarkup(item, index = 0) {
   const quickAction = isDownloaded
     ? `<button class="card-quick-add is-downloaded" type="button" disabled aria-label="Già presente" title="Già presente">✓</button>`
     : `<button class="card-quick-add" type="button" data-action="quick-add" data-item-id="${escapeHtml(item.id)}" aria-label="Scarica ${escapeHtml(item.title)}" title="Scarica">+</button>`;
-  const downloadedTag = isDownloaded
+  const downloadedTag = isDownloaded && !isTrack
     ? `<span class="downloaded-badge card-downloaded-badge">Già presente</span>`
     : "";
-  return `<article class="store-card${isDownloaded ? " is-downloaded" : ""}" data-item-id="${escapeHtml(item.id)}" style="--card-i:${index}">
+  return `<article class="store-card${isDownloaded ? " is-downloaded" : ""}" data-item-id="${escapeHtml(item.id)}">
     <div class="store-card-media" data-action="inspect" data-item-id="${escapeHtml(item.id)}">
       ${artworkMarkup(item.artwork_url, item.title)}
       <span class="store-card-kind">${badge}</span>
@@ -672,10 +747,10 @@ function storeCardMarkup(item, index = 0) {
       ${downloadedTag}
       ${playBtn}
     </div>
-    <div class="store-card-body" data-action="inspect" data-item-id="${escapeHtml(item.id)}">
-      <p class="store-card-title">${escapeHtml(item.title)}</p>
-      <p class="store-card-artist">${escapeHtml(item.artist)}</p>
-    </div>
+    <button type="button" class="store-card-body" data-action="inspect" data-item-id="${escapeHtml(item.id)}">
+      <span class="store-card-title">${escapeHtml(item.title)}</span>
+      <span class="store-card-artist">${escapeHtml(item.artist)}</span>
+    </button>
   </article>`;
 }
 
@@ -700,7 +775,7 @@ function renderRecommended(items) {
   pagesEl.innerHTML = pages
     .map(
       (chunk) =>
-        `<div class="recommended-page">${chunk.map((item, idx) => storeCardMarkup(item, idx)).join("")}</div>`
+        `<div class="recommended-page">${chunk.map(storeCardMarkup).join("")}</div>`
     )
     .join("");
 
@@ -768,11 +843,11 @@ function storeVisible(section) {
   return visibleStoreSections.has(section) && storeUncovered();
 }
 
-function latestSkeletons() {
+function latestSkeletons(count = 8) {
   return `<div class="store-card latest-skeleton-card" aria-hidden="true">
     <div class="store-card-media"></div>
     <div class="store-card-body"><span></span><span></span></div>
-  </div>`.repeat(8);
+  </div>`.repeat(count);
 }
 
 function prepareStoreSkeletons() {
@@ -780,6 +855,7 @@ function prepareStoreSkeletons() {
     const grid = document.querySelector(target);
     delete grid.dataset.artistKey;
     grid.innerHTML = section === "latest" ? latestSkeletons()
+      : section === "recommended" ? '<div class="recommended-page">' + latestSkeletons(6) + "</div>"
       : `<div class="store-skeleton store-skeleton-${section}" aria-hidden="true">${"<span></span>".repeat(section === "artists" ? 1 : 3)}</div>`;
     grid.setAttribute("aria-busy", "true");
   }
@@ -880,6 +956,9 @@ function applyStoreSection(section, key, payload, at) {
     renderRecommended(payload.recommended || []);
   } else {
     renderRandomTracks(payload.random_tracks || []);
+  }
+  if (section !== "artists") {
+    revealVisible(document.querySelector(storeSections[section][1]), ".store-card:not(.latest-skeleton-card), .random-track-row");
   }
   renderedStore.set(section, { key, at });
   const ids = new Set(Array.from(document.querySelectorAll(".store-section [data-item-id]"),
@@ -1005,7 +1084,7 @@ async function quickDownloadItem(item, triggerButton) {
     return;
   }
   if (item.kind === "album") {
-    await openStoreAlbumModal(item);
+    await openStoreAlbumModal(item, triggerButton);
     return;
   }
 
@@ -1028,7 +1107,7 @@ async function quickDownloadItem(item, triggerButton) {
       body: JSON.stringify({ track_numbers: numbers }),
     });
     showToast(`Download avviato: ${item.title}`);
-    showNewDownload(job);
+    showNewDownload(job, item.artwork_url);
   } catch (error) {
     showToast(error.message);
     loadAccessStatus();
@@ -1040,56 +1119,47 @@ async function quickDownloadItem(item, triggerButton) {
   }
 }
 
-function extractArtworkColor(artworkUrl) {
-  const FALLBACK = "#1c1c1e";
-  if (!artworkUrl) return Promise.resolve(FALLBACK);
-  return new Promise((resolve) => {
-    const img = new Image();
-    img.crossOrigin = "anonymous";
-    img.onload = () => {
-      try {
-        const canvas = document.createElement("canvas");
-        canvas.width = 16;
-        canvas.height = 16;
-        const ctx = canvas.getContext("2d");
-        if (!ctx) {
-          resolve(FALLBACK);
-          return;
-        }
-        ctx.drawImage(img, 0, 0, 16, 16);
-        const { data } = ctx.getImageData(0, 0, 16, 16);
-        let r = 0;
-        let g = 0;
-        let b = 0;
-        let count = 0;
-        for (let i = 0; i < data.length; i += 4) {
-          if (data[i + 3] < 128) continue;
-          r += data[i];
-          g += data[i + 1];
-          b += data[i + 2];
-          count++;
-        }
-        if (!count) {
-          resolve(FALLBACK);
-          return;
-        }
-        r = Math.round(r / count);
-        g = Math.round(g / count);
-        b = Math.round(b / count);
-        const maxLum = 0.38;
-        const lum = (0.299 * r + 0.587 * g + 0.114 * b) / 255;
-        const factor = lum > maxLum ? (maxLum / lum) * 0.72 : 0.72;
-        r = Math.max(14, Math.round(r * factor));
-        g = Math.max(14, Math.round(g * factor));
-        b = Math.max(14, Math.round(b * factor));
-        resolve(`rgb(${r}, ${g}, ${b})`);
-      } catch {
-        resolve(FALLBACK);
-      }
-    };
-    img.onerror = () => resolve(FALLBACK);
-    img.src = `/api/artwork?url=${encodeURIComponent(artworkUrl)}`;
+function lightAlbum(image) {
+  whenLoaded(image, () => {
+    if (!image.isConnected) return;
+    const palette = sampleArtwork(image);
+    if (!palette) return;
+    confirmDialog.style.setProperty("--album-base", palette.base);
+    confirmDialog.style.setProperty("--album-light", palette.accent || palette.base);
+    confirmDialog.style.setProperty("--album-shade", palette.shade);
   });
+}
+
+// Observe only pending entrances. Replacing a section releases its old observer.
+const entrances = new WeakMap();
+function revealVisible(container, selector, tracks = false) {
+  entrances.get(container)?.disconnect();
+  if (reducedMotion.matches) return;
+  const observer = new IntersectionObserver(entries => {
+    let order = 0;
+    for (const { target, isIntersecting } of entries) {
+      if (!isIntersecting) continue;
+      observer.unobserve(target);
+      if (reducedMotion.matches || (!tracks && !storeUncovered())) continue;
+      const delay = Math.min(order++, tracks ? 6 : 5) * (tracks ? 30 : 40);
+      const blur = order <= 7;
+      target.animate([
+        { opacity: 0, transform: "translateY(10px)", filter: !blur ? "none" : tracks ? "blur(3.5px)" : "blur(5.5px)" },
+        { opacity: 1, transform: "none", filter: "blur(0px)" },
+      ], { duration: tracks ? 310 : 370, delay, fill: "backwards", easing: "cubic-bezier(.2,.8,.2,1)" });
+    }
+  });
+  entrances.set(container, observer);
+  const observe = () => container.querySelectorAll(selector).forEach(node => observer.observe(node));
+  if (!tracks && document.body.classList.contains("splash-active") &&
+      !document.body.classList.contains("cards-reveal-ready")) {
+    const ready = new MutationObserver(() => {
+      if (!document.body.classList.contains("cards-reveal-ready")) return;
+      ready.disconnect();
+      if (entrances.get(container) === observer) observe();
+    });
+    ready.observe(document.body, { attributes: true, attributeFilter: ["class"] });
+  } else observe();
 }
 
 function renderConfirmSheet({
@@ -1100,29 +1170,18 @@ function renderConfirmSheet({
   tracks = null,
   selectedNumbers = null,
   allAlreadyOwned = false,
-  dolbyAtmos = false,
+  dolbyAtmos = null,
   errorMessage = "",
-  heroTrack = null,
 }) {
   confirmDolbyAtmos = Boolean(dolbyAtmos);
   confirmPendingFormat = null;
   confirmDialog.dataset.allOwned = allAlreadyOwned ? "true" : "false";
-  confirmDialog.dataset.dolbyAtmos = confirmDolbyAtmos ? "true" : "false";
-  const showAtmosLogo = currentSettings.service === "proxi-mornye" && confirmDolbyAtmos;
-  const dolbyLogoMarkup = showAtmosLogo
-    ? '<img src="/static/dolby_logo.png" alt="Dolby Atmos" class="sheet-dolby-logo">'
-    : "";
+  const mornye = currentSettings.service === "proxi-mornye";
+  const unknown = mornye && dolbyAtmos == null;
+  const dual = mornye && (unknown || confirmDolbyAtmos);
   const heroArt = artworkUrl
     ? `<img class="sheet-cover" src="/api/artwork?url=${encodeURIComponent(artworkUrl)}" alt="${escapeHtml(title)}">`
     : '<div class="sheet-cover sheet-cover-fallback" aria-hidden="true">♫</div>';
-
-  const heroTrackPayload = heroTrack || (tracks && tracks.find((t) => t.available) || (tracks && tracks[0])) || {
-    key: `sheet:${title}:${artist}`,
-    title,
-    artist,
-    artwork_url: artworkUrl || "",
-    preview_url: "",
-  };
 
   let tracksBody = "";
   if (errorMessage) {
@@ -1133,59 +1192,44 @@ function renderConfirmSheet({
   } else {
     tracksBody = `
       <div class="sheet-select-bar">
-        <label class="select-all-label"><input class="select-all modal-select-all" type="checkbox" checked> Seleziona tutte</label>
-        <span class="selection-count modal-selection-count"></span>
+        <button id="sheetToggleSelectAll" type="button">Seleziona tutte</button>
+        <button id="sheetClearSelection" type="button">Deseleziona tutte</button>
+        <span class="selection-count modal-selection-count" aria-live="polite"></span>
       </div>
       ${trackListMarkup(tracks, true)}`;
   }
 
-  confirmDialog.innerHTML = `
-    <div class="sheet-scroll">
-      <div class="sheet-hero">
-        ${heroArt}
-        <div class="sheet-hero-fade" aria-hidden="true"></div>
-        <button id="rejectDownload" class="sheet-close-btn" type="button" aria-label="Chiudi">✕</button>
+  // Keep the hero, scroll position and transition alive while the preview resolves.
+  const updating = confirmDialog.open && confirmDialog.querySelector(".sheet-scroll");
+  if (!updating) {
+    confirmDialog.style.removeProperty("--album-base");
+    confirmDialog.style.removeProperty("--album-light");
+    confirmDialog.style.removeProperty("--album-shade");
+    confirmDialog.innerHTML = `
+      <div class="sheet-toolbar">
+        <button id="rejectDownload" class="sheet-close-btn" type="button" aria-label="Chiudi"><svg viewBox="0 0 24 24"><path d="m15 4-8 8 8 8"/></svg></button>
+        <strong aria-hidden="true"></strong>
       </div>
-      <div class="sheet-header">
-        <h2 id="confirmTitle">${escapeHtml(title)}</h2>
-        ${dolbyLogoMarkup}
-        <p class="sheet-artist">${escapeHtml(artist)}</p>
-        <p id="confirmSubtitle" class="sheet-meta">${escapeHtml(meta)}</p>
-        <p id="downloadPauseNotice" class="job-warning" hidden></p>
-        <div class="sheet-cta-row">
-          <button
-            id="sheetToggleSelectAll"
-            class="sheet-select-pill"
-            type="button"
-            ${tracks ? "" : "disabled"}
-          >Seleziona tutte</button>
-          <button
-            id="acceptDownload"
-            class="sheet-download-pill"
-            type="button"
-            disabled
-          >${errorMessage ? "Non disponibile" : tracks ? "Scarica selezionate" : "Caricamento..."}</button>
-        </div>
-      </div>
-      <div class="sheet-tracks-wrap">
-        <div id="confirmTracks" class="sheet-tracks">
-          ${tracksBody}
-        </div>
-      </div>
-    </div>
-    <div class="format-sheet-backdrop" id="formatSheetOverlay" hidden>
-      <div class="format-sheet-card" role="dialog" aria-modal="true" aria-labelledby="formatSheetTitle">
-        <div id="formatPickerStep">
-          <p class="format-sheet-eyebrow">FORMATO AUDIO</p>
-          <h3 id="formatSheetTitle" class="format-sheet-title">Scegli il formato di download</h3>
-          <div class="format-sheet-actions">
-            <button type="button" class="format-option-btn" data-choose-format="flac">Scarica in FLAC</button>
-            <button type="button" class="format-option-btn is-atmos" data-choose-format="atmos">Scarica in Dolby Atmos</button>
-            <button type="button" class="format-cancel-btn" id="formatPickerCancel">Annulla</button>
+      <div class="sheet-scroll">
+        <div class="sheet-hero"><div class="hero-image"></div><div class="sheet-hero-fade"></div></div>
+        <div class="sheet-header">
+          <h2 id="confirmTitle"></h2>
+          <p class="sheet-artist"></p>
+          <p id="confirmSubtitle" class="sheet-meta"></p>
+          <div class="sheet-cta-row">
+            <button type="button" id="acceptDownload" data-choose-format="flac" disabled>
+              <svg viewBox="0 0 24 24"><path d="M12 2v14m-5-5 5 5 5-5M4 21h16"/></svg>Scarica FLAC
+            </button>
+            <button type="button" data-choose-format="atmos" disabled><span class="dolby-mark"><img src="/static/dolby_logo.png" alt="" class="sheet-dolby-logo"></span><span>Scarica<br>Dolby Atmos</span></button>
           </div>
+          <p id="downloadPauseNotice" class="job-warning" hidden></p>
         </div>
+        <div class="sheet-tracks-wrap"><div id="confirmTracks" class="sheet-tracks"></div></div>
+      </div>
+      <div class="format-sheet-backdrop" id="formatSheetOverlay" hidden>
+        <div class="format-sheet-card" role="dialog" aria-modal="true" aria-labelledby="formatConfirmText">
         <p id="formatPauseNotice" class="job-warning" hidden></p>
-        <div id="formatConfirmStep" hidden>
+        <div id="formatConfirmStep">
           <p class="format-sheet-eyebrow">CONFERMA DOWNLOAD</p>
           <h3 id="formatConfirmText" class="format-sheet-title"></h3>
           <div class="format-confirm-actions">
@@ -1196,6 +1240,30 @@ function renderConfirmSheet({
       </div>
     </div>`;
 
+    bindAlbumScroll();
+  }
+  const hero = confirmDialog.querySelector(".hero-image");
+  if (!updating || hero.dataset.art !== artworkUrl) {
+    hero.dataset.art = artworkUrl;
+    hero.innerHTML = heroArt;
+    const image = hero.querySelector("img");
+    image?.addEventListener("error", () => { image.hidden = true; }, { once: true });
+    lightAlbum(image);
+  }
+  confirmDialog.querySelector("#confirmTitle").textContent = title;
+  confirmDialog.querySelector(".sheet-toolbar strong").textContent = title;
+  confirmDialog.querySelector(".sheet-artist").textContent = artist;
+  confirmDialog.querySelector("#confirmSubtitle").textContent = [
+    meta, tracks && "Lossless", tracks && confirmDolbyAtmos && mornye && "Dolby Atmos",
+  ].filter(Boolean).join("  ·  ");
+  confirmDialog.dataset.dolbyAtmos = dual ? (unknown ? "pending" : "true") : "false";
+  const atmosButton = confirmDialog.querySelector('[data-choose-format="atmos"]');
+  atmosButton.setAttribute("aria-hidden", String(!dual));
+  atmosButton.setAttribute("aria-busy", String(unknown));
+  atmosButton.title = unknown ? "Disponibilità Dolby Atmos in verifica" : "";
+  const list = confirmDialog.querySelector("#confirmTracks");
+  list.innerHTML = tracksBody;
+  if (tracks) revealVisible(list, ".sheet-track", true);
   if (tracks && selectedNumbers) {
     const selectedSet = new Set(selectedNumbers);
     confirmDialog.querySelectorAll(".track-choice:not(:disabled)").forEach((choice) => {
@@ -1204,11 +1272,11 @@ function renderConfirmSheet({
   }
   if (tracks) {
     syncModalTrackSelection(allAlreadyOwned);
-    renderMenuSuspensions();
+    if (updating && mornye && confirmDolbyAtmos) refreshMenuSuspension("atmos");
   }
 }
 
-async function openStoreAlbumModal(item) {
+async function openStoreAlbumModal(item, origin) {
   if (!item) return;
   albumPreviewRequest?.abort();
   const controller = new AbortController();
@@ -1219,7 +1287,6 @@ async function openStoreAlbumModal(item) {
   confirmCandidate = item.id;
   confirmTrackNumbers = [];
 
-  confirmDialog.style.setProperty("--sheet-bg", "#1c1c1e");
   renderConfirmSheet({
     title: item.title,
     artist: item.artist,
@@ -1229,13 +1296,7 @@ async function openStoreAlbumModal(item) {
         : "Caricamento tracce da lucida.to...",
     artworkUrl: item.artwork_url || "",
   });
-  openConfirmModal();
-
-  extractArtworkColor(item.artwork_url || "").then((color) => {
-    if (isCurrent()) {
-      confirmDialog.style.setProperty("--sheet-bg", color);
-    }
-  });
+  openConfirmModal(origin);
 
   try {
     const preview = await request(`/api/candidates/${item.id}/preview`, {
@@ -1252,15 +1313,8 @@ async function openStoreAlbumModal(item) {
       artworkUrl: artUrl,
       tracks: preview.tracks,
       allAlreadyOwned: Boolean(preview.already_downloaded),
-      dolbyAtmos: Boolean(preview.dolby_atmos),
+      dolbyAtmos: preview.dolby_atmos,
     });
-    if (artUrl && artUrl !== item.artwork_url) {
-      extractArtworkColor(artUrl).then((color) => {
-        if (isCurrent()) {
-          confirmDialog.style.setProperty("--sheet-bg", color);
-        }
-      });
-    }
     syncPlayButtonsUI();
   } catch (error) {
     if (controller.signal.aborted || !isCurrent()) return;
@@ -1282,41 +1336,11 @@ function syncModalTrackSelection(allAlreadyOwned = false) {
   const choices = [...container.querySelectorAll(".track-choice:not(:disabled)")];
   const selected = choices.filter((c) => c.checked);
   confirmTrackNumbers = selected.map((c) => Number(c.value));
-  const selectAll = container.querySelector(".modal-select-all");
   const count = container.querySelector(".modal-selection-count");
-  const toggleBtn = document.querySelector("#sheetToggleSelectAll");
-  const acceptBtn = document.querySelector("#acceptDownload");
-  const allSelected = choices.length > 0 && selected.length === choices.length;
-  if (selectAll) {
-    selectAll.disabled = choices.length === 0;
-    selectAll.checked = allSelected;
-  }
-  if (toggleBtn) {
-    toggleBtn.disabled = choices.length === 0;
-    toggleBtn.textContent = allSelected ? "Deseleziona tutte" : "Seleziona tutte";
-  }
-  if (count) {
-    count.textContent =
-      choices.length === 0 && allAlreadyOwned
-        ? "Già presente in libreria"
-        : `${selected.length} selezionate`;
-  }
-  if (acceptBtn) {
-    if (choices.length === 0 && allAlreadyOwned) {
-      acceptBtn.disabled = true;
-      acceptBtn.textContent = "Già in libreria";
-      acceptBtn.classList.add("is-owned");
-      acceptBtn.setAttribute("aria-label", "Già presente in libreria");
-    } else {
-      acceptBtn.classList.remove("is-owned");
-      acceptBtn.disabled = selected.length === 0 || downloadSubmitting;
-      const label = selected.length === 1
-        ? "Scarica brano"
-        : `Scarica selezionate (${selected.length})`;
-      acceptBtn.textContent = label;
-      acceptBtn.setAttribute("aria-label", label);
-    }
-  }
+  container.querySelector("#sheetToggleSelectAll").disabled = selected.length === choices.length;
+  container.querySelector("#sheetClearSelection").disabled = !selected.length;
+  count.textContent = !choices.length && allAlreadyOwned ? "Già in libreria"
+    : selected.length === 1 ? "1 selezionata" : `${selected.length} selezionate`;
   renderMenuSuspensions();
 }
 
@@ -1364,7 +1388,7 @@ async function searchMusic(query) {
       ? payload.results.map(resultMarkup).join("")
       : '<p class="empty-state">Nessun risultato. Prova con un’altra ricerca.</p>';
     syncPlayButtonsUI();
-    resultsSection.scrollIntoView({ behavior: "smooth", block: "start" });
+    resultsSection.scrollIntoView({ behavior: reducedMotion.matches ? "auto" : "smooth", block: "start" });
   } catch (error) {
     const needsSession = error.message.toLocaleLowerCase().includes("sessione");
     const message = needsSession
@@ -1381,7 +1405,7 @@ async function searchMusic(query) {
 }
 
 /** Render the track list returned by the selected result's preview (with 30s audio play button). */
-function trackMarkup(track, selectable, index = 0) {
+function trackMarkup(track, selectable) {
   const number = String(track.number).padStart(2, "0");
   const isOwned = Boolean(track.already_downloaded);
   const statusTag = !track.available
@@ -1396,9 +1420,9 @@ function trackMarkup(track, selectable, index = 0) {
   if (selectable) {
     const allowAtmosRedownload = currentSettings.service === "proxi-mornye" && confirmDolbyAtmos;
     const canDownload = track.available && (!isOwned || allowAtmosRedownload);
-    return `<li style="--track-index:${Math.min(index, 7)}">
+    return `<li class="sheet-track">
       <div class="track-pick">
-        <input class="track-choice" type="checkbox" value="${track.number}" ${canDownload ? "checked" : "disabled"}>
+        <input class="track-choice" aria-label="Seleziona ${escapeHtml(track.title)}" type="checkbox" value="${track.number}" ${canDownload ? "checked" : "disabled"}>
         <span class="track-number">${number}</span>
         <span class="track-copy"><span class="track-title">${title}</span><span class="track-artist">${escapeHtml(track.artist)}</span></span>
         ${playBtn}
@@ -1414,7 +1438,13 @@ function trackMarkup(track, selectable, index = 0) {
 
 /** Render a numbered track list, optionally making each title selectable. */
 function trackListMarkup(tracks, selectable = false) {
-  return `<ol class="track-list">${tracks.map((track, index) => trackMarkup(track, selectable, index)).join("")}</ol>`;
+  const discs = tracks.map(track => track.disc_number ?? track.disc);
+  const multi = new Set(discs.filter(Boolean)).size > 1;
+  return `<ol class="track-list">${tracks.map((track, index) => {
+    const heading = multi && discs[index] && discs[index] !== discs[index - 1]
+      ? `<li class="disc-title">Disco ${escapeHtml(String(discs[index]))}</li>` : "";
+    return heading + trackMarkup(track, selectable);
+  }).join("")}</ol>`;
 }
 
 /** Keep the bulk selector, selected count, and download button in sync. */
@@ -1456,7 +1486,7 @@ async function previewCandidate(row) {
     artist: metaEl ? metaEl.textContent.split(" · ")[0].trim() : "",
     artwork_url: "",
   };
-  await openStoreAlbumModal(item);
+  await openStoreAlbumModal(item, row);
 }
 
 function lockBodyScroll() {
@@ -1473,7 +1503,60 @@ function unlockBodyScroll() {
   window.scrollTo(0, lockedScrollY);
 }
 
-function openConfirmModal() {
+let albumOrigin;
+function bindAlbumScroll() {
+  const scroller = confirmDialog.querySelector(".sheet-scroll");
+  const art = scroller.querySelector(".hero-image");
+  const heading = scroller.querySelector("#confirmTitle");
+  let frame = 0;
+  let previous = -1;
+  scroller.addEventListener("scroll", () => {
+    if (frame) return;
+    frame = requestAnimationFrame(() => {
+      frame = 0;
+      if (!confirmDialog.open || !scroller.isConnected) return;
+      const distance = Math.max(110, art.offsetHeight - 142);
+      const t = Math.min(1, Math.max(0, scroller.scrollTop / distance));
+      if (previous === t) return;
+      previous = t;
+      art.style.transform = reducedMotion.matches ? "none" : `translateY(${42*t}px) scale(${1.04-.04*t})`;
+      heading.style.opacity = String(Math.min(1, (1-t)*4));
+      confirmDialog.classList.toggle("compact", t > .82);
+    });
+  }, { passive: true });
+}
+
+function flyCover(reverse = false) {
+  const origin = albumOrigin?.getBoundingClientRect();
+  const cover = confirmDialog.querySelector("img.sheet-cover");
+  if (reducedMotion.matches || !cover || !albumOrigin?.naturalWidth || !origin?.width || origin.bottom < 0 || origin.top > innerHeight) return;
+  const hero = cover.getBoundingClientRect();
+  const bounds = confirmDialog.getBoundingClientRect();
+  if (hero.top < bounds.top - 32) return;
+  const clone = albumOrigin.cloneNode();
+  clone.loading = "eager";
+  clone.className = "flying-cover";
+  clone.alt = "";
+  Object.assign(clone.style, {
+    top: hero.top - bounds.top + "px", left: hero.left - bounds.left + "px",
+    width: hero.width + "px", height: hero.height + "px",
+  });
+  confirmDialog.append(clone);
+  const x = origin.left - hero.left;
+  const y = origin.top - hero.top;
+  const animation = clone.animate([
+    { transform: `translate(${x}px,${y}px) scale(${origin.width/hero.width},${origin.height/hero.height})`, borderRadius: "36px" },
+    { opacity: 1, offset: .62 },
+    { transform: "none", borderRadius: "0", opacity: 0 },
+  ], { duration: reverse ? 280 : 420, direction: reverse ? "reverse" : "normal", easing: "cubic-bezier(.22,.72,.24,1)" });
+  animation.onfinish = () => clone.remove();
+  confirmDialog.classList.add("shared-art");
+}
+
+function openConfirmModal(origin) {
+  albumOrigin = (origin?.closest(".store-card") || origin)?.querySelector("img");
+  confirmDialog.classList.remove("compact", "shared-art");
+  confirmDialog.append(miniPlayer, toast);
   clearTimeout(confirmCloseTimer);
   confirmDialog.classList.remove("is-leaving");
   confirmDialog.classList.remove("is-entering");
@@ -1482,16 +1565,20 @@ function openConfirmModal() {
     confirmDialog.showModal();
     menuSuspensions.clear();
     refreshMenuSuspension("flac");
+    if (confirmDialog.dataset.dolbyAtmos === "true") refreshMenuSuspension("atmos");
   }
+  flyCover();
   void confirmDialog.offsetWidth;
   confirmDialog.classList.add("is-entering");
 }
 
 function closeConfirmModal() {
   if (!confirmDialog.open || confirmDialog.classList.contains("is-leaving")) return;
+  confirmDialog.querySelector(".flying-cover")?.remove();
   albumPreviewRequest?.abort();
   clearTimeout(confirmCloseTimer);
   confirmDialog.classList.remove("is-entering");
+  flyCover(true);
   confirmDialog.classList.add("is-leaving");
   confirmCloseTimer = setTimeout(() => {
     if (confirmDialog.open) {
@@ -1499,7 +1586,7 @@ function closeConfirmModal() {
     }
     confirmDialog.classList.remove("is-leaving");
     unlockBodyScroll();
-  }, 600);
+  }, reducedMotion.matches ? 0 : 280);
 }
 
 /** Prepare the confirmation dialog using the exact candidate and track list. */
@@ -1519,7 +1606,6 @@ function openConfirmation(row) {
   }
   const countLabel = confirmTrackNumbers.length === 1 ? "traccia" : "tracce";
   const artUrl = preview.artwork_url || "";
-  confirmDialog.style.setProperty("--sheet-bg", "#1c1c1e");
   renderConfirmSheet({
     title: preview.title,
     artist: preview.artist,
@@ -1528,14 +1614,9 @@ function openConfirmation(row) {
     tracks: preview.tracks,
     selectedNumbers: confirmTrackNumbers,
     allAlreadyOwned: Boolean(preview.already_downloaded),
-    dolbyAtmos: Boolean(preview.dolby_atmos),
+    dolbyAtmos: preview.dolby_atmos,
   });
   openConfirmModal();
-  extractArtworkColor(artUrl).then((color) => {
-    if (confirmCandidate === row.dataset.candidate) {
-      confirmDialog.style.setProperty("--sheet-bg", color);
-    }
-  });
   syncPlayButtonsUI();
 }
 
@@ -1581,14 +1662,12 @@ async function refreshMenuSuspension(format) {
 
 function renderMenuSuspensions() {
   if (!confirmDialog.open) return;
-  const formats = confirmDolbyAtmos ? ["flac", "atmos"] : ["flac"];
+  const formats = confirmDialog.dataset.dolbyAtmos === "true" ? ["flac", "atmos"] : ["flac"];
   const blocked = (format) => Boolean(menuSuspensions.get(format)?.blocked);
-  const primary = confirmDialog.querySelector("#acceptDownload");
-  if (primary) {
-    primary.disabled = downloadSubmitting || !confirmTrackNumbers.length || formats.every(blocked);
-  }
   for (const button of confirmDialog.querySelectorAll("[data-choose-format]")) {
-    button.disabled = downloadSubmitting || blocked(button.dataset.chooseFormat);
+    const format = button.dataset.chooseFormat;
+    button.disabled = downloadSubmitting || !confirmTrackNumbers.length || blocked(format)
+      || (format === "atmos" && !confirmDolbyAtmos);
   }
   const yes = confirmDialog.querySelector("#formatConfirmYes");
   if (yes) yes.disabled = downloadSubmitting || blocked(confirmPendingFormat || "flac");
@@ -1654,24 +1733,24 @@ async function refreshPausedJob(id, state) {
   }
 }
 
-/** Open or close the Apple Music format picker overlay inside confirmDialog. */
-function openFormatPickerOverlay() {
-  refreshMenuSuspension("atmos");
-  const overlay = confirmDialog.querySelector("#formatSheetOverlay");
-  const pickerStep = confirmDialog.querySelector("#formatPickerStep");
-  const confirmStep = confirmDialog.querySelector("#formatConfirmStep");
-  if (!overlay || !pickerStep || !confirmStep) return;
-  confirmPendingFormat = null;
-  pickerStep.hidden = false;
-  confirmStep.hidden = true;
-  overlay.hidden = false;
+function openFormatPickerOverlay(format) {
+  confirmPendingFormat = format;
+  confirmDialog.querySelector("#formatConfirmText").textContent = format === "atmos"
+    ? "Scaricare in Dolby Atmos? Priorità Amazon E-AC-3, poi Apple Music e TIDAL. Saranno salvati solo file con JOC verificato."
+    : "Sei sicuro di voler scaricare in FLAC?";
+  confirmDialog.querySelector("#formatSheetOverlay").hidden = false;
+  confirmDialog.querySelector(".sheet-scroll").inert = true;
   renderMenuSuspensions();
+  confirmDialog.querySelector("#formatConfirmNo").focus();
 }
 
 function closeFormatPickerOverlay() {
   const overlay = confirmDialog.querySelector("#formatSheetOverlay");
+  const source = confirmDialog.querySelector(`[data-choose-format="${confirmPendingFormat}"]`);
   confirmPendingFormat = null;
   if (overlay) overlay.hidden = true;
+  confirmDialog.querySelector(".sheet-scroll").inert = false;
+  source?.focus({ preventScroll: true });
 }
 
 /** Submit the user's explicit confirmation and start polling the new download. */
@@ -1683,11 +1762,9 @@ async function startDownload(audioFormat = "flac") {
   }
   downloadSubmitting = true;
   renderMenuSuspensions();
-  const button = document.querySelector("#acceptDownload");
-  if (button) {
-    button.disabled = true;
-    button.textContent = "Avvio...";
-  }
+  const artwork = confirmDialog.querySelector(".hero-image").dataset.art;
+  const button = confirmDialog.querySelector(`[data-choose-format="${audioFormat}"]`);
+  button.setAttribute("aria-busy", "true");
   try {
     const result = await request(`/api/candidates/${confirmCandidate}/download`, {
       method: "POST",
@@ -1697,23 +1774,27 @@ async function startDownload(audioFormat = "flac") {
       }),
     });
     showToast("Download avviato sul server.");
-    showNewDownload(result);
+    showNewDownload(result, artwork);
   } catch (error) {
     showToast(error.message);
   } finally {
     downloadSubmitting = false;
-    if (button) syncModalTrackSelection(confirmDialog.dataset.allOwned === "true");
+    button.removeAttribute("aria-busy");
+    if (button.isConnected) renderMenuSuspensions();
   }
 }
 
-function showNewDownload({ id, job }) {
+let dockDestination = null;
+
+function showNewDownload({ id, job }, artwork) {
+  dockDestination = 1;
   if (confirmDialog.open) {
     clearTimeout(confirmCloseTimer);
     confirmDialog.close();
     unlockBodyScroll();
   }
   activeJobs.add(id);
-  const row = renderJob(job);
+  const row = renderJob(job, artwork);
   row.classList.add("is-new");
   setTimeout(() => row.classList.remove("is-new"), 1600);
   requestAnimationFrame(() => row.scrollIntoView({
@@ -1812,7 +1893,7 @@ async function actOnJob(button) {
 }
 
 /** Update the download queue with status, progress bars, and recent log lines. */
-function renderJob(job) {
+function renderJob(job, artwork) {
   const section = document.querySelector("#activitySection");
   const list = document.querySelector("#jobList");
   section.hidden = false;
@@ -1824,6 +1905,8 @@ function renderJob(job) {
     row.dataset.job = job.id;
     list.prepend(row);
   }
+  if (artwork) row.dataset.artwork = artwork;
+  const cover = row.querySelector(".artwork-frame");
   const allTracks = Object.values(job.tracks || {});
   const completed = allTracks.filter((track) => track.phase === "complete").length;
   const finalizing = allTracks.some((track) => track.phase === "finalizing");
@@ -1840,19 +1923,22 @@ function renderJob(job) {
     cancelled: "Annullato",
   })[job.status] || job.status;
   const albumProgress = allTracks.length > 1 ? ` · ${completed}/${allTracks.length} tracce` : "";
-  const tracks = allTracks.map((track) => {
+  const previousTicks = new Set([...row.querySelectorAll("[data-complete]")].map(el => el.dataset.complete));
+  row.dataset.state = job.status === "complete" && completed < allTracks.length ? "partial" : job.status;
+  const tracks = allTracks.map((track, index) => {
     const percent = Number.isFinite(track.progress) ? Math.max(0, Math.min(100, track.progress)) : null;
     const phase = terminal && job.status === "error" && track.phase !== "complete" ? "error" : track.phase;
     const label = ({
       error: "File non pubblicato", finalizing: "Finalizzazione", transferred: "Trasferito",
     })[phase] || track.status;
-    const tick = phase === "complete" ? '<span class="job-track-tick" aria-hidden="true">✓</span> ' : "";
+    const tick = phase === "complete"
+      ? `<span data-complete="${index}" class="job-track-tick${previousTicks.has(String(index)) ? "" : " just-completed"}" aria-hidden="true">✓</span> ` : "";
     const progress = phase === "transferred" || phase === "downloading"
       ? `<div class="job-progress">${percent === null
         ? '<div class="download-meter indeterminate"><span></span></div>'
-        : `<div class="download-meter"><span style="width:${percent}%"></span></div><span class="download-percent">${percent}%</span>`}</div>`
+        : `<div class="download-meter"><span style="transform:scaleX(${percent/100})"></span></div><span class="download-percent">${percent}%</span>`}</div>`
       : "";
-    return `<div class="job-track"><div class="job-track-heading"><span>${escapeHtml(track.label)}</span><span class="job-track-status${phase === "error" ? " is-error" : ""}">${tick}${escapeHtml(label)}</span></div>${progress}</div>`;
+    return `<div class="job-track"><div class="job-track-heading"><span>${escapeHtml(track.label)}</span><span class="job-track-status${phase === "error" ? (terminal ? " is-error" : " is-warning") : ""}">${tick}${escapeHtml(label)}</span></div>${progress}</div>`;
   }).join("");
   const verification = {
     automatic: "Verifica automatica in corso",
@@ -1866,7 +1952,13 @@ function renderJob(job) {
     .filter(Boolean).map(escapeHtml).join("\n");
   const detailsOpen = row.querySelector("details")?.open ? " open" : "";
   row.innerHTML = `
-    <div class="job-header"><strong>${escapeHtml(job.title)} · ${escapeHtml(job.artist)}</strong><span class="job-status">${escapeHtml(status + albumProgress)}</span></div>
+    <div class="job-header">
+      <div class="job-identity"><div><strong>${escapeHtml(job.title)}</strong>
+        <p>${escapeHtml(job.artist)}${job.format === "atmos" ? " · Dolby Atmos" : job.format === "flac" ? " · FLAC" : ""}</p>
+      </div></div>
+      <span class="job-status">${escapeHtml(status + albumProgress)}</span>
+    </div>
+    ${allTracks.length > 1 ? `<div class="download-meter album-meter"><span style="transform:scaleX(${completed / allTracks.length})"></span></div>` : ""}
     ${paused
       ? `<p class="job-warning">Verifica temporaneamente sospesa. <span data-job-pause>${escapeHtml(paused.can_retry ? "Puoi riprovare il download." : pauseText(paused))}</span></p>`
       : verification ? `<p class="job-verification">${escapeHtml(verification)}</p>` : ""}
@@ -1880,6 +1972,9 @@ function renderJob(job) {
           ? '<button class="text-button" type="button" data-job-action="cancel">Annulla download</button>' : ""}
     </div>
     ${logs ? `<details class="job-details"${detailsOpen}><summary>Dettagli</summary><pre class="job-log">${logs}</pre></details>` : ""}`;
+  const identity = row.querySelector(".job-identity");
+  if (cover) identity.prepend(cover);
+  else if (row.dataset.artwork) identity.insertAdjacentHTML("afterbegin", artworkMarkup(row.dataset.artwork));
   return row;
 }
 
@@ -2071,35 +2166,17 @@ function bindEvents() {
 
   confirmDialog.addEventListener("cancel", (event) => {
     event.preventDefault();
-    closeConfirmModal();
+    if (confirmPendingFormat) closeFormatPickerOverlay();
+    else closeConfirmModal();
   });
   confirmDialog.addEventListener("click", (event) => {
     const formatOverlay = confirmDialog.querySelector("#formatSheetOverlay");
     if (formatOverlay && !formatOverlay.hidden) {
       if (
         event.target === formatOverlay ||
-        event.target.closest("#formatPickerCancel") ||
         event.target.closest("#formatConfirmNo")
       ) {
         closeFormatPickerOverlay();
-        return;
-      }
-      const chooseBtn = event.target.closest("[data-choose-format]");
-      if (chooseBtn) {
-        const chosen = chooseBtn.dataset.chooseFormat === "atmos" ? "atmos" : "flac";
-        confirmPendingFormat = chosen;
-        const pickerStep = confirmDialog.querySelector("#formatPickerStep");
-        const confirmStep = confirmDialog.querySelector("#formatConfirmStep");
-        const confirmText = confirmDialog.querySelector("#formatConfirmText");
-        if (confirmText) {
-          confirmText.textContent =
-            chosen === "atmos"
-              ? "Scaricare in Dolby Atmos? Priorità Amazon E-AC-3, poi Apple Music e TIDAL. Saranno salvati solo file con JOC verificato."
-              : "Sei sicuro di voler scaricare in FLAC?";
-        }
-        if (pickerStep) pickerStep.hidden = true;
-        if (confirmStep) confirmStep.hidden = false;
-        renderMenuSuspensions();
         return;
       }
       if (event.target.closest("#formatConfirmYes")) {
@@ -2113,22 +2190,27 @@ function bindEvents() {
       closeConfirmModal();
       return;
     }
-    if (event.target.closest("#acceptDownload")) {
+    const formatButton = event.target.closest("[data-choose-format]");
+    if (formatButton) {
+      if (formatButton.disabled) return;
       if (currentSettings.service === "proxi-mornye" && confirmDolbyAtmos) {
-        openFormatPickerOverlay();
+        openFormatPickerOverlay(formatButton.dataset.chooseFormat);
       } else {
         startDownload("flac");
       }
       return;
     }
-    if (event.target.closest("#sheetToggleSelectAll")) {
-      const choices = [...confirmDialog.querySelectorAll(".track-choice:not(:disabled)")];
-      if (!choices.length) return;
-      const allSelected = choices.every((c) => c.checked);
-      choices.forEach((c) => {
-        c.checked = !allSelected;
+    const bulk = event.target.closest("#sheetToggleSelectAll, #sheetClearSelection");
+    if (bulk) {
+      confirmDialog.querySelectorAll(".track-choice:not(:disabled)").forEach(choice => {
+        choice.checked = bulk.id === "sheetToggleSelectAll";
       });
       syncModalTrackSelection(confirmDialog.dataset.allOwned === "true");
+      return;
+    }
+    const pick = event.target.closest(".track-pick");
+    if (pick && !event.target.closest("button, input")) {
+      pick.querySelector(".track-choice").click();
       return;
     }
     const playBtn = event.target.closest(".track-mini-play");
@@ -2146,12 +2228,7 @@ function bindEvents() {
   });
   confirmDialog.addEventListener("change", (event) => {
     if (!confirmIsInteractiveAlbum) return;
-    if (event.target.matches(".modal-select-all")) {
-      confirmDialog.querySelectorAll(".track-choice:not(:disabled)").forEach((c) => {
-        c.checked = event.target.checked;
-      });
-    }
-    if (event.target.matches(".modal-select-all, .track-choice")) {
+    if (event.target.matches(".track-choice")) {
       syncModalTrackSelection(confirmDialog.dataset.allOwned === "true");
     }
   });
@@ -2159,6 +2236,10 @@ function bindEvents() {
     if (!confirmDialog.open) {
       albumPreviewRequest?.abort();
       albumPreviewRequest = null;
+      document.querySelector(".dock").after(miniPlayer);
+      document.body.append(toast);
+      entrances.get(confirmDialog.querySelector("#confirmTracks"))?.disconnect();
+      albumOrigin = null;
     }
     confirmDialog.classList.remove("is-entering", "is-leaving");
     unlockBodyScroll();
@@ -2216,8 +2297,8 @@ function bindEvents() {
 
   // Interactive touch drag on artist carousel following the finger in real time
   const CAROUSEL_SNAP_MS = 220;
-  const getCarouselStepWidth = () => (window.innerWidth <= 768 ? 146 : 188);
-  const getCarouselFarWidth = () => (window.innerWidth <= 768 ? 270 : 330);
+  const getCarouselStepWidth = () => Math.min(216, Math.max(132, innerWidth * .4)) * .78;
+  let dragFrame = 0;
   let touchStartX = null;
   let touchStartY = null;
   let touchStartTime = 0;
@@ -2231,44 +2312,35 @@ function bindEvents() {
   let snapFinishTimer = null;
 
   const getCardStyleForOffset = (offset) => {
-    const stepW = getCarouselStepWidth();
-    const farW = getCarouselFarWidth();
-    const absOffset = Math.abs(offset);
-    let translateX;
-    if (absOffset <= 1) {
-      translateX = offset * stepW;
-    } else {
-      translateX = Math.sign(offset) * (stepW + (absOffset - 1) * (farW - stepW));
-    }
-    const scale = absOffset <= 1
-      ? 1 - absOffset * 0.22
-      : Math.max(0.62, 0.78 - (absOffset - 1) * 0.16);
-    const opacity = absOffset <= 1
-      ? 1 - absOffset * 0.36
-      : Math.max(0, 0.64 * (1 - (absOffset - 1)));
-    const zIndex = absOffset < 0.5 ? 4 : absOffset < 1.5 ? 2 : 1;
+    const d = Math.min(4, Math.abs(offset));
+    const at = stops => {
+      const i = Math.min(3, Math.floor(d));
+      return stops[i] + (stops[i + 1] - stops[i]) * (d - i);
+    };
+    const x = Math.sign(offset) * at([0,78,99,118,144]);
+    const angle = -Math.sign(offset) * at([0,16,25,32,36]);
     return {
-      transform: `translate3d(${translateX.toFixed(2)}px, 0, 0) scale(${scale.toFixed(4)})`,
-      opacity: opacity.toFixed(3),
-      zIndex: String(zIndex),
+      transform: `translateX(${x}%) rotateY(${angle}deg) scale(${at([1,.81,.68,.57,.5])})`,
+      opacity: at([1,.91,.55,.25,0]),
+      zIndex: 5 - Math.round(d),
+      filter: d <= 1 ? "none" : "blur(1px)",
     };
   };
 
+  let dragCards = [];
   const applyCarouselProgress = (progress) => {
-    artistStageEl.querySelectorAll(".artist-card").forEach((card) => {
-      const slotOffset = Number(card.dataset.slotOffset || 0);
-      const style = getCardStyleForOffset(slotOffset + progress);
-      card.style.transform = style.transform;
-      card.style.opacity = style.opacity;
-      card.style.zIndex = style.zIndex;
+    dragCards.forEach(card => {
+      const slot = Number(card.dataset.slotOffset);
+      Object.assign(card.style, getCardStyleForOffset(slot + progress));
     });
   };
 
   const clearCarouselInlineStyles = () => {
-    artistStageEl.querySelectorAll(".artist-card").forEach((card) => {
+    dragCards.forEach((card) => {
       card.style.transform = "";
       card.style.opacity = "";
       card.style.zIndex = "";
+      card.style.filter = "";
     });
   };
 
@@ -2312,6 +2384,8 @@ function bindEvents() {
       nextIndex = ((activeArtistIndex + step) % total + total) % total;
     }
 
+    cancelAnimationFrame(dragFrame);
+    dragFrame = 0;
     isSnapAnimating = true;
     artistStageEl.classList.remove("is-dragging");
     artistStageEl.classList.add("is-snapping");
@@ -2328,6 +2402,7 @@ function bindEvents() {
         loadStoreSection("latest");
       }
       clearCarouselInlineStyles();
+      dragCards = [];
       void artistStageEl.offsetWidth;
       artistStageEl.classList.remove("is-dragging");
       isSnapAnimating = false;
@@ -2359,6 +2434,7 @@ function bindEvents() {
     if (!isDraggingCarousel) {
       if (Math.abs(dx) > 6 && Math.abs(dx) > Math.abs(dy)) {
         isDraggingCarousel = true;
+        dragCards = [...artistStageEl.querySelectorAll(".artist-card")].filter(card => Math.abs(Number(card.dataset.slotOffset)) <= 4);
         artistStageEl.classList.add("is-dragging");
       } else if (Math.abs(dy) > 10) {
         touchStartX = null;
@@ -2378,7 +2454,10 @@ function bindEvents() {
     lastTouchTime = now;
     touchDeltaX = dx;
     touchProgress = Math.max(-1, Math.min(1, touchDeltaX / getCarouselStepWidth()));
-    applyCarouselProgress(touchProgress);
+    if (!dragFrame) dragFrame = requestAnimationFrame(() => {
+      dragFrame = 0;
+      applyCarouselProgress(touchProgress);
+    });
   }, { passive: false });
 
   artistStageEl.addEventListener("touchend", finishCarouselDrag, { passive: true });
@@ -2435,7 +2514,7 @@ function bindEvents() {
     const page = Number(dot.dataset.page);
     recScroller.scrollTo({
       left: page * recScroller.clientWidth,
-      behavior: "smooth",
+      behavior: reducedMotion.matches ? "auto" : "smooth",
     });
   });
 
@@ -2468,7 +2547,7 @@ function bindEvents() {
     const inspectEl = event.target.closest("[data-action='inspect']");
     if (inspectEl) {
       const item = storeItemMap.get(inspectEl.dataset.itemId);
-      if (item) openStoreAlbumModal(item);
+      if (item) openStoreAlbumModal(item, inspectEl);
     }
   });
 
@@ -2539,7 +2618,42 @@ function bindEvents() {
 }
 
 /** Initialize dashboard data and Store discovery. */
+function bindDock() {
+  const links = [...document.querySelectorAll(".dock a")];
+  const sections = links.map(link => document.querySelector(link.hash));
+  let frame = 0;
+  function update() {
+    frame = 0;
+    const line = innerHeight * .42;
+    const bottom = scrollY + innerHeight >= document.documentElement.scrollHeight - 2;
+    // Short lists can place both destinations at the same scroll limit.
+    const activity = sections[1].getBoundingClientRect();
+    const recent = sections[2].getBoundingClientRect();
+    const current = bottom && dockDestination === 1 && activity.bottom > 0 ? 1
+      : bottom || recent.top <= line ? 2 : activity.top <= line ? 1 : 0;
+    links.forEach((link, index) => {
+      if (index === current && !link.hasAttribute("aria-current")) link.setAttribute("aria-current", "location");
+      if (index !== current) link.removeAttribute("aria-current");
+    });
+  }
+  links.forEach((link, index) => link.addEventListener("click", event => {
+    event.preventDefault();
+    dockDestination = index;
+    sections[index].scrollIntoView({ behavior: reducedMotion.matches ? "auto" : "smooth" });
+    if (!frame) frame = requestAnimationFrame(update);
+  }));
+  window.addEventListener("scroll", () => {
+    if (!frame && storeUncovered()) frame = requestAnimationFrame(update);
+  }, { passive: true });
+  const release = () => { dockDestination = null; };
+  window.addEventListener("wheel", release, { passive: true });
+  window.addEventListener("touchstart", release, { passive: true });
+  reducedMotion.addEventListener("change", startArtistAutoAdvance);
+  update();
+}
+
 async function initialize() {
+  bindDock();
   initSplash();
   prepareStoreSkeletons();
   watchStoreVisibility();
