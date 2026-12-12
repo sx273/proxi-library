@@ -132,11 +132,20 @@ def patch_dec3(path, complexity):
 
 def _audio_copy(path, *output):
     return _run("ffmpeg", "-nostdin", "-v", "error", "-xerror", "-protocol_whitelist", "file",
-                "-i", str(path), "-map", "0:a:0", "-c", "copy", *output)
+                "-i", str(path), "-map", "0:a", "-c", "copy", *output)
 
 
-def finalize_container(path: Path, normalize, validate) -> Path:
-    """Normalize staging tags, then signal dec3 and atomically publish the validated copy."""
+def audio_packet_hash(path: Path) -> str:
+    digest = _audio_copy(path, "-f", "streamhash", "-hash", "sha256", "-")
+    if len(digest.splitlines()) != 1 or "SHA256=" not in digest:
+        raise ValueError("Hash del flusso E-AC-3 singolo assente")
+    return digest
+
+
+def finalize_container(path: Path, normalize=None, validate=None, *, prepare_tags=None, reference=None) -> Path:
+    """Finalize a decoded source using its packet hash and final MP4 structure."""
+    if reference is None and validate is None:
+        raise ValueError("Validazione della sorgente Atmos mancante")
     with tempfile.TemporaryDirectory(dir=path.parent) as directory:
         raw = Path(directory) / "stream.eac3"
         _audio_copy(path, "-f", "eac3", str(raw))
@@ -146,26 +155,24 @@ def finalize_container(path: Path, normalize, validate) -> Path:
         if not index.isascii() or not index.isdecimal() or not 1 <= int(index) <= 255:
             raise ValueError("Indice di complessità JOC del flusso non determinabile")
         complexity = int(index)
-        reference = _audio_copy(path, "-f", "streamhash", "-hash", "sha256", "-")
-        if "SHA256=" not in reference:
-            raise ValueError("Hash del flusso E-AC-3 assente")
+        reference = reference if reference is not None else audio_packet_hash(path)
+        save_tags = prepare_tags(path) if prepare_tags is not None else None
+        if normalize is None and save_tags is None:
+            _, original, expected, _, _ = _movie(path, complexity)
+            if original == expected:
+                return path
+
         candidate = Path(directory) / path.name
         shutil.copy2(path, candidate)
-        normalize(candidate, strict=True)
+        if normalize is not None:
+            normalize(candidate, strict=True)
+        if save_tags is not None:
+            save_tags(candidate)
         patch_dec3(candidate, complexity)
-        validate(candidate)
+        if validate is not None:
+            validate(candidate)
         _, original, expected, _, _ = _movie(candidate, complexity)
-        if original != expected or _audio_copy(candidate, "-f", "streamhash", "-hash", "sha256", "-") != reference:
+        if original != expected or audio_packet_hash(candidate) != reference:
             raise ValueError("Segnalazione JOC o integrità del flusso non valida dopo il tagging")
-        # A native file with correct signaling and unchanged lyrics stays byte-identical.
-        if candidate.stat().st_size != path.stat().st_size or not _same_file(path, candidate):
-            os.replace(candidate, path)
+        os.replace(candidate, path)
     return path
-
-
-def _same_file(left, right):
-    with left.open("rb") as first, right.open("rb") as second:
-        for chunk in iter(lambda: first.read(1024**2), b""):
-            if chunk != second.read(len(chunk)):
-                return False
-    return True

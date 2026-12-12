@@ -4,17 +4,19 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import errno
 import json
 import logging
 import os
 import re
 import shutil
 import tempfile
+from time import perf_counter
 from pathlib import Path
 from typing import Any
 
 from app.services.album_tags import apply_album_tags, edition_fields, match_edition_tracks
-from app.services.atmos_container import finalize_container
+from app.services.atmos_container import audio_packet_hash, finalize_container
 from app.services.atmos_validation import validate_atmos_file
 
 MORNYE_REGISTRY_URL = (
@@ -990,9 +992,9 @@ def _clean_lrc_file(path: Path) -> None:
                 stream.write(cleaned)
 
 
-def _clean_audio_file_lyrics(
+def _prepare_audio_tags(
     path: Path, *, strict: bool = False, album_tags: dict | None = None, track: dict | None = None
-) -> None:
+) -> Any:
     """Strip inline word-level timestamps from embedded lyrics tags via mutagen."""
     try:
         import mutagen
@@ -1068,7 +1070,14 @@ def _clean_audio_file_lyrics(
                     frame.text = new_texts
                     changed = True
 
-    if changed:
+    return audio if changed else None
+
+
+def _clean_audio_file_lyrics(
+    path: Path, *, strict: bool = False, album_tags: dict | None = None, track: dict | None = None
+) -> None:
+    audio = _prepare_audio_tags(path, strict=strict, album_tags=album_tags, track=track)
+    if audio is not None:
         try:
             audio.save()
         except Exception:
@@ -1099,12 +1108,49 @@ def _unique_destination(target_dir: Path, filename: str, *, reserve_lrc: bool = 
 
 
 def _finalize_atmos_track(src: Path, album_tags: dict | None = None, track: dict | None = None) -> Path:
+    started = perf_counter()
     path = validate_atmos_file(src)
+    reference = audio_packet_hash(path)
+    if path != src and audio_packet_hash(src) != reference:
+        raise ValueError("Il remux ha modificato i pacchetti E-AC-3")
+    decoded = perf_counter()
 
-    def normalize(candidate: Path, *, strict: bool) -> None:
-        _clean_audio_file_lyrics(candidate, strict=strict, album_tags=album_tags, track=track)
+    def prepare_tags(source: Path):
+        audio = _prepare_audio_tags(source, strict=True, album_tags=album_tags, track=track)
+        return audio.save if audio is not None else None
 
-    return finalize_container(path, normalize, validate_atmos_file)
+    result = finalize_container(path, prepare_tags=prepare_tags, reference=reference)
+    logger.info(
+        "Atmos %s: verifica e hash sorgente %.2fs, finalizzazione e verifica MP4 %.2fs",
+        src.name, decoded - started, perf_counter() - decoded,
+    )
+    return result
+
+
+async def _finalize_atmos_files(
+    downloaded: list[Path], edition: dict | None, matched: dict, provider: str, reporter: Any
+) -> list[Path]:
+    started = perf_counter()
+    validated = []
+    for offset in range(0, len(downloaded), 2):
+        paths = downloaded[offset:offset + 2]
+        workers = asyncio.gather(*(
+            asyncio.to_thread(_finalize_atmos_track, src, edition["tags"], matched[src])
+            if edition else asyncio.to_thread(_finalize_atmos_track, src)
+            for src in paths
+        ), return_exceptions=True)
+        try:
+            results = await asyncio.shield(workers)
+        except asyncio.CancelledError:
+            await workers
+            raise
+        for src, result in zip(paths, results):
+            if isinstance(result, BaseException):
+                raise result
+            validated.append(result)
+            reporter.log(f"{provider}: {src.name} — E-AC-3 JOC verificato")
+    reporter.log(f"Validazione e finalizzazione Atmos: {len(validated)} tracce in {perf_counter() - started:.2f} s")
+    return validated
 
 
 def _publish_atmos_files(downloaded: list[Path], target_dir: Path) -> list[str]:
@@ -1115,7 +1161,12 @@ def _publish_atmos_files(downloaded: list[Path], target_dir: Path) -> list[str]:
         staged = []
         for index, src in enumerate(downloaded):
             audio = Path(directory) / str(index)
-            shutil.copy2(src, audio)
+            try:
+                os.link(src.resolve(strict=True), audio)
+            except OSError as exc:
+                if exc.errno not in (errno.EXDEV, errno.EPERM, errno.EACCES, errno.EMLINK, errno.ENOTSUP, errno.ENOSYS):
+                    raise
+                shutil.copy2(src, audio)
             lrc = src.with_suffix(".lrc")
             lyrics = None
             if lrc.is_file():
@@ -1662,15 +1713,7 @@ async def download_mornye(
                     if any(not src.resolve().is_relative_to(attempt.resolve()) for src in downloaded):
                         raise ValueError("File esterno alla directory del tentativo")
                     matched = match_edition_tracks(downloaded, edition_tracks) if edition else {}
-                    validated = []
-                    for src in downloaded:
-                        if edition:
-                            finalized = await asyncio.to_thread(_finalize_atmos_track, src, edition["tags"], matched[src])
-                        else:
-                            finalized = await asyncio.to_thread(_finalize_atmos_track, src)
-                        validated.append(finalized)
-                        reporter.log(f"{provider}: {src.name} — E-AC-3 JOC verificato")
-                    downloaded = validated
+                    downloaded = await _finalize_atmos_files(downloaded, edition, matched, provider, reporter)
                     break
                 except Exception as exc:
                     failures.append(f"{provider}: {exc}")
@@ -1732,7 +1775,14 @@ async def download_mornye(
         target_dir.mkdir(parents=True, exist_ok=True)
 
         if fmt == "atmos":
-            saved_files = _publish_atmos_files(downloaded, target_dir)
+            started = perf_counter()
+            publication = asyncio.create_task(asyncio.to_thread(_publish_atmos_files, downloaded, target_dir))
+            try:
+                saved_files = await asyncio.shield(publication)
+            except asyncio.CancelledError:
+                await asyncio.gather(publication, return_exceptions=True)
+                raise
+            reporter.log(f"Pubblicazione Atmos: {perf_counter() - started:.2f} s")
         else:
             for src in downloaded:
                 if not edition:

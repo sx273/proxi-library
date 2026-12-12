@@ -69,22 +69,27 @@ let currentPreview = null; // { key, title, artist, artwork_url, preview_url, re
 const PLAY_ICON_SVG = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5.5v13l10.5-6.5z"/></svg>';
 const PAUSE_ICON_SVG = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7.5 5.5h3.5v13H7.5zM13.5 5.5H17v13h-3.5z"/></svg>';
 
-/** Run the existing intro as a non-interactive decoration. */
+/** Reveal the Store on the intro's timeline while its requests run in the background. */
 function initSplash() {
-  document.body.classList.add("cards-reveal-ready");
   const overlay = document.querySelector("#splashOverlay");
-  if (!overlay) return;
-  if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
-    overlay.remove();
+  if (!overlay || window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+    overlay?.remove();
+    document.body.classList.add("cards-reveal-ready");
     return;
   }
   const note = overlay.querySelector(".splash-note");
   const wordmark = overlay.querySelector(".splash-wordmark");
   note?.style.setProperty("--note-offset", `${Math.round((wordmark?.getBoundingClientRect().width || 0) / 2 + 7)}px`);
-  note?.addEventListener("animationend", () => {
-    overlay.classList.add("is-leaving", "is-leaving-fast");
-    overlay.addEventListener("transitionend", () => overlay.remove(), { once: true });
-  }, { once: true });
+  document.body.classList.add("splash-active");
+  setTimeout(() => {
+    document.body.classList.add("splash-revealing");
+    overlay.classList.add("is-leaving");
+    setTimeout(() => document.body.classList.add("cards-reveal-ready"), 920);
+    setTimeout(() => {
+      overlay.remove();
+      document.body.classList.remove("splash-active", "splash-revealing");
+    }, 1650);
+  }, 2500);
 }
 
 /** Send a JSON request and turn API errors into readable messages. */
@@ -777,10 +782,19 @@ function storeVisible(section) {
   return visibleStoreSections.has(section) && storeUncovered();
 }
 
+function latestSkeletons() {
+  return `<div class="store-card latest-skeleton-card" aria-hidden="true">
+    <div class="store-card-media"></div>
+    <div class="store-card-body"><span></span><span></span></div>
+  </div>`.repeat(8);
+}
+
 function prepareStoreSkeletons() {
   for (const [section, [, target]] of Object.entries(storeSections)) {
     const grid = document.querySelector(target);
-    grid.innerHTML = `<div class="store-skeleton store-skeleton-${section}" aria-hidden="true">${"<span></span>".repeat(section === "artists" ? 1 : 3)}</div>`;
+    delete grid.dataset.artistKey;
+    grid.innerHTML = section === "latest" ? latestSkeletons()
+      : `<div class="store-skeleton store-skeleton-${section}" aria-hidden="true">${"<span></span>".repeat(section === "artists" ? 1 : 3)}</div>`;
     grid.setAttribute("aria-busy", "true");
   }
 }
@@ -891,7 +905,7 @@ function applyStoreSection(section, key, payload, at) {
 }
 
 async function loadStoreSection(section) {
-  if (!storeSource || !storeVisible(section)) return;
+  if (!storeSource || (section !== "latest" && !storeVisible(section))) return;
   const artist = section === "latest" ? storeArtists[activeArtistIndex]?.name : null;
   if (section === "latest" && !artist) return;
   const mode = section === "recommended" ? storeMode : "random";
@@ -900,12 +914,33 @@ async function loadStoreSection(section) {
   const refresh = pendingStoreRefresh.has(section);
   if (pending?.key === key) return;
   cancelStoreRequest(section);
-  const rendered = renderedStore.get(section);
   const cached = storeCache.get(key);
+  const cacheValid = !refresh && cached && Date.now() - cached.at < STORE_CACHE_MS;
+  if (section === "latest") {
+    const grid = document.querySelector("#latestReleasesGrid");
+    document.querySelector("#latestArtistName").textContent = artist;
+    if (grid.dataset.artistKey !== key) {
+      grid.dataset.artistKey = key;
+      storeRetryAfter.delete(section);
+      if (cacheValid) {
+        applyStoreSection(section, key, cached.payload, cached.at);
+        storeLoading(section, false);
+        scheduleStoreExpiry();
+        return;
+      }
+      renderedStore.delete(section);
+      grid.innerHTML = latestSkeletons();
+      grid.setAttribute("aria-busy", "true");
+    }
+    if (!storeVisible(section)) return;
+  }
+  const rendered = renderedStore.get(section);
   if (!refresh && Date.now() < (storeRetryAfter.get(section) || 0)) return;
   if (!refresh && rendered?.key === key && Date.now() - rendered.at < STORE_DISPLAY_MS) return;
-  if (!refresh && cached && Date.now() - cached.at < STORE_CACHE_MS) {
+  if (cacheValid) {
     applyStoreSection(section, key, cached.payload, cached.at);
+    storeLoading(section, false);
+    scheduleStoreExpiry();
     return;
   }
 
@@ -921,6 +956,7 @@ async function loadStoreSection(section) {
     const payload = await request(path, { signal: controller.signal });
     if (storeRequests.get(section) !== operation || !storeVisible(section)) return;
     if (payload.service && payload.service !== storeSource) return;
+    if (section === "latest" && artist !== storeArtists[activeArtistIndex]?.name) return;
     pendingStoreRefresh.delete(section);
     storeRetryAfter.delete(section);
     if (storeCache.size >= 32) storeCache.delete(storeCache.keys().next().value);
@@ -933,7 +969,8 @@ async function loadStoreSection(section) {
     pendingStoreRefresh.delete(section);
     storeRetryAfter.set(section, Date.now() + 15000);
     message = error.message;
-    if (!renderedStore.has(section)) {
+    if (section === "latest" || !renderedStore.has(section)) {
+      renderedStore.delete(section);
       document.querySelector(storeSections[section][1]).innerHTML = `<p class="empty-state">${escapeHtml(message)}</p>`;
     }
   } finally {
