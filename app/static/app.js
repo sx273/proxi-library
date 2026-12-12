@@ -75,7 +75,7 @@ let artistUserPaused = false;
 const storeItemMap = new Map();
 
 // Audio preview state
-let currentPreview = null; // { key, title, artist, artwork_url, preview_url, retried }
+let currentPreview = null;
 
 const PLAY_ICON_SVG = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5.5v13l10.5-6.5z"/></svg>';
 const PAUSE_ICON_SVG = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7.5 5.5h3.5v13H7.5zM13.5 5.5H17v13h-3.5z"/></svg>';
@@ -88,9 +88,6 @@ function initSplash() {
     document.body.classList.add("cards-reveal-ready");
     return;
   }
-  const note = overlay.querySelector(".splash-note");
-  const wordmark = overlay.querySelector(".splash-wordmark");
-  note?.style.setProperty("--note-offset", `${Math.round((wordmark?.getBoundingClientRect().width || 0) / 2 + 7)}px`);
   document.body.classList.add("splash-active");
   setTimeout(() => {
     document.body.classList.add("splash-revealing");
@@ -423,9 +420,14 @@ function syncPlayButtonsUI() {
   });
 
   miniPlayPause.innerHTML = playing ? PAUSE_ICON_SVG : PLAY_ICON_SVG;
+  if ("mediaSession" in navigator && currentPreview) {
+    try {
+      navigator.mediaSession.playbackState = playing ? "playing" : "paused";
+    } catch {
+      // Ignore unsupported playback states.
+    }
+  }
 }
-
-const SILENT_WAV_DATA_URI = "data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA";
 
 function updateMediaSession(preview) {
   if (!("mediaSession" in navigator) || !preview) return;
@@ -440,7 +442,7 @@ function updateMediaSession(preview) {
     });
     navigator.mediaSession.playbackState = "playing";
     navigator.mediaSession.setActionHandler("play", () => {
-      previewAudio.play().catch(() => {});
+      if (currentPreview) playCurrentPreview(currentPreview);
     });
     navigator.mediaSession.setActionHandler("pause", () => {
       previewAudio.pause();
@@ -451,10 +453,11 @@ function updateMediaSession(preview) {
 }
 
 function stopAudioPreview() {
+  currentPreview?.controller.abort();
+  currentPreview = null;
   previewAudio.pause();
   previewAudio.removeAttribute("src");
   previewAudio.load();
-  currentPreview = null;
   miniPlayer.hidden = true;
   miniProgressBar.style.width = "0%";
   miniPlayerTime.textContent = "0:30";
@@ -468,106 +471,63 @@ function stopAudioPreview() {
   syncPlayButtonsUI();
 }
 
-async function fetchFreshPreviewUrl(title, artist, refresh = true) {
-  const params = new URLSearchParams({ title: title || "", artist: artist || "", refresh: String(refresh) });
-  const payload = await request(`/api/preview-audio?${params.toString()}`);
-  return payload.preview_url || "";
+function playCurrentPreview(preview) {
+  previewAudio.play().catch((error) => handlePreviewError(preview, error));
 }
 
-async function toggleAudioPreview(track) {
+async function handlePreviewError(preview, error) {
+  if (currentPreview !== preview || error?.name === "AbortError" || preview.checkingError) return;
+  if (error?.name === "NotAllowedError") {
+    showToast("Riproduzione bloccata dal browser. Tocca Play per riprovare.");
+    syncPlayButtonsUI();
+    return;
+  }
+  preview.checkingError = true;
+  let unavailable = false;
+  try {
+    const response = await fetch(preview.source, {
+      method: "HEAD", signal: preview.controller.signal,
+    });
+    unavailable = response.status === 404;
+  } catch {
+    // Network failures are distinct from a missing public preview.
+  }
+  if (currentPreview !== preview || preview.controller.signal.aborted) return;
+  showToast(unavailable ? "Anteprima Deezer non disponibile per questo brano."
+    : "Impossibile riprodurre l’anteprima Deezer.");
+  stopAudioPreview();
+}
+
+function toggleAudioPreview(track) {
   const key = track.key || `${track.title}::${track.artist}`;
-  if (currentPreview && currentPreview.key === key) {
-    if (previewAudio.paused) {
-      const playPromise = previewAudio.play();
-      updateMediaSession(currentPreview);
-      try {
-        await playPromise;
-      } catch {
-        showToast("Impossibile riprodurre l'anteprima.");
-      }
-    } else {
-      previewAudio.pause();
-    }
+  if (currentPreview?.key === key) {
+    if (previewAudio.paused) playCurrentPreview(currentPreview);
+    else previewAudio.pause();
     syncPlayButtonsUI();
     return;
   }
 
+  currentPreview?.controller.abort();
   previewAudio.pause();
-  currentPreview = {
-    key,
-    title: track.title || "Anteprima",
-    artist: track.artist || "",
+  const params = new URLSearchParams({ title: track.title || "", artist: track.artist || "" });
+  const source = new URL(`/api/preview-audio/stream?${params}`, window.location.origin).href;
+  const preview = {
+    key, source, controller: new AbortController(),
+    title: track.title || "Anteprima", artist: track.artist || "",
     artwork_url: track.artwork_url || "",
-    preview_url: track.preview_url || "",
-    retried: false,
   };
+  currentPreview = preview;
+  previewAudio.src = source;
+  playCurrentPreview(preview);
 
-  miniPlayerArt.innerHTML = artworkMarkup(currentPreview.artwork_url, currentPreview.title);
-  miniPlayerTitle.textContent = currentPreview.title;
-  miniPlayerArtist.textContent = currentPreview.artist || "Anteprima 30s";
+  miniPlayerArt.innerHTML = artworkMarkup(preview.artwork_url, preview.title);
+  miniPlayerTitle.textContent = preview.title;
+  miniPlayerArtist.textContent = preview.artist || "Anteprima 30s";
   miniProgressBar.style.width = "0%";
   miniPlayerTime.textContent = "0:30";
   miniPlayer.hidden = false;
+  updateMediaSession(preview);
   syncPlayButtonsUI();
-
-  let url = currentPreview.preview_url;
-  if (!url) {
-    // Unlock iOS standalone audio synchronously inside the user gesture before awaiting fetch
-    previewAudio.src = SILENT_WAV_DATA_URI;
-    const unlockPromise = previewAudio.play();
-    if (unlockPromise && typeof unlockPromise.catch === "function") {
-      unlockPromise.catch(() => {});
-    }
-    try {
-      url = await fetchFreshPreviewUrl(currentPreview.title, currentPreview.artist, false);
-      if (!currentPreview || currentPreview.key !== key) return;
-      currentPreview.preview_url = url;
-    } catch {
-      url = "";
-    }
-  }
-
-  if (!currentPreview || currentPreview.key !== key) return;
-  if (!url) {
-    showToast("Anteprima audio 30s non disponibile per questo brano.");
-    stopAudioPreview();
-    return;
-  }
-
-  previewAudio.src = url;
-  updateMediaSession(currentPreview);
-  try {
-    await previewAudio.play();
-    syncPlayButtonsUI();
-  } catch {
-    await recoverExpiredPreview();
-  }
-}
-
-async function recoverExpiredPreview() {
-  if (!currentPreview || currentPreview.retried) {
-    showToast("Anteprima audio non disponibile.");
-    stopAudioPreview();
-    return;
-  }
-  currentPreview.retried = true;
-  const activeKey = currentPreview.key;
-  try {
-    const freshUrl = await fetchFreshPreviewUrl(currentPreview.title, currentPreview.artist);
-    if (!currentPreview || currentPreview.key !== activeKey) return;
-    if (freshUrl) {
-      currentPreview.preview_url = freshUrl;
-      previewAudio.src = freshUrl;
-      updateMediaSession(currentPreview);
-      await previewAudio.play();
-      syncPlayButtonsUI();
-      return;
-    }
-  } catch {
-    // Fall through to error toast
-  }
-  showToast("Anteprima audio non disponibile.");
-  stopAudioPreview();
 }
 
 /** ---------- Store: Artists Carousel & Ultime uscite ---------- */
@@ -1166,7 +1126,8 @@ function renderConfirmSheet({
   if (errorMessage) {
     tracksBody = `<p class="empty-state">${escapeHtml(errorMessage)}</p>`;
   } else if (!tracks) {
-    tracksBody = '<p class="empty-state">Recupero tracce disponibili...</p>';
+    tracksBody = `<div class="sheet-select-bar sheet-select-placeholder" role="status">Caricamento tracce…</div>
+      <ol class="track-list sheet-track-skeletons" aria-hidden="true">${"<li><span></span><span></span><span></span></li>".repeat(5)}</ol>`;
   } else {
     tracksBody = `
       <div class="sheet-select-bar">
@@ -1418,7 +1379,7 @@ async function searchMusic(query) {
 }
 
 /** Render the track list returned by the selected result's preview (with 30s audio play button). */
-function trackMarkup(track, selectable) {
+function trackMarkup(track, selectable, index = 0) {
   const number = String(track.number).padStart(2, "0");
   const isOwned = Boolean(track.already_downloaded);
   const statusTag = !track.available
@@ -1427,13 +1388,13 @@ function trackMarkup(track, selectable) {
       ? ' <span class="downloaded-badge">Già presente</span>'
       : "";
   const title = `${escapeHtml(track.title)}${statusTag}`;
-  const previewKey = `track:${track.number}:${track.title}`;
+  const previewKey = `track:${selectable ? confirmCandidate : ""}:${track.number}:${track.artist}:${track.title}`;
   const playBtn = `<button class="track-mini-play" type="button" data-preview-key="${escapeHtml(previewKey)}" data-title="${escapeHtml(track.title)}" data-artist="${escapeHtml(track.artist)}" data-artwork="${escapeHtml(track.artwork_url || "")}" data-preview-url="${escapeHtml(track.preview_url || "")}" aria-label="Anteprima ${escapeHtml(track.title)}">${PLAY_ICON_SVG}</button>`;
 
   if (selectable) {
     const allowAtmosRedownload = currentSettings.service === "proxi-mornye" && confirmDolbyAtmos;
     const canDownload = track.available && (!isOwned || allowAtmosRedownload);
-    return `<li>
+    return `<li style="--track-index:${Math.min(index, 7)}">
       <div class="track-pick">
         <input class="track-choice" type="checkbox" value="${track.number}" ${canDownload ? "checked" : "disabled"}>
         <span class="track-number">${number}</span>
@@ -1451,7 +1412,7 @@ function trackMarkup(track, selectable) {
 
 /** Render a numbered track list, optionally making each title selectable. */
 function trackListMarkup(tracks, selectable = false) {
-  return `<ol class="track-list">${tracks.map((track) => trackMarkup(track, selectable)).join("")}</ol>`;
+  return `<ol class="track-list">${tracks.map((track, index) => trackMarkup(track, selectable, index)).join("")}</ol>`;
 }
 
 /** Keep the bulk selector, selected count, and download button in sync. */
@@ -1526,6 +1487,7 @@ function openConfirmModal() {
 
 function closeConfirmModal() {
   if (!confirmDialog.open || confirmDialog.classList.contains("is-leaving")) return;
+  albumPreviewRequest?.abort();
   clearTimeout(confirmCloseTimer);
   confirmDialog.classList.remove("is-entering");
   confirmDialog.classList.add("is-leaving");
@@ -2549,7 +2511,7 @@ function bindEvents() {
   // Mini-player controls & audio element listeners
   miniPlayPause.addEventListener("click", () => {
     if (!currentPreview) return;
-    if (previewAudio.paused) previewAudio.play().catch(() => {});
+    if (previewAudio.paused) playCurrentPreview(currentPreview);
     else previewAudio.pause();
     syncPlayButtonsUI();
   });
@@ -2569,7 +2531,8 @@ function bindEvents() {
     miniPlayerTime.textContent = formatSeconds(Math.max(0, duration - previewAudio.currentTime));
   });
   previewAudio.addEventListener("error", () => {
-    if (currentPreview) recoverExpiredPreview();
+    const preview = currentPreview;
+    if (preview && previewAudio.error && previewAudio.currentSrc === preview.source) handlePreviewError(preview);
   });
 }
 

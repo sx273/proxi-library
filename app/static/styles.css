@@ -127,31 +127,33 @@ body.splash-active.splash-revealing .layout {
 }
 
 .splash-stage {
+  --splash-note-size: clamp(58px, 24vw, 84px);
   position: relative;
   display: inline-flex;
   align-items: center;
-  justify-content: center;
-  gap: 14px;
+  min-height: var(--splash-note-size);
   max-width: 100%;
   box-sizing: border-box;
-  padding: 0 16px;
-  --splash-note-size: clamp(58px, 24vw, 84px);
+  padding: 0 16px 0 calc(30px + var(--splash-note-size));
 }
 
 .splash-note {
-  flex: 0 0 auto;
+  position: absolute;
+  top: 50%;
+  left: 50%;
   width: var(--splash-note-size);
   height: var(--splash-note-size);
-  transform-origin: center center;
-  will-change: transform, opacity;
+  transform: translate(-50%, -50%);
+  transform-origin: center;
   animation: splashNoteSequence 2.1s cubic-bezier(0.22, 1, 0.36, 1) forwards;
 }
 
-.splash-note svg {
+.splash-note img {
   display: block;
   width: 100%;
   height: 100%;
-  filter: drop-shadow(0 10px 28px rgba(250, 36, 60, 0.28));
+  object-fit: contain;
+  filter: drop-shadow(0 10px 24px rgba(140, 62, 210, 0.26));
 }
 
 .splash-wordmark {
@@ -190,19 +192,18 @@ body.splash-active.splash-revealing .layout {
 @keyframes splashNoteSequence {
   0% {
     opacity: 0;
-    transform: translateX(var(--note-offset, 108px)) scale(0.9);
+    left: 50%;
+    transform: translate(-50%, -50%) scale(0.9);
   }
-  22% {
+  22%, 42.8% {
     opacity: 1;
-    transform: translateX(var(--note-offset, 108px)) scale(1.15);
-  }
-  42.8% {
-    opacity: 1;
-    transform: translateX(var(--note-offset, 108px)) scale(1.15);
+    left: 50%;
+    transform: translate(-50%, -50%) scale(1.15);
   }
   100% {
     opacity: 1;
-    transform: translateX(0) scale(0.68);
+    left: 16px;
+    transform: translate(0, -50%) scale(0.68);
   }
 }
 
@@ -2386,6 +2387,40 @@ body.modal-scroll-lock {
   overflow: visible;
   margin: 0;
   padding: 0;
+}
+
+.sheet-tracks {
+  min-height: 295px;
+}
+
+.sheet-track-skeletons li {
+  display: grid;
+  grid-template-columns: 48px minmax(0, 1fr) 32px;
+  align-items: center;
+  gap: 12px;
+  min-height: 57px;
+}
+
+.sheet-track-skeletons span {
+  height: 12px;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.14);
+}
+
+.sheet-track-skeletons span:nth-child(2) {
+  width: 75%;
+}
+
+.sheet-track-skeletons span:last-child {
+  height: 28px;
+  border-radius: 50%;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .sheet-tracks .track-list li[style] {
+    animation: storeCardReveal 0.48s ease both;
+    animation-delay: calc(var(--track-index, 0) * 45ms);
+  }
 }
 
 .sheet-tracks .track-list li {

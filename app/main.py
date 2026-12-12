@@ -19,10 +19,11 @@ import time
 import uuid
 from pathlib import Path
 from typing import Any, Literal
-from urllib.parse import urlencode, urlparse
+from urllib.parse import urlencode, urljoin, urlparse
 
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, Response, StreamingResponse
+from starlette.background import BackgroundTask
 from fastapi.staticfiles import StaticFiles
 import httpx
 from pydantic import BaseModel, Field
@@ -198,6 +199,7 @@ _MORNYE_VERIFICATION_BACKOFF = "Mornye ha sospeso i tentativi di verifica dopo u
 _connectivity_cache: dict[str, Any] = {"checked_at": 0.0, "online": True}
 _artwork_cache: dict[tuple[str, str], list[dict[str, Any]]] = {}
 _preview_cache: dict[tuple[str, str], tuple[float, str]] = {}
+_preview_requests: dict[tuple[str, str], asyncio.Task[str]] = {}
 _library_cache: dict[str, Any] = {"checked_at": 0.0, "data": None, "generation": 0}
 _artist_info_cache: dict[str, tuple[float, dict[str, Any]]] = {}
 _store_cache: dict[tuple[str, str, str, str], tuple[float, dict[str, Any]]] = {}
@@ -841,21 +843,50 @@ def _is_owned(
     return False
 
 
-async def _fetch_deezer_preview(
-    title: str, artist: str = "", force_refresh: bool = False
-) -> str:
-    """Query Deezer's public API for a 30-second MP3 preview URL and cache it."""
-    norm_title = _normalized_text(title)
-    norm_artist = _normalized_text(artist)
-    if not norm_title:
-        return ""
-    cache_key = (norm_title, norm_artist)
-    now = time.monotonic()
-    if not force_refresh and cache_key in _preview_cache:
-        cached_at, cached_url = _preview_cache[cache_key]
-        if (now - cached_at) < PREVIEW_CACHE_TTL_SECONDS:
-            return cached_url
+def _is_deezer_preview_url(url: str) -> bool:
+    try:
+        target = urlparse(url)
+        host = target.hostname or ""
+        return (
+            target.scheme == "https" and target.port in (None, 443)
+            and not target.username and not target.password
+            and host.endswith(".dzcdn.net") and "preview" in host.split(".")[0]
+            and target.path.startswith("/stream/") and target.path.lower().endswith(".mp3")
+        )
+    except ValueError:
+        return False
 
+
+async def _fetch_deezer_preview(
+    title: str, artist: str = "", force_refresh: bool = False, *, stale_url: str | None = None
+) -> str:
+    """Resolve and share a public Deezer preview lookup."""
+    cache_key = (_normalized_text(title), _normalized_text(artist))
+    if not cache_key[0]:
+        return ""
+    cached = _preview_cache.get(cache_key)
+    if cached and time.monotonic() - cached[0] < (PREVIEW_CACHE_TTL_SECONDS if cached[1] else 60):
+        recently_checked = stale_url is not None and (
+            stale_url != cached[1] or time.monotonic() - cached[0] < 20
+        )
+        if not force_refresh or recently_checked:
+            return cached[1]
+    task = _preview_requests.get(cache_key)
+    if task is None:
+        task = asyncio.create_task(_resolve_deezer_preview(title, artist, cache_key))
+        _preview_requests[cache_key] = task
+
+        def done(finished):
+            _preview_requests.pop(cache_key, None)
+            if not finished.cancelled():
+                finished.exception()
+
+        task.add_done_callback(done)
+    return await asyncio.shield(task)
+
+
+async def _resolve_deezer_preview(title: str, artist: str, cache_key: tuple[str, str]) -> str:
+    norm_title, norm_artist = cache_key
     query = " ".join(part for part in (title.strip(), artist.strip()) if part)
     preview_url = ""
     try:
@@ -865,16 +896,21 @@ async def _fetch_deezer_preview(
                 params={"q": query, "limit": 12},
             )
             response.raise_for_status()
-            items = response.json().get("data", [])
-    except (httpx.HTTPError, ValueError, AttributeError):
-        items = []
+            payload = response.json()
+            if payload.get("error"):
+                raise ValueError("Errore di catalogo Deezer")
+            items = payload.get("data", [])
+    except (httpx.HTTPError, ValueError, AttributeError) as exc:
+        raise HTTPException(502, "Catalogo anteprime Deezer non raggiungibile.") from exc
 
     if isinstance(items, list):
         best_score = 0.0
         core_target = _normalized_text(_core_title(title))
         for item in items:
+            if not isinstance(item, dict):
+                continue
             candidate_preview = str(item.get("preview") or "").strip()
-            if not candidate_preview.startswith("https://"):
+            if not _is_deezer_preview_url(candidate_preview):
                 continue
             item_title = _normalized_text(str(item.get("title") or ""))
             item_core = _normalized_text(_core_title(str(item.get("title") or "")))
@@ -898,7 +934,7 @@ async def _fetch_deezer_preview(
 
     if len(_preview_cache) >= 400:
         _preview_cache.pop(next(iter(_preview_cache)))
-    _preview_cache[cache_key] = (now, preview_url)
+    _preview_cache[cache_key] = (time.monotonic(), preview_url)
     return preview_url
 
 
@@ -1998,6 +2034,106 @@ async def preview_audio(title: str, artist: str = "", refresh: bool = True) -> d
     return {"preview_url": url}
 
 
+async def _open_deezer_preview_stream(client, method: str, url: str, headers: dict[str, str]):
+    for _ in range(3):
+        if not _is_deezer_preview_url(url):
+            raise HTTPException(502, "Origine dell’anteprima non valida.")
+        response = await client.send(client.build_request(method, url, headers=headers), stream=True)
+        if response.status_code not in (301, 302, 303, 307, 308):
+            return response
+        location = response.headers.get("location")
+        await response.aclose()
+        if not location:
+            break
+        url = urljoin(url, location)
+    raise HTTPException(502, "Reindirizzamento dell’anteprima non valido.")
+
+
+@app.api_route("/api/preview-audio/stream", methods=["GET", "HEAD"])
+async def stream_preview_audio(request: Request, title: str, artist: str = ""):
+    """Stream only public Deezer preview audio, resolving it by track metadata."""
+    title, artist = title.strip(), artist.strip()
+    if not title or len(title) > 512 or len(artist) > 512:
+        raise HTTPException(422, "Metadati anteprima non validi.")
+    range_header = request.headers.get("range")
+    headers = {"Accept-Encoding": "identity"}
+    if range_header:
+        match = re.fullmatch(r"bytes=([0-9]{0,20})-([0-9]{0,20})", range_header)
+        if not match or not any(match.groups()):
+            raise HTTPException(416, "Intervallo audio non valido.")
+        headers["Range"] = range_header
+    client = httpx.AsyncClient(timeout=10, follow_redirects=False)
+    upstream = None
+    owns_stream = False
+    try:
+        url = await _fetch_deezer_preview(title, artist)
+        if not url:
+            raise HTTPException(404, "Anteprima Deezer non disponibile.")
+        for attempt in range(2):
+            upstream = await _open_deezer_preview_stream(client, request.method, url, headers)
+            if request.method == "HEAD" and upstream.status_code in (405, 501):
+                await upstream.aclose()
+                upstream = await _open_deezer_preview_stream(client, "GET", url, headers)
+            if upstream.status_code not in (401, 403, 404, 410) or attempt:
+                break
+            refreshed = await _fetch_deezer_preview(title, artist, force_refresh=True, stale_url=url)
+            if not refreshed or refreshed == url:
+                break
+            await upstream.aclose()
+            upstream = None
+            url = refreshed
+
+        if upstream.status_code in (404, 410):
+            raise HTTPException(404, "Anteprima Deezer non disponibile.")
+        if upstream.status_code == 416:
+            return Response(status_code=416, headers={
+                key: upstream.headers[key] for key in ("content-range", "accept-ranges")
+                if key in upstream.headers
+            })
+        content_type = upstream.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+        if (
+            upstream.status_code not in (200, 206)
+            or content_type not in ("audio/mpeg", "audio/mp3", "audio/x-mpeg", "application/octet-stream")
+            or upstream.headers.get("content-encoding", "identity").lower() != "identity"
+            or (upstream.status_code == 206 and "content-range" not in upstream.headers)
+        ):
+            raise HTTPException(502, "Anteprima Deezer temporaneamente non riproducibile.")
+        forward = {key: upstream.headers[key] for key in (
+            "content-length", "content-range", "accept-ranges",
+        ) if key in upstream.headers}
+        forward["Cache-Control"] = "private, max-age=120"
+        if request.method == "HEAD":
+            return Response(status_code=upstream.status_code, headers=forward, media_type="audio/mpeg")
+
+        async def close_stream():
+            try:
+                await upstream.aclose()
+            finally:
+                await client.aclose()
+
+        async def audio_chunks():
+            try:
+                async for chunk in upstream.aiter_raw():
+                    yield chunk
+            finally:
+                await close_stream()
+
+        owns_stream = True
+        return StreamingResponse(
+            audio_chunks(), status_code=upstream.status_code, headers=forward,
+            media_type="audio/mpeg", background=BackgroundTask(close_stream),
+        )
+    except httpx.HTTPError as exc:
+        raise HTTPException(502, "Trasmissione dell’anteprima Deezer non riuscita.") from exc
+    finally:
+        if not owns_stream:
+            try:
+                if upstream is not None:
+                    await upstream.aclose()
+            finally:
+                await client.aclose()
+
+
 async def _search_lucida_safe(
     client: LucidaClient | None,
     query: str,
@@ -2105,7 +2241,7 @@ async def _build_artist_releases(
     return enriched, session_error
 
 
-async def _store_request(request: Request, operation):
+async def _cancel_on_disconnect(request: Request, operation):
     async def disconnected():
         while (await request.receive())["type"] != "http.disconnect":
             pass
@@ -2133,7 +2269,7 @@ async def _scan_store_library(force: bool):
 
 @app.get("/api/store/artist-releases")
 async def store_artist_releases(request: Request, artist: str, refresh: bool = False):
-    return await _store_request(request, _store_artist_releases(artist, refresh))
+    return await _cancel_on_disconnect(request, _store_artist_releases(artist, refresh))
 
 
 async def _store_artist_releases(artist: str, refresh: bool) -> dict[str, Any]:
@@ -2194,7 +2330,7 @@ async def store_discover(
     artist: str = "",
     section: Literal["all", "artists", "recommended", "random"] = "all",
 ):
-    return await _store_request(request, _store_discover(mode, refresh, artist, section))
+    return await _cancel_on_disconnect(request, _store_discover(mode, refresh, artist, section))
 
 
 async def _store_discover(mode: str, refresh: bool, artist: str, section: str) -> dict[str, Any]:
@@ -2525,16 +2661,6 @@ async def search(body: SearchRequest) -> dict[str, Any]:
         key = "albums" if kind == "album" else "tracks"
         pending.extend((kind, item) for item in (results.get(key) or [])[:15])
     fallback_limit = asyncio.Semaphore(4)
-    preview_limit = asyncio.Semaphore(4)
-
-    async def lookup_preview(kind: str, item: dict[str, Any]) -> str:
-        if kind != "track":
-            return ""
-        async with preview_limit:
-            return await _fetch_deezer_preview(
-                str(item.get("title") or ""), str(item.get("artist") or "")
-            )
-
     async def lookup_artwork(kind: str, item: dict[str, Any]) -> str:
         existing_art = str(item.get("artwork_url") or item.get("cover_url") or "").strip()
         if service == "proxi-mornye" and existing_art and _is_artwork_url(existing_art):
@@ -2543,32 +2669,56 @@ async def search(body: SearchRequest) -> dict[str, Any]:
             item, kind, query, artwork_albums, artwork_tracks, fallback_limit
         )
 
-    artwork_urls, preview_urls = await asyncio.gather(
-        asyncio.gather(*(lookup_artwork(kind, item) for kind, item in pending)),
-        asyncio.gather(*(lookup_preview(kind, item) for kind, item in pending)),
-    )
-    library = _scan_navidrome_library()
-    for (kind, item), artwork_url, preview_url in zip(pending, artwork_urls, preview_urls):
+    artwork_urls = await asyncio.gather(*(lookup_artwork(kind, item) for kind, item in pending))
+    library = await _scan_store_library(False)
+    for (kind, item), artwork_url in zip(pending, artwork_urls):
         entries.append(
             _register_candidate(
                 kind,
                 item,
                 service,
                 artwork_url=artwork_url,
-                preview_url=preview_url,
                 library=library,
             )
         )
     return {"results": entries, "query": query}
 
 
+async def _preview_with_ownership(candidate_id: str, candidate: dict[str, Any]) -> dict[str, Any]:
+    preview = candidate["preview"]
+    library = await _scan_store_library(False)
+    tracks = [
+        {**track, "already_downloaded": _is_owned(
+            library, track["title"], track["artist"], preview["album"], kind="track",
+        )}
+        for track in preview["tracks"]
+    ]
+    available = [track for track in tracks if track["available"]]
+    owned = _is_owned(
+        library, preview["title"], preview["artist"], preview["album"], kind=candidate["kind"],
+    ) or (bool(available) and all(track["already_downloaded"] for track in available))
+    return {
+        "id": candidate_id, "kind": candidate["kind"], **preview,
+        "tracks": tracks, "already_downloaded": owned, "available_count": len(available),
+    }
+
+
 @app.post("/api/candidates/{candidate_id}/preview")
-async def preview_candidate(candidate_id: str) -> dict[str, Any]:
-    """Resolve the selected result and show its track list before any download."""
+async def preview_candidate(request: Request, candidate_id: str):
+    return await _cancel_on_disconnect(request, _load_candidate_preview(candidate_id))
+
+
+async def _load_candidate_preview(candidate_id: str) -> dict[str, Any]:
+    """Resolve availability and reuse recent album metadata with current ownership."""
     _prune_candidates()
     candidate = _candidates.get(candidate_id)
     if not candidate:
         raise HTTPException(status_code=404, detail="Risultato scaduto. Ripeti la ricerca.")
+    if (
+        candidate["kind"] == "album" and candidate.get("preview")
+        and time.monotonic() - candidate.get("preview_loaded_at", -60) < 60
+    ):
+        return await _preview_with_ownership(candidate_id, candidate)
 
     if candidate["service"] == "proxi-mornye":
         try:
@@ -2578,7 +2728,6 @@ async def preview_candidate(candidate_id: str) -> dict[str, Any]:
         except Exception as exc:
             raise HTTPException(status_code=502, detail=f"Anteprima Mornye non riuscita: {exc}") from exc
 
-        library = _scan_navidrome_library()
         preview_title = mornye_preview["title"]
         preview_album = mornye_preview["album"]
         fallback_artist = mornye_preview["artist"]
@@ -2592,13 +2741,6 @@ async def preview_candidate(candidate_id: str) -> dict[str, Any]:
                 track_urls[number] = tr["url"]
             track_title = tr["title"]
             track_artist = tr["artist"] or fallback_artist
-            track_owned = _is_owned(
-                library,
-                title=track_title,
-                artist=track_artist,
-                album=preview_album,
-                kind="track",
-            )
             preview_tracks.append(
                 {
                     "number": number,
@@ -2606,7 +2748,6 @@ async def preview_candidate(candidate_id: str) -> dict[str, Any]:
                     "artist": track_artist,
                     "url": tr.get("url", ""),
                     "available": available,
-                    "already_downloaded": track_owned,
                     "artwork_url": tr.get("artwork_url") or artwork_url,
                     "preview_url": "",
                 }
@@ -2614,40 +2755,18 @@ async def preview_candidate(candidate_id: str) -> dict[str, Any]:
         if not preview_tracks:
             raise HTTPException(status_code=404, detail="Il risultato non contiene tracce disponibili.")
 
-        prev_sem = asyncio.Semaphore(5)
-
-        async def attach_mornye_preview(t: dict[str, Any]) -> None:
-            async with prev_sem:
-                t["preview_url"] = await _fetch_deezer_preview(t["title"], t["artist"])
-
-        await asyncio.gather(*(attach_mornye_preview(t) for t in preview_tracks))
-
-        available_tracks = [t for t in preview_tracks if t["available"]]
-        already_downloaded = _is_owned(
-            library,
-            title=preview_title,
-            artist=fallback_artist,
-            album=preview_album,
-            kind=candidate["kind"],
-        ) or (bool(available_tracks) and all(t["already_downloaded"] for t in available_tracks))
-
         candidate["preview"] = {
             "tracks": preview_tracks,
             "title": preview_title,
             "artist": fallback_artist,
             "album": preview_album,
             "artwork_url": artwork_url,
-            "already_downloaded": already_downloaded,
             "dolby_atmos": bool(mornye_preview.get("dolby_atmos", False)),
         }
         candidate["album_edition"] = mornye_preview.get("album_edition")
         candidate["track_urls"] = track_urls
-        return {
-            "id": candidate_id,
-            "kind": candidate["kind"],
-            **candidate["preview"],
-            "available_count": sum(track["available"] for track in preview_tracks),
-        }
+        candidate["preview_loaded_at"] = time.monotonic()
+        return await _preview_with_ownership(candidate_id, candidate)
 
     client, country = await _open_client(candidate["service"])
     try:
@@ -2658,7 +2777,6 @@ async def preview_candidate(candidate_id: str) -> dict[str, Any]:
         tracks = client.tracks_from_pd(page)
         preview_tracks = []
         track_urls = {}
-        library = _scan_navidrome_library()
         preview_title = info.get("title") or candidate["item"].get("title") or ""
         preview_album = info.get("title") if info.get("type") == "album" else candidate["item"].get("album", "")
         fallback_artist = _artists(info.get("artists")) or candidate["item"].get("artist", "")
@@ -2668,20 +2786,12 @@ async def preview_candidate(candidate_id: str) -> dict[str, Any]:
                 track_urls[number] = track["url"]
             track_title = track.get("title") or "Traccia senza titolo"
             track_artist = _artists(track.get("artists")) or fallback_artist
-            track_owned = _is_owned(
-                library,
-                title=track_title,
-                artist=track_artist,
-                album=preview_album,
-                kind="track",
-            )
             preview_tracks.append(
                 {
                     "number": number,
                     "title": track_title,
                     "artist": track_artist,
                     "available": available,
-                    "already_downloaded": track_owned,
                     "artwork_url": candidate["item"].get("artwork_url", ""),
                     "preview_url": "",
                 }
@@ -2689,39 +2799,17 @@ async def preview_candidate(candidate_id: str) -> dict[str, Any]:
         if not preview_tracks:
             raise HTTPException(status_code=404, detail="Il risultato non contiene tracce disponibili.")
 
-        prev_sem = asyncio.Semaphore(5)
-
-        async def attach_preview(t: dict[str, Any]) -> None:
-            async with prev_sem:
-                t["preview_url"] = await _fetch_deezer_preview(t["title"], t["artist"])
-
-        await asyncio.gather(*(attach_preview(t) for t in preview_tracks))
-
-        available_tracks = [t for t in preview_tracks if t["available"]]
-        already_downloaded = _is_owned(
-            library,
-            title=preview_title,
-            artist=fallback_artist,
-            album=preview_album,
-            kind=candidate["kind"],
-        ) or (bool(available_tracks) and all(t["already_downloaded"] for t in available_tracks))
-
         candidate["preview"] = {
             "tracks": preview_tracks,
             "title": preview_title,
             "artist": fallback_artist,
             "album": preview_album,
             "artwork_url": candidate["item"].get("artwork_url", ""),
-            "already_downloaded": already_downloaded,
             "dolby_atmos": False,
         }
         candidate["track_urls"] = track_urls
-        return {
-            "id": candidate_id,
-            "kind": candidate["kind"],
-            **candidate["preview"],
-            "available_count": sum(track["available"] for track in preview_tracks),
-        }
+        candidate["preview_loaded_at"] = time.monotonic()
+        return await _preview_with_ownership(candidate_id, candidate)
     except HTTPException:
         raise
     except Exception as exc:

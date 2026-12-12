@@ -16,24 +16,15 @@
       href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap"
       rel="stylesheet"
     />
-    <link rel="stylesheet" href="/static/styles.css?v=13" />
+    <link rel="preload" href="/static/note_home.png" as="image" media="(prefers-reduced-motion: no-preference)">
+    <link rel="stylesheet" href="/static/styles.css?v=14" />
   </head>
   <body>
     <div id="splashOverlay" class="splash-overlay" aria-hidden="true" inert>
       <div class="splash-aura" aria-hidden="true"></div>
       <div class="splash-stage">
         <div class="splash-note" aria-hidden="true">
-          <svg viewBox="0 0 84 84" width="84" height="84" xmlns="http://www.w3.org/2000/svg">
-            <defs>
-              <linearGradient id="splashNoteGrad" x1="0%" y1="0%" x2="100%" y2="100%">
-                <stop offset="0%" stop-color="#fa243c" />
-                <stop offset="100%" stop-color="#fc3c44" />
-              </linearGradient>
-            </defs>
-            <ellipse cx="22.5" cy="65" rx="11.5" ry="8.8" transform="rotate(-18 22.5 65)" fill="url(#splashNoteGrad)" />
-            <ellipse cx="55.5" cy="57.5" rx="11.5" ry="8.8" transform="rotate(-18 55.5 57.5)" fill="url(#splashNoteGrad)" />
-            <path fill="url(#splashNoteGrad)" d="M27 21.5C27 19.2 28.6 17.3 30.8 16.8L61.5 9.6C64.1 9 66.5 11 66.5 13.7V55.5H60.5V23.8L33 30.2V63H27Z" />
-          </svg>
+          <img src="/static/note_home.png" alt="" width="1160" height="1356" fetchpriority="high">
         </div>
         <div class="splash-wordmark" aria-label="Proxy-Library">
           <span class="splash-char" style="--i:0">P</span><span class="splash-char" style="--i:1">r</span><span class="splash-char" style="--i:2">o</span><span class="splash-char" style="--i:3">x</span><span class="splash-char" style="--i:4">y</span><span class="splash-char" style="--i:5">-</span><span class="splash-char" style="--i:6">L</span><span class="splash-char" style="--i:7">i</span><span class="splash-char" style="--i:8">b</span><span class="splash-char" style="--i:9">r</span><span class="splash-char" style="--i:10">a</span><span class="splash-char" style="--i:11">r</span><span class="splash-char" style="--i:12">y</span>
@@ -383,6 +374,6 @@
     </dialog>
 
     <div class="toast" id="toast" role="status" aria-live="polite"></div>
-    <script src="/static/app.js?v=17" defer></script>
+    <script src="/static/app.js?v=18" defer></script>
   </body>
 </html>
