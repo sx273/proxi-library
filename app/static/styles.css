@@ -2771,17 +2771,6 @@ button:not(.artist-card):enabled:active, .dock a:active { scale: .96; transition
   color: white;
   text-shadow: 0 1px 4px #0006;
 }
-.sheet-dolby-logo {
-  display: block;
-  width: auto;
-  height: 26px;
-  max-width: 100%;
-  object-fit: contain;
-  margin: 6px auto 8px;
-  /* Reinforce the PNG alpha without adding a halo. */
-  filter: drop-shadow(0 0 0 white) drop-shadow(0 0 0 white)
-    drop-shadow(0 0 0 white) drop-shadow(0 0 0 white);
-}
 .sheet-cta-row button:disabled { opacity: .53; cursor: default; }
 [data-dolby-atmos=true] .sheet-cta-row {
   grid-template-columns: minmax(0,1fr) minmax(0,1fr);
@@ -3117,13 +3106,12 @@ body:not([data-screen=home]) .ambient-bg { visibility: hidden; }
   transform: translateY(-50%);
 }
 .sheet-cta-row .sheet-dolby-logo {
+  position: absolute;
+  left: 50%;
+  top: 50%;
   width: clamp(0px,calc(100% - 58px),115px);
   height: auto;
-  margin: 0;
-  flex: none;
-  /* Center the visible mark within its asymmetrically padded image. */
-  transform: translate(-3.3%,5.7%);
-  opacity: .9;
+  transform: translate(-50%,-50%);
 }
 .sheet-cta-row button[aria-busy=true]::after { position: absolute; right: 7px; }
 .sheet-cta-row button { position: relative; min-height: 52px; }

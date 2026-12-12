@@ -1351,7 +1351,7 @@ function renderConfirmSheet({
             </button>
             <button type="button" data-choose-format="atmos" disabled aria-label="Scarica Dolby Atmos">
               <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2v14m-5-5 5 5 5-5M4 21h16"/></svg>
-              <img src="/static/dolby_logo.png" alt="" class="sheet-dolby-logo">
+              <img src="/static/dolby_logo.png?v=2" alt="" class="sheet-dolby-logo">
             </button>
           </div>
           <p id="downloadPauseNotice" class="job-warning" hidden></p>
