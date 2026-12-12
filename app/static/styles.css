@@ -153,7 +153,9 @@ body.splash-active.splash-revealing .layout {
   width: 100%;
   height: 100%;
   object-fit: contain;
-  filter: drop-shadow(0 10px 24px rgba(140, 62, 210, 0.26));
+  background: transparent;
+  /* Avoid filtering the translucent PNG rectangle on WebKit. */
+  filter: none;
 }
 
 .splash-wordmark {
@@ -174,7 +176,7 @@ body.splash-active.splash-revealing .layout {
   transform: translateX(-6px);
   will-change: opacity, filter, transform;
   animation: splashCharReveal 0.45s cubic-bezier(0.22, 1, 0.36, 1) forwards;
-  animation-delay: calc(0.95s + var(--i) * 45ms);
+  animation-delay: calc(1.6s + var(--i) * 30ms);
 }
 
 .splash-overlay.is-leaving {
@@ -195,12 +197,12 @@ body.splash-active.splash-revealing .layout {
     left: 50%;
     transform: translate(-50%, -50%) scale(0.9);
   }
-  22%, 42.8% {
+  22%, 38% {
     opacity: 1;
     left: 50%;
     transform: translate(-50%, -50%) scale(1.15);
   }
-  100% {
+  74%, 100% {
     opacity: 1;
     left: 16px;
     transform: translate(0, -50%) scale(0.68);
@@ -1072,6 +1074,7 @@ body.cards-reveal-ready .store-card {
 }
 
 .card-play-btn {
+  z-index: 2;
   position: absolute;
   right: 8px;
   bottom: 8px;

@@ -911,6 +911,8 @@ async def _resolve_deezer_preview(title: str, artist: str, cache_key: tuple[str,
                 continue
             candidate_preview = str(item.get("preview") or "").strip()
             if not _is_deezer_preview_url(candidate_preview):
+                if candidate_preview:
+                    logger.warning("Preview resolver: public URL rejected by origin/path policy")
                 continue
             item_title = _normalized_text(str(item.get("title") or ""))
             item_core = _normalized_text(_core_title(str(item.get("title") or "")))
@@ -2049,89 +2051,112 @@ async def _open_deezer_preview_stream(client, method: str, url: str, headers: di
     raise HTTPException(502, "Reindirizzamento dell’anteprima non valido.")
 
 
+# Public previews only. Bounded, short-lived memory cache also serves Safari byte probes.
+_PREVIEW_AUDIO_CACHE: dict[tuple[str, str], tuple[float, bytes]] = {}
+_PREVIEW_AUDIO_TASKS: dict[tuple[str, str], asyncio.Task] = {}
+
+
+async def _load_preview_audio(title: str, artist: str) -> bytes:
+    url = await _fetch_deezer_preview(title, artist)
+    if not url:
+        raise HTTPException(404, "Anteprima Deezer non disponibile.")
+    async with httpx.AsyncClient(timeout=15, follow_redirects=False) as client:
+        for attempt in range(2):
+            response = await _open_deezer_preview_stream(client, "GET", url, {"Accept-Encoding": "identity"})
+            try:
+                if response.status_code in (401, 403, 404, 410) and not attempt:
+                    refreshed = await _fetch_deezer_preview(title, artist, force_refresh=True, stale_url=url)
+                    if refreshed and refreshed != url:
+                        url = refreshed
+                        continue
+                if response.status_code in (404, 410):
+                    raise HTTPException(404, "Anteprima Deezer non disponibile.")
+                content_type = response.headers.get("content-type", "").split(";", 1)[0].lower().strip()
+                if (response.status_code != 200 or content_type not in
+                        ("audio/mpeg", "audio/mp3", "audio/x-mpeg", "application/octet-stream")
+                        or response.headers.get("content-encoding", "identity").lower() != "identity"):
+                    logger.warning("Preview proxy: upstream status=%s, audio_type_valid=%s", response.status_code, content_type.startswith("audio/"))
+                    raise HTTPException(502, "Anteprima Deezer temporaneamente non riproducibile.")
+                data = bytearray()
+                async for chunk in response.aiter_raw():
+                    data.extend(chunk)
+                    if len(data) > 2 * 1024 * 1024:
+                        raise HTTPException(502, "Dimensione anteprima non valida.")
+                length = response.headers.get("content-length")
+                if not data or (length is not None and length != str(len(data))):
+                    raise HTTPException(502, "Anteprima incompleta.")
+                if not (data.startswith(b"ID3") or (len(data) > 1 and data[0] == 255 and data[1] & 224 == 224)):
+                    raise HTTPException(502, "Formato anteprima non valido.")
+                return bytes(data)
+            finally:
+                await response.aclose()
+    raise HTTPException(502, "Anteprima non disponibile.")
+
+
+async def _cached_preview_audio(key: tuple[str, str], title: str, artist: str) -> bytes:
+    try:
+        data = await _load_preview_audio(title, artist)
+        now = time.monotonic()
+        for old_key, (expires, _) in list(_PREVIEW_AUDIO_CACHE.items()):
+            if expires <= now:
+                del _PREVIEW_AUDIO_CACHE[old_key]
+        if len(_PREVIEW_AUDIO_CACHE) >= 16:
+            del _PREVIEW_AUDIO_CACHE[next(iter(_PREVIEW_AUDIO_CACHE))]
+        _PREVIEW_AUDIO_CACHE[key] = (now + 180, data)
+        return data
+    finally:
+        _PREVIEW_AUDIO_TASKS.pop(key, None)
+
+
 @app.api_route("/api/preview-audio/stream", methods=["GET", "HEAD"])
 async def stream_preview_audio(request: Request, title: str, artist: str = ""):
-    """Stream only public Deezer preview audio, resolving it by track metadata."""
+    """Resolve public preview on demand and serve deterministic byte ranges."""
     title, artist = title.strip(), artist.strip()
     if not title or len(title) > 512 or len(artist) > 512:
         raise HTTPException(422, "Metadati anteprima non validi.")
-    range_header = request.headers.get("range")
-    headers = {"Accept-Encoding": "identity"}
-    if range_header:
-        match = re.fullmatch(r"bytes=([0-9]{0,20})-([0-9]{0,20})", range_header)
-        if not match or not any(match.groups()):
-            raise HTTPException(416, "Intervallo audio non valido.")
-        headers["Range"] = range_header
-    client = httpx.AsyncClient(timeout=10, follow_redirects=False)
-    upstream = None
-    owns_stream = False
+    key = (_normalized_text(title), _normalized_text(artist))
+    cached = _PREVIEW_AUDIO_CACHE.get(key)
     try:
-        url = await _fetch_deezer_preview(title, artist)
-        if not url:
-            raise HTTPException(404, "Anteprima Deezer non disponibile.")
-        for attempt in range(2):
-            upstream = await _open_deezer_preview_stream(client, request.method, url, headers)
-            if request.method == "HEAD" and upstream.status_code in (405, 501):
-                await upstream.aclose()
-                upstream = await _open_deezer_preview_stream(client, "GET", url, headers)
-            if upstream.status_code not in (401, 403, 404, 410) or attempt:
-                break
-            refreshed = await _fetch_deezer_preview(title, artist, force_refresh=True, stale_url=url)
-            if not refreshed or refreshed == url:
-                break
-            await upstream.aclose()
-            upstream = None
-            url = refreshed
-
-        if upstream.status_code in (404, 410):
-            raise HTTPException(404, "Anteprima Deezer non disponibile.")
-        if upstream.status_code == 416:
-            return Response(status_code=416, headers={
-                key: upstream.headers[key] for key in ("content-range", "accept-ranges")
-                if key in upstream.headers
-            })
-        content_type = upstream.headers.get("content-type", "").split(";", 1)[0].strip().lower()
-        if (
-            upstream.status_code not in (200, 206)
-            or content_type not in ("audio/mpeg", "audio/mp3", "audio/x-mpeg", "application/octet-stream")
-            or upstream.headers.get("content-encoding", "identity").lower() != "identity"
-            or (upstream.status_code == 206 and "content-range" not in upstream.headers)
-        ):
-            raise HTTPException(502, "Anteprima Deezer temporaneamente non riproducibile.")
-        forward = {key: upstream.headers[key] for key in (
-            "content-length", "content-range", "accept-ranges",
-        ) if key in upstream.headers}
-        forward["Cache-Control"] = "private, max-age=120"
-        if request.method == "HEAD":
-            return Response(status_code=upstream.status_code, headers=forward, media_type="audio/mpeg")
-
-        async def close_stream():
-            try:
-                await upstream.aclose()
-            finally:
-                await client.aclose()
-
-        async def audio_chunks():
-            try:
-                async for chunk in upstream.aiter_raw():
-                    yield chunk
-            finally:
-                await close_stream()
-
-        owns_stream = True
-        return StreamingResponse(
-            audio_chunks(), status_code=upstream.status_code, headers=forward,
-            media_type="audio/mpeg", background=BackgroundTask(close_stream),
-        )
+        if cached and cached[0] > time.monotonic():
+            data = cached[1]
+        else:
+            task = _PREVIEW_AUDIO_TASKS.get(key)
+            if task is None:
+                if len(_PREVIEW_AUDIO_TASKS) >= 8:
+                    raise HTTPException(503, "Anteprime occupate. Riprova tra poco.")
+                task = asyncio.create_task(_cached_preview_audio(key, title, artist))
+                # Retrieve failures even if all HTTP clients disconnect.
+                task.add_done_callback(lambda completed: None if completed.cancelled() else completed.exception())
+                _PREVIEW_AUDIO_TASKS[key] = task
+            data = await asyncio.shield(task)
+    except HTTPException as exc:
+        logger.info("Preview proxy: response status=%s", exc.status_code)
+        raise
     except httpx.HTTPError as exc:
-        raise HTTPException(502, "Trasmissione dell’anteprima Deezer non riuscita.") from exc
-    finally:
-        if not owns_stream:
-            try:
-                if upstream is not None:
-                    await upstream.aclose()
-            finally:
-                await client.aclose()
+        logger.warning("Preview proxy: network error=%s", type(exc).__name__)
+        raise HTTPException(502, "Trasmissione dell’anteprima non riuscita.") from exc
+    headers = {"Accept-Ranges": "bytes", "Cache-Control": "private, no-store"}
+    start, end, status = 0, len(data) - 1, 200
+    byte_range = request.headers.get("range") if request.method == "GET" else None
+    if byte_range:
+        match = re.fullmatch(r"bytes=([0-9]{0,20})-([0-9]{0,20})", byte_range)
+        if not match or not any(match.groups()):
+            return Response(status_code=416, headers={**headers, "Content-Range": f"bytes */{len(data)}"})
+        first, last = match.groups()
+        if first:
+            start = int(first)
+            end = min(int(last), end) if last else end
+        else:
+            start = max(0, len(data) - int(last))
+            if int(last) == 0:
+                start = len(data)
+        if start > end:
+            return Response(status_code=416, headers={**headers, "Content-Range": f"bytes */{len(data)}"})
+        status = 206
+        headers["Content-Range"] = f"bytes {start}-{end}/{len(data)}"
+    headers["Content-Length"] = str(end - start + 1)
+    return Response(content=b"" if request.method == "HEAD" else data[start:end + 1],
+                    status_code=status, headers=headers, media_type="audio/mpeg")
 
 
 async def _search_lucida_safe(
@@ -2203,8 +2228,12 @@ async def _build_artist_releases(
                 continue
             if not res:
                 continue
-            for kind, key in (("album", "albums"), ("track", "tracks")):
-                for item in (res.get(key) or [])[:8]:
+            for index in range(8):
+                for kind, key in (("album", "albums"), ("track", "tracks")):
+                    items = res.get(key) or []
+                    if index >= len(items):
+                        continue
+                    item = items[index]
                     item_artist = _normalized_text(str(item.get("artist") or ""))
                     item_title = _normalized_text(str(item.get("title") or ""))
                     if not item_title or not item.get("url"):

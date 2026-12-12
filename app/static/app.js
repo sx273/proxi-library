@@ -482,12 +482,14 @@ async function handlePreviewError(preview, error) {
     syncPlayButtonsUI();
     return;
   }
+  console.warn("Preview player", { name: error?.name, mediaCode: previewAudio.error?.code || 0 });
   preview.checkingError = true;
   let unavailable = false;
   try {
     const response = await fetch(preview.source, {
       method: "HEAD", signal: preview.controller.signal,
     });
+    console.warn("Preview proxy diagnostic", { status: response.status });
     unavailable = response.status === 404;
   } catch {
     // Network failures are distinct from a missing public preview.
@@ -509,7 +511,7 @@ function toggleAudioPreview(track) {
 
   currentPreview?.controller.abort();
   previewAudio.pause();
-  const params = new URLSearchParams({ title: track.title || "", artist: track.artist || "" });
+  const params = new URLSearchParams({ title: track.title || "", artist: track.artist || "", v: "2" });
   const source = new URL(`/api/preview-audio/stream?${params}`, window.location.origin).href;
   const preview = {
     key, source, controller: new AbortController(),
