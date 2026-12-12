@@ -592,23 +592,46 @@ function sampleArtwork(image) {
       const chroma = Math.max(r,g,b) - Math.min(r,g,b);
       if (chroma < 28) continue;
       const key = (r >> 6) * 16 + (g >> 6) * 4 + (b >> 6);
-      const bin = bins.get(key) || { score: 0, color: [r,g,b] };
+      const bin = bins.get(key) || { score: 0, color: [r,g,b], sum: [0,0,0], weight: 0 };
       bin.score += chroma * weight;
+      bin.weight += weight;
+      bin.sum[0] += r * weight;
+      bin.sum[1] += g * weight;
+      bin.sum[2] += b * weight;
       bins.set(key, bin);
     }
     if (!count) return null;
     const dominant = [...bins.values()].sort((a,b) => b.score - a.score)[0];
     const rgb = values => "rgb(" + values.map(Math.round).join(" ") + ")";
-    const [r,g,b] = dominant?.color || [72,67,79];
-    const floor = Math.min(r, g, b) * (dominant ? .72 : 0);
-    const saturated = [r, g, b].map(channel => channel - floor);
-    const luminance = .299 * saturated[0] + .587 * saturated[1] + .114 * saturated[2];
-    const factor = Math.min(1.35, 108 / luminance, 250 / Math.max(...saturated));
+    const hue = dominant ? dominant.sum.map(value => value / dominant.weight)
+      : base.map(value => value / count);
+    // Keep channel ratios and limit exposure only when the artwork needs it.
+    const neutral = dominant ? Math.min(...hue) * .14 : 0;
+    const pigment = hue.map(value => value - neutral);
+    const peak = Math.max(...pigment);
+    const color = peak > 0 ? pigment.map(value => value * Math.max(1, 42 / peak)) : [34,34,34];
+    const luminance = ([r,g,b], scale) => {
+      const linear = value => {
+        const channel = value * scale / 255;
+        return channel <= .04045 ? channel / 12.92 : ((channel + .055) / 1.055) ** 2.4;
+      };
+      return .2126 * linear(r) + .7152 * linear(g) + .0722 * linear(b);
+    };
+    let exposure = 1;
+    if (luminance(color, exposure) > .114) {
+      let low = 0;
+      let high = 1;
+      for (let step = 0; step < 8; step++) {
+        const middle = (low + high) / 2;
+        if (luminance(color, middle) <= .114) low = middle;
+        else high = middle;
+      }
+      exposure = low;
+    }
     const palette = {
-      base: rgb(base.map(value => value / count)),
       accent: dominant ? rgb(dominant.color) : null,
-      // Limit luminance on bright artwork without desaturating deep hues.
-      shade: rgb(saturated.map(value => value * factor)),
+      shade: rgb(color.map(value => value * exposure)),
+      base: rgb(color.map(value => value * exposure * .83)),
     };
     if (artworkPalette.size >= 48) artworkPalette.delete(artworkPalette.keys().next().value);
     artworkPalette.set(image.src, palette);
@@ -862,8 +885,8 @@ function storeVisible(section) {
 
 function latestSkeletons(count = 8) {
   return `<div class="store-card latest-skeleton-card" aria-hidden="true">
-    <div class="store-card-media"></div>
-    <div class="store-card-body"><span></span><span></span></div>
+    <div class="store-card-media shimmer"></div>
+    <div class="store-card-body"><span class="shimmer"></span><span class="shimmer"></span></div>
   </div>`.repeat(count);
 }
 
@@ -876,7 +899,7 @@ function prepareStoreSkeletons() {
     delete grid.dataset.artistKey;
     grid.innerHTML = section === "latest" ? latestSkeletons()
       : section === "recommended" ? '<div class="recommended-page">' + latestSkeletons(6) + "</div>"
-      : `<div class="store-skeleton store-skeleton-${section}" aria-hidden="true">${"<span></span>".repeat(section === "artists" ? 1 : 3)}</div>`;
+      : `<div class="store-skeleton store-skeleton-${section}" aria-hidden="true">${'<span class="shimmer"></span>'.repeat(section === "artists" ? 1 : 3)}</div>`;
     grid.setAttribute("aria-busy", "true");
   }
 }
@@ -948,6 +971,8 @@ function cancelStoreRequest(section) {
 }
 
 function applyStoreSection(section, key, payload, at) {
+  const target = document.querySelector(storeSections[section][1]);
+  const finishShimmer = fadeSkeletons(target);
   if (section === "artists") {
     const selected = storeArtists[activeArtistIndex]?.name;
     storeArtists = payload.artists || [];
@@ -970,8 +995,9 @@ function applyStoreSection(section, key, payload, at) {
   } else {
     renderRandomTracks(payload.random_tracks || []);
   }
+  finishShimmer();
   if (section !== "artists") {
-    revealVisible(document.querySelector(storeSections[section][1]), ".store-card:not(.latest-skeleton-card), .random-track-row");
+    revealVisible(target, ".store-card:not(.latest-skeleton-card), .random-track-row");
   }
   renderedStore.set(section, { key, at });
   const ids = new Set(Array.from(document.querySelectorAll(".store-section [data-item-id]"),
@@ -1087,7 +1113,10 @@ async function loadStoreSection(section) {
     message = error.message;
     if (section === "latest" || !renderedStore.has(section)) {
       renderedStore.delete(section);
-      document.querySelector(storeSections[section][1]).innerHTML = `<p class="empty-state">${escapeHtml(message)}</p>`;
+      const target = document.querySelector(storeSections[section][1]);
+      const finishShimmer = fadeSkeletons(target);
+      target.innerHTML = `<p class="empty-state">${escapeHtml(message)}</p>`;
+      finishShimmer();
     }
   } finally {
     if (storeRequests.get(section) === operation) {
@@ -1213,13 +1242,16 @@ async function upgradeCover(hero, url) {
   }
 }
 
-function lightAlbum(image) {
+function lightAlbum(image, fade = false) {
   whenLoaded(image, () => {
-    if (!image.isConnected || image.nextElementSibling) return;
+    if (!image.isConnected || image.nextElementSibling || !image.naturalWidth) return;
+    if (image.parentElement.classList.contains("shimmer")) {
+      image.parentElement.classList.remove("shimmer");
+      if (fade && !reducedMotion.matches) image.animate([{ opacity: 0 }, { opacity: 1 }], 180);
+    }
     const palette = sampleArtwork(image);
     if (!palette) return;
     confirmDialog.style.setProperty("--album-base", palette.base);
-    confirmDialog.style.setProperty("--album-light", palette.accent || palette.base);
     confirmDialog.style.setProperty("--album-shade", palette.shade);
   });
 }
@@ -1274,8 +1306,7 @@ function renderConfirmSheet({
   confirmPendingFormat = null;
   confirmDialog.dataset.allOwned = allAlreadyOwned ? "true" : "false";
   const mornye = currentSettings.service === "proxi-mornye";
-  const unknown = mornye && dolbyAtmos == null;
-  const dual = mornye && (unknown || confirmDolbyAtmos);
+  const dual = mornye && confirmDolbyAtmos;
   const heroArt = artworkUrl
     ? `<img class="sheet-cover" src="/api/artwork?url=${encodeURIComponent(artworkUrl)}" alt="${escapeHtml(title)}">`
     : '<div class="sheet-cover sheet-cover-fallback" aria-hidden="true">♫</div>';
@@ -1284,8 +1315,8 @@ function renderConfirmSheet({
   if (errorMessage) {
     tracksBody = `<p class="empty-state">${escapeHtml(errorMessage)}</p>`;
   } else if (!tracks) {
-    tracksBody = `<div class="sheet-select-bar sheet-select-placeholder" role="status">Caricamento tracce…</div>
-      <ol class="track-list sheet-track-skeletons" aria-hidden="true">${"<li><span></span><span></span><span></span></li>".repeat(5)}</ol>`;
+    tracksBody = `<div class="sheet-select-bar sheet-select-placeholder shimmer" role="status">Caricamento tracce…</div>
+      <ol class="track-list sheet-track-skeletons" aria-hidden="true">${'<li><span class="shimmer"></span><span class="shimmer"></span><span class="shimmer"></span></li>'.repeat(5)}</ol>`;
   } else {
     tracksBody = `
       <div class="sheet-select-bar">
@@ -1300,7 +1331,6 @@ function renderConfirmSheet({
   const updating = confirmDialog.open && confirmDialog.querySelector(".sheet-scroll");
   if (!updating) {
     confirmDialog.style.removeProperty("--album-base");
-    confirmDialog.style.removeProperty("--album-light");
     confirmDialog.style.removeProperty("--album-shade");
     confirmDialog.innerHTML = `
       <div class="sheet-toolbar">
@@ -1313,14 +1343,16 @@ function renderConfirmSheet({
           <h2 id="confirmTitle"></h2>
           <p class="sheet-artist"></p>
           <div class="album-formats">
-            <img class="sheet-dolby-logo" src="/static/dolby_logo.png" alt="Dolby Atmos" hidden>
             <span id="confirmSubtitle" class="sheet-meta"></span>
           </div>
           <div class="sheet-cta-row">
             <button type="button" id="acceptDownload" data-choose-format="flac" disabled>
               <svg viewBox="0 0 24 24"><path d="M12 2v14m-5-5 5 5 5-5M4 21h16"/></svg>Scarica FLAC
             </button>
-            <button type="button" data-choose-format="atmos" disabled aria-label="Scarica Dolby Atmos"><span>Scarica</span><img src="/static/dolby_logo.png" alt="" class="sheet-dolby-logo"></button>
+            <button type="button" data-choose-format="atmos" disabled aria-label="Scarica Dolby Atmos">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2v14m-5-5 5 5 5-5M4 21h16"/></svg>
+              <img src="/static/dolby_logo.png" alt="" class="sheet-dolby-logo">
+            </button>
           </div>
           <p id="downloadPauseNotice" class="job-warning" hidden></p>
         </div>
@@ -1345,10 +1377,14 @@ function renderConfirmSheet({
   const hero = confirmDialog.querySelector(".hero-image");
   if (!updating || !hero.querySelector("img")) {
     hero.dataset.art = artworkUrl;
+    hero.classList.toggle("shimmer", Boolean(artworkUrl));
     hero.innerHTML = heroArt;
     const image = hero.querySelector("img");
-    image?.addEventListener("error", () => { image.hidden = true; }, { once: true });
-    lightAlbum(image);
+    image?.addEventListener("error", () => {
+      image.hidden = true;
+      hero.classList.remove("shimmer");
+    }, { once: true });
+    lightAlbum(image, true);
   }
   upgradeCover(hero, artworkUrl);
   confirmDialog.querySelector("#confirmTitle").textContent = title;
@@ -1357,14 +1393,13 @@ function renderConfirmSheet({
   confirmDialog.querySelector("#confirmSubtitle").textContent = [
     meta, tracks && "Lossless",
   ].filter(Boolean).join("  ·  ");
-  confirmDialog.querySelector(".album-formats img").hidden = !(mornye && confirmDolbyAtmos);
-  confirmDialog.dataset.dolbyAtmos = dual ? (unknown ? "pending" : "true") : "false";
+  confirmDialog.dataset.dolbyAtmos = String(dual);
   const atmosButton = confirmDialog.querySelector('[data-choose-format="atmos"]');
   atmosButton.setAttribute("aria-hidden", String(!dual));
-  atmosButton.setAttribute("aria-busy", String(unknown));
-  atmosButton.title = unknown ? "Disponibilità Dolby Atmos in verifica" : "";
   const list = confirmDialog.querySelector("#confirmTracks");
+  const finishShimmer = fadeSkeletons(list);
   list.innerHTML = tracksBody;
+  finishShimmer();
   if (tracks) revealVisible(list, ".sheet-track", true);
   if (tracks && selectedNumbers) {
     const selectedSet = new Set(selectedNumbers);
@@ -1491,7 +1526,7 @@ async function searchMusic(query) {
   searchButton.disabled = true;
   searchButton.querySelector("span").textContent = "Cerco...";
   resultsSection.hidden = false;
-  resultList.innerHTML = '<div class="query-skeleton" aria-hidden="true"><i></i><i></i></div>'.repeat(6);
+  resultList.innerHTML = '<div class="query-skeleton" aria-hidden="true"><i class="shimmer"></i><div><i class="shimmer"></i><i class="shimmer"></i></div></div>'.repeat(6);
   try {
     const payload = await request("/api/search", {
       method: "POST",
@@ -1503,10 +1538,12 @@ async function searchMusic(query) {
     document.querySelector("#resultCount").textContent = `${payload.results.length} TROVATI`;
     searchResultMap.clear();
     payload.results.forEach((item) => searchResultMap.set(item.id, item));
+    const finishShimmer = fadeSkeletons(resultList);
     resultList.innerHTML = payload.results.length
       ? payload.results.map(resultMarkup).join("")
       : '<p class="empty-state">Nessun risultato. Prova con un’altra ricerca.</p>';
     syncPlayButtonsUI();
+    finishShimmer();
     revealVisible(resultList, ".result-row");
   } catch (error) {
     if (controller.signal.aborted) return;
@@ -1737,10 +1774,16 @@ function openConfirmModal() {
   confirmDialog.classList.remove("is-leaving");
   lockBodyScroll();
   if (!confirmDialog.open) {
+    const atmosphereAvailable = confirmDialog.dataset.dolbyAtmos === "true";
+    confirmDialog.dataset.dolbyAtmos = "false";
     confirmDialog.showModal();
+    // Establish the full-width starting point even with already-resolved metadata.
+    confirmDialog.querySelector(".sheet-cta-row").getBoundingClientRect();
+    confirmDialog.dataset.dolbyAtmos = String(atmosphereAvailable);
     menuSuspensions.clear();
+    renderMenuSuspensions();
     refreshMenuSuspension("flac");
-    if (confirmDialog.dataset.dolbyAtmos === "true") refreshMenuSuspension("atmos");
+    if (atmosphereAvailable) refreshMenuSuspension("atmos");
   }
   albumMotion?.cancel();
   albumMotion = reducedMotion.matches ? null : confirmDialog.animate([
@@ -2512,7 +2555,10 @@ function bindEvents() {
     dragCards.forEach(card => {
       const slot = Number(card.dataset.slotOffset);
       Object.assign(card.style, getCardStyleForOffset(slot + progress));
-      card.style.setProperty("--glow", Math.max(0, 1 - Math.abs(slot + progress)));
+      const offset = slot + progress;
+      card.style.setProperty("--glow", Math.max(0, 1 - Math.abs(offset)));
+      card.style.setProperty("--name-left", Math.min(1, Math.max(offset, 0)) * 100 + "%");
+      card.style.setProperty("--name-right", Math.min(1, Math.max(-offset, 0)) * 100 + "%");
     });
   };
 
@@ -2522,6 +2568,8 @@ function bindEvents() {
       card.style.opacity = "";
       card.style.zIndex = "";
       card.style.removeProperty("--glow");
+      card.style.removeProperty("--name-left");
+      card.style.removeProperty("--name-right");
     });
   };
 
@@ -2798,7 +2846,6 @@ function bindEvents() {
   });
 }
 
-/** Initialize dashboard data and Store discovery. */
 const tabs = [...document.querySelectorAll(".dock a")];
 const offsets = new Map();
 let screenMotion;
@@ -2850,7 +2897,76 @@ function bindDock() {
   bindHistory();
 }
 
+function observeSkeletons() {
+  const visibility = new IntersectionObserver(entries => {
+    for (const { target, isIntersecting } of entries) {
+      if (target.isConnected) target.classList.toggle("shimmer-visible", isIntersecting);
+    }
+  });
+  const register = (node, visible) => {
+    if (node.nodeType !== Node.ELEMENT_NODE) return;
+    const update = element => {
+      if (visible && element.isConnected) visibility.observe(element);
+      else visibility.unobserve(element);
+    };
+    if (node.matches(".shimmer, .hero-image")) update(node);
+    node.querySelectorAll(".shimmer, .hero-image").forEach(update);
+  };
+  const mutation = new MutationObserver(records => {
+    for (const record of records) {
+      record.removedNodes.forEach(node => register(node, false));
+      record.addedNodes.forEach(node => register(node, true));
+    }
+  });
+  for (const root of document.querySelectorAll("main, #confirmDialog")) {
+    register(root, true);
+    mutation.observe(root, { subtree: true, childList: true });
+  }
+  const syncPause = () => {
+    document.body.classList.toggle("shimmer-paused", document.hidden);
+    document.querySelector("main").classList.toggle("shimmer-covered", !!document.querySelector("dialog[open]"));
+  };
+  document.addEventListener("visibilitychange", syncPause);
+  const dialogs = new MutationObserver(syncPause);
+  document.querySelectorAll("dialog").forEach(dialog => dialogs.observe(dialog, { attributeFilter: ["open"] }));
+  syncPause();
+}
+
+// Keep a short visual trace of the placeholders while fresh rows enter.
+function fadeSkeletons(container) {
+  const skip = () => {};
+  if (reducedMotion.matches || document.hidden || !container.querySelector(".shimmer-visible")) return skip;
+  const cells = [...container.querySelectorAll(".shimmer-visible")];
+  const bounds = container.getBoundingClientRect();
+  if (!cells.length || !bounds.width || !bounds.height) return skip;
+  const scaleX = container.clientWidth / bounds.width;
+  const scaleY = container.clientHeight / bounds.height;
+  const layer = document.createElement("div");
+  layer.className = "shimmer-exit";
+  layer.setAttribute("aria-hidden", "true");
+  for (const cell of cells) {
+    const rect = cell.getBoundingClientRect();
+    const style = getComputedStyle(cell);
+    const ghost = document.createElement("i");
+    Object.assign(ghost.style, {
+      left: ((rect.left - bounds.left) * scaleX) + "px",
+      top: ((rect.top - bounds.top) * scaleY) + "px",
+      width: (rect.width * scaleX) + "px",
+      height: (rect.height * scaleY) + "px",
+      borderRadius: style.borderRadius,
+      background: style.backgroundColor,
+    });
+    layer.append(ghost);
+  }
+  return () => {
+    container.append(layer);
+    layer.animate([{ opacity: .8 }, { opacity: 0 }], 180).onfinish = () => layer.remove();
+  };
+}
+
+/** Initialize dashboard data and Store discovery. */
 async function initialize() {
+  observeSkeletons();
   bindDock();
   initSplash();
   prepareStoreSkeletons();
