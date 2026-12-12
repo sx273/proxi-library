@@ -2736,36 +2736,53 @@ async def preview_candidate(request: Request, candidate_id: str):
     return await _cancel_on_disconnect(request, _load_candidate_preview(candidate_id))
 
 
-@app.post("/api/candidates/{candidate_id}/tracks/{number}/atmos")
-async def candidate_track_atmos(candidate_id: str, number: int):
-    """Refine one unresolved selection through the existing catalogue probe."""
+@app.post("/api/candidates/{candidate_id}/atmos")
+async def candidate_album_atmos(candidate_id: str, numbers: list[int]):
+    """Resolve missing evidence in one bounded batch per album selection."""
     _prune_candidates()
     candidate = _candidates.get(candidate_id)
     if not candidate or candidate["service"] != "proxi-mornye" or not candidate.get("preview"):
         raise HTTPException(404, "Risultato scaduto. Riavvia l’anteprima.")
     preview = candidate["preview"]
-    track = next((t for t in preview["tracks"] if t["number"] == number and t["available"]), None)
-    if not track:
-        raise HTTPException(404, "Traccia non disponibile.")
-    availability = track["availability"]
-    if availability.get("atmos") is True:
-        return {"atmos": True}
-    # Keep one bounded check per candidate in flight. Unknown remains retryable.
-    if candidate.get("atmos_check_pending") or time.monotonic() - track.get("atmos_checked_at", float("-inf")) < 60:
-        return {"atmos": None}
-    candidate["atmos_check_pending"] = True
-    try:
-        confirmed = await mornye_service._probe_atmos_availability(track)
+    tracks = {track["number"]: track for track in preview["tracks"] if track["available"]}
+    selected = set(numbers)
+    if not selected or not selected <= tracks.keys():
+        raise HTTPException(422, "Seleziona tracce disponibili.")
+    async with candidate.setdefault("atmos_check_lock", asyncio.Lock()):
         if candidate.get("preview") is not preview:
-            return {"atmos": None}
-        track["atmos_checked_at"] = time.monotonic()
-        if confirmed:
-            availability["atmos"] = True
-        logger.info("Atmos catalogue: candidate=%s track=%d album=%r confirmed=%s",
-                    candidate_id, number, preview["album"], confirmed)
-        return {"atmos": availability.get("atmos")}
-    finally:
-        candidate.pop("atmos_check_pending", None)
+            return {"tracks": {}}
+        now = time.monotonic()
+        unknown = [track for track in tracks.values() if track["availability"]["atmos"] is None]
+        pending = selected & {track["number"] for track in unknown
+                              if now - track.get("atmos_checked_at", float("-inf")) >= 60}
+        check_edition = candidate["kind"] == "album" and now - candidate.get(
+            "atmos_edition_checked_at", float("-inf")
+        ) >= 60
+        if pending and candidate["kind"] == "album":
+            scope = unknown if check_edition else [track for track in unknown if track["number"] in pending]
+            album = {
+                "title": preview["title"], "artist": preview["artist"],
+                "album_url": candidate["item"].get("album_url") or candidate["item"].get("url"),
+                "raw": candidate["item"].get("raw"),
+                "count": len(preview["tracks"]) if candidate.get("complete_tracklist") else None,
+            }
+            evidence = await mornye_service.probe_atmos_album(
+                album, scope, check_edition=check_edition, selected=pending,
+            )
+            if candidate.get("preview") is not preview:
+                return {"tracks": {}}
+            checked = time.monotonic()
+            if check_edition:
+                candidate["atmos_edition_checked_at"] = checked
+            for number in pending | evidence.keys():
+                tracks[number]["atmos_checked_at"] = checked
+                if evidence.get(number) is not None:
+                    tracks[number]["availability"]["atmos"] = evidence[number]
+            logger.info("Atmos catalogue: album=%r selection=%d confirmed=%d unknown=%d",
+                        preview["album"], len(selected),
+                        sum(tracks[n]["availability"]["atmos"] is True for n in selected),
+                        sum(tracks[n]["availability"]["atmos"] is None for n in selected))
+        return {"tracks": {number: track["availability"]["atmos"] for number, track in tracks.items()}}
 
 
 async def _load_candidate_preview(candidate_id: str) -> dict[str, Any]:
@@ -2840,6 +2857,7 @@ async def _load_candidate_preview(candidate_id: str) -> dict[str, Any]:
         candidate["complete_tracklist"] = mornye_preview.get("complete_tracklist", False)
         candidate["track_urls"] = track_urls
         candidate["preview_loaded_at"] = time.monotonic()
+        candidate.pop("atmos_edition_checked_at", None)
         return await _preview_with_ownership(candidate_id, candidate)
 
     client, country = await _open_client(candidate["service"])
@@ -3120,11 +3138,12 @@ async def confirm_download(
 
     if candidate["service"] == "proxi-mornye" and mornye_service.suspended_sources(audio_format)["blocked"]:
         raise HTTPException(409, "Tutte le sorgenti per questo formato sono temporaneamente sospese.")
-    if audio_format == "atmos" and (
-        candidate["service"] != "proxi-mornye" or
-        not all(track.get("availability", {}).get("atmos") is True for track in selected_tracks)
-    ):
-        raise HTTPException(409, "Dolby Atmos non confermato per tutte le tracce selezionate.")
+    if audio_format == "atmos":
+        evidence = [track.get("availability", {}).get("atmos") for track in selected_tracks]
+        if candidate["service"] != "proxi-mornye" or any(value is False for value in evidence):
+            raise HTTPException(409, "Dolby Atmos non disponibile per tutte le tracce selezionate.")
+        if any(value is not True for value in evidence):
+            raise HTTPException(409, "Dolby Atmos non ancora confermato per tutte le tracce selezionate.")
     job_id = uuid.uuid4().hex
     job = {
         "id": job_id,

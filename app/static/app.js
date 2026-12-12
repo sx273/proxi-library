@@ -1665,23 +1665,30 @@ async function refineSelectedAtmos() {
   const tracks = confirmSheetTracks;
   if (!confirmDialog.open || panel?.kind !== "album" || currentSettings.service !== "proxi-mornye"
       || !tracks || pendingAtmosCheck?.panel === panel) return;
-  const unresolved = tracks.filter(track => confirmTrackNumbers.includes(track.number)
-    && track.availability?.atmos == null);
-  if (unresolved.length !== 1 || Date.now() - (checkedAtmosTracks.get(unresolved[0]) ?? -Infinity) < 60000) return;
+  const selected = tracks.filter(track => confirmTrackNumbers.includes(track.number));
+  if (selected.some(track => track.availability?.atmos === false)) return;
+  const unresolved = selected.filter(track => track.availability?.atmos == null);
+  const pending = unresolved.filter(track => Date.now() - (checkedAtmosTracks.get(track) ?? -Infinity) >= 60000);
+  if (!pending.length) return;
 
-  const track = unresolved[0];
   const operation = { panel };
   const id = confirmCandidate;
   pendingAtmosCheck = operation;
   try {
-    const result = await request(`/api/candidates/${encodeURIComponent(id)}/tracks/${track.number}/atmos`, { method: "POST" });
-    if (confirmDialog.open && confirmSheetItem === panel && confirmCandidate === id && result.atmos === true) {
-      track.availability = { ...track.availability, atmos: true };
+    const result = await request(`/api/candidates/${encodeURIComponent(id)}/atmos`, {
+      method: "POST",
+      body: JSON.stringify(pending.map(track => track.number)),
+    });
+    if (confirmDialog.open && confirmSheetItem === panel && confirmCandidate === id) {
+      for (const track of tracks) {
+        const status = result.tracks?.[track.number];
+        if (typeof status === "boolean") track.availability = { ...track.availability, atmos: status };
+      }
     }
   } catch {
     // A failed catalogue check leaves availability unknown.
   } finally {
-    checkedAtmosTracks.set(track, Date.now());
+    pending.forEach(track => checkedAtmosTracks.set(track, Date.now()));
     if (pendingAtmosCheck === operation) pendingAtmosCheck = null;
     if (confirmDialog.open && confirmSheetItem === panel && confirmCandidate === id) {
       syncModalTrackSelection(confirmDialog.dataset.allOwned === "true");
