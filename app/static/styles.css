@@ -3099,19 +3099,13 @@ body:not([data-screen=home]) .ambient-bg { visibility: hidden; }
 .album-formats { display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: 0 4px; min-height: 40px; margin: 0 auto 6px; }
 .album-formats .sheet-meta { margin: 0; line-height: 1.5; }
 .sheet-cta-row [data-choose-format=atmos] svg {
-  position: absolute;
-  inset-inline-start: min(14px,8%);
-  top: 50%;
   width: min(22px,16%);
-  transform: translateY(-50%);
+  flex: none;
 }
 .sheet-cta-row .sheet-dolby-logo {
-  position: absolute;
-  left: 50%;
-  top: 50%;
   width: clamp(0px,calc(100% - 58px),115px);
   height: auto;
-  transform: translate(-50%,-50%);
+  flex: none;
 }
 .sheet-cta-row button[aria-busy=true]::after { position: absolute; right: 7px; }
 .sheet-cta-row button { position: relative; min-height: 52px; }
