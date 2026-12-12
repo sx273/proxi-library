@@ -10,7 +10,15 @@
 
 const searchForm = document.querySelector("#searchForm");
 const searchInput = document.querySelector("#searchInput");
-const searchButton = document.querySelector(".search-submit");
+const dedicatedForm = searchForm.cloneNode(true);
+dedicatedForm.id = "catalogSearch";
+const catalogInput = dedicatedForm.querySelector("input");
+catalogInput.id = "catalogQuery";
+catalogInput.placeholder = "Cerca artista, brano o album";
+document.querySelector("#searchSlot").replaceWith(dedicatedForm);
+const searchButton = dedicatedForm.querySelector(".search-submit");
+let pendingSearch;
+let screen = "home";
 const resultsSection = document.querySelector("#resultsSection");
 const resultList = document.querySelector("#resultList");
 const settingsDialog = document.querySelector("#settingsDialog");
@@ -32,7 +40,6 @@ let confirmTrackNumbers = [];
 let confirmIsInteractiveAlbum = false;
 let confirmDolbyAtmos = false;
 let confirmPendingFormat = null;
-let confirmCloseTimer = null;
 let albumPreviewRequest = null;
 let lockedScrollY = 0;
 let suppressCarouselClick = false;
@@ -107,7 +114,11 @@ async function request(path, options = {}) {
     headers: { "Content-Type": "application/json", ...(options.headers || {}) },
   });
   const payload = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(payload.detail || `Richiesta non riuscita (${response.status}).`);
+  if (!response.ok) {
+    const error = new Error(payload.detail || `Richiesta non riuscita (${response.status}).`);
+    error.status = response.status;
+    throw error;
+  }
   return payload;
 }
 
@@ -174,6 +185,7 @@ function syncSourceUI(service) {
 
 /** Clear active search results when switching provider. */
 function clearSearchResultsUI() {
+  pendingSearch?.abort();
   resultsSection.hidden = true;
   resultList.innerHTML = "";
   searchResultMap.clear();
@@ -588,12 +600,15 @@ function sampleArtwork(image) {
     const dominant = [...bins.values()].sort((a,b) => b.score - a.score)[0];
     const rgb = values => "rgb(" + values.map(Math.round).join(" ") + ")";
     const [r,g,b] = dominant?.color || [72,67,79];
-    const factor = Math.min(1, 117 / (.299*r + .587*g + .114*b));
+    const floor = Math.min(r, g, b) * (dominant ? .72 : 0);
+    const saturated = [r, g, b].map(channel => channel - floor);
+    const luminance = .299 * saturated[0] + .587 * saturated[1] + .114 * saturated[2];
+    const factor = Math.min(1.35, 108 / luminance, 250 / Math.max(...saturated));
     const palette = {
       base: rgb(base.map(value => value / count)),
       accent: dominant ? rgb(dominant.color) : null,
       // Limit luminance on bright artwork without desaturating deep hues.
-      shade: rgb([r,g,b].map(value => value * factor)),
+      shade: rgb(saturated.map(value => value * factor)),
     };
     if (artworkPalette.size >= 48) artworkPalette.delete(artworkPalette.keys().next().value);
     artworkPalette.set(image.src, palette);
@@ -623,7 +638,9 @@ function lightArtist(stage) {
   whenLoaded(image, () => {
     if (!image.naturalWidth || !active.isConnected || active.dataset.pos !== "active") return;
     if (reflection) reflection.style.backgroundImage = 'url("' + image.src + '")';
-    next.style.setProperty("--light", sampleArtwork(image)?.accent || "#ff305a");
+    const accent = sampleArtwork(image)?.accent || "#ff305a";
+    next.style.setProperty("--light", accent);
+    active.style.setProperty("--portrait-light", accent);
     lights.forEach(light => light.classList.toggle("lit", light === next));
   });
 }
@@ -835,7 +852,7 @@ let storeSource = null;
 let storeExpiryTimer = null;
 
 function storeUncovered() {
-  return !document.hidden && !confirmDialog.open && !settingsDialog.open
+  return screen === "home" && !document.hidden && !confirmDialog.open && !settingsDialog.open
     && document.querySelector("#cloudflare-modal").hidden;
 }
 
@@ -851,6 +868,9 @@ function latestSkeletons(count = 8) {
 }
 
 function prepareStoreSkeletons() {
+  releaseExit?.finish();
+  releaseExit = null;
+  document.querySelector("#latestReleasesGrid").inert = false;
   for (const [section, [, target]] of Object.entries(storeSections)) {
     const grid = document.querySelector(target);
     delete grid.dataset.artistKey;
@@ -873,6 +893,7 @@ function scheduleStoreExpiry() {
 }
 
 function syncStoreVisibility() {
+  document.body.classList.toggle("ambient-live", storeUncovered() && visibleStoreSections.has("artists"));
   startArtistAutoAdvance();
   document.querySelector("#artistCarousel").classList.toggle("store-offscreen", !storeVisible("carousel"));
   for (const [section, [selector]] of Object.entries(storeSections)) {
@@ -900,19 +921,11 @@ function watchStoreVisibility() {
   const carousel = document.querySelector("#artistCarousel");
   carousel.dataset.storeSection = "carousel";
   observer.observe(carousel);
-  let uncovered = storeUncovered();
-  const panels = new MutationObserver(() => {
-    const next = storeUncovered();
-    if (next !== uncovered) {
-      uncovered = next;
-      syncStoreVisibility();
-    }
-  });
+  const panels = new MutationObserver(syncStoreVisibility);
   for (const element of [confirmDialog, settingsDialog, document.querySelector("#cloudflare-modal")]) {
     panels.observe(element, { attributeFilter: ["open", "hidden"] });
   }
   document.addEventListener("visibilitychange", () => {
-    uncovered = storeUncovered();
     syncStoreVisibility();
   });
 }
@@ -969,6 +982,47 @@ function applyStoreSection(section, key, payload, at) {
   syncPlayButtonsUI();
 }
 
+let releaseExit;
+
+function transitionReleases(grid, artist, key) {
+  releaseExit?.finish();
+  grid.dataset.artistKey = key;
+  renderedStore.delete("latest");
+  const cards = storeVisible("latest") && !reducedMotion.matches
+    ? [...grid.querySelectorAll(".store-card[data-item-id]")].filter(card => {
+        const rect = card.getBoundingClientRect();
+        return rect.height && rect.bottom > 0 && rect.top < innerHeight;
+      }) : [];
+  function replace() {
+    grid.inert = false;
+    document.querySelector("#latestArtistName").textContent = artist;
+    grid.innerHTML = latestSkeletons();
+    grid.setAttribute("aria-busy", "true");
+  }
+  if (!cards.length) {
+    releaseExit = null;
+    return replace();
+  }
+  grid.inert = true;
+  entrances.get(grid)?.disconnect();
+  const animations = cards.map((card, index) => {
+    card.getAnimations().forEach(animation => animation.cancel());
+    return card.animate([
+      { opacity: 1, transform: "none", filter: "none" },
+      { opacity: 0, transform: "translateY(-9px)", filter: "blur(5.5px)" },
+    ], { duration: 270, delay: Math.min(index, 5) * 30, easing: "ease-in", fill: "forwards" });
+  });
+  const exit = {
+    finish() { animations.forEach(animation => animation.finish()); },
+    done: Promise.allSettled(animations.map(animation => animation.finished)).then(() => {
+      if (releaseExit !== exit) return;
+      releaseExit = null;
+      if (grid.dataset.artistKey === key) replace();
+    }),
+  };
+  releaseExit = exit;
+}
+
 async function loadStoreSection(section) {
   if (!storeSource || (section !== "latest" && !storeVisible(section))) return;
   const artist = section === "latest" ? storeArtists[activeArtistIndex]?.name : null;
@@ -983,19 +1037,9 @@ async function loadStoreSection(section) {
   const cacheValid = !refresh && cached && Date.now() - cached.at < STORE_CACHE_MS;
   if (section === "latest") {
     const grid = document.querySelector("#latestReleasesGrid");
-    document.querySelector("#latestArtistName").textContent = artist;
     if (grid.dataset.artistKey !== key) {
-      grid.dataset.artistKey = key;
       storeRetryAfter.delete(section);
-      if (cacheValid) {
-        applyStoreSection(section, key, cached.payload, cached.at);
-        storeLoading(section, false);
-        scheduleStoreExpiry();
-        return;
-      }
-      renderedStore.delete(section);
-      grid.innerHTML = latestSkeletons();
-      grid.setAttribute("aria-busy", "true");
+      transitionReleases(grid, artist, key);
     }
     if (!storeVisible(section)) return;
   }
@@ -1003,6 +1047,11 @@ async function loadStoreSection(section) {
   if (!refresh && Date.now() < (storeRetryAfter.get(section) || 0)) return;
   if (!refresh && rendered?.key === key && Date.now() - rendered.at < STORE_DISPLAY_MS) return;
   if (cacheValid) {
+    if (section === "latest" && releaseExit) {
+      await releaseExit.done;
+      if (document.querySelector("#latestReleasesGrid").dataset.artistKey !== key ||
+          !storeVisible(section) || renderedStore.get(section)?.key === key) return;
+    }
     applyStoreSection(section, key, cached.payload, cached.at);
     storeLoading(section, false);
     scheduleStoreExpiry();
@@ -1019,6 +1068,7 @@ async function loadStoreSection(section) {
       ? `/api/store/artist-releases?artist=${encodeURIComponent(artist)}`
       : `/api/store/discover?${new URLSearchParams({ section, mode, refresh: String(refresh) })}`;
     const payload = await request(path, { signal: controller.signal });
+    if (section === "latest" && releaseExit) await releaseExit.done;
     if (storeRequests.get(section) !== operation || !storeVisible(section)) return;
     if (payload.service && payload.service !== storeSource) return;
     if (section === "latest" && artist !== storeArtists[activeArtistIndex]?.name) return;
@@ -1030,6 +1080,7 @@ async function loadStoreSection(section) {
     applyStoreSection(section, key, payload, at);
     if (section === "recommended" && payload.lucida_ready === false) message = payload.message || "Sessione non pronta.";
   } catch (error) {
+    if (section === "latest" && releaseExit) await releaseExit.done;
     if (controller.signal.aborted || storeRequests.get(section) !== operation) return;
     pendingStoreRefresh.delete(section);
     storeRetryAfter.set(section, Date.now() + 15000);
@@ -1119,9 +1170,52 @@ async function quickDownloadItem(item, triggerButton) {
   }
 }
 
+// Only resize known catalog URL schemes. Preserve provider paths and signatures.
+function panelArtwork(url) {
+  if (/^https:\/\/[^/]+\.mzstatic\.com\//i.test(url)) {
+    return url.replace(/\/(\d+)x\d+bb(?=\.)/, (size, width) =>
+      Number(width) < 600 ? "/600x600bb" : size);
+  }
+  if (/^https:\/\/[^/]+\.dzcdn\.net\/images\/cover\//i.test(url)) {
+    return url.replace(/\/(\d+)x\d+(?=-000000-80-0-0\.jpg$)/, (size, width) =>
+      Number(width) < 1000 ? "/1000x1000" : size);
+  }
+  if (url.startsWith("https://resources.tidal.com/images/")) {
+    return url.replace(/\/(80|160|320|640)x\1\.jpg$/, "/1280x1280.jpg");
+  }
+  return url;
+}
+
+async function upgradeCover(hero, url) {
+  if (!url) return;
+  const target = panelArtwork(url);
+  if (hero.dataset.request === target) return;
+  hero.dataset.request = target;
+  const current = hero.querySelector("img:last-child");
+  const source = "/api/artwork?url=" + encodeURIComponent(target);
+  if (current?.getAttribute("src") === source) return;
+  const image = new Image();
+  image.src = source;
+  try {
+    await image.decode();
+    if (!hero.isConnected || hero.dataset.request !== target || !confirmDialog.open ||
+        (current && current.naturalWidth >= image.naturalWidth)) return;
+    image.alt = confirmDialog.querySelector("#confirmTitle").textContent;
+    image.className = "sheet-cover";
+    hero.append(image);
+    lightAlbum(image);
+    if (!reducedMotion.matches) await image.animate([{ opacity: 0 }, { opacity: 1 }], 300).finished;
+    [...hero.children].forEach(child => {
+      if (child !== image && hero.lastElementChild === image) child.remove();
+    });
+  } catch {
+    // The provider may only have a thumbnail for this release.
+  }
+}
+
 function lightAlbum(image) {
   whenLoaded(image, () => {
-    if (!image.isConnected) return;
+    if (!image.isConnected || image.nextElementSibling) return;
     const palette = sampleArtwork(image);
     if (!palette) return;
     confirmDialog.style.setProperty("--album-base", palette.base);
@@ -1136,17 +1230,20 @@ function revealVisible(container, selector, tracks = false) {
   entrances.get(container)?.disconnect();
   if (reducedMotion.matches) return;
   const observer = new IntersectionObserver(entries => {
+    if (entrances.get(container) !== observer) return;
     let order = 0;
     for (const { target, isIntersecting } of entries) {
-      if (!isIntersecting) continue;
+      if (!isIntersecting || !target.isConnected) continue;
       observer.unobserve(target);
-      if (reducedMotion.matches || (!tracks && !storeUncovered())) continue;
-      const delay = Math.min(order++, tracks ? 6 : 5) * (tracks ? 30 : 40);
-      const blur = order <= 7;
+      if (reducedMotion.matches || (!tracks && container !== resultList && !storeUncovered())) continue;
+      const opening = tracks && albumMotion?.playState === "running";
+      const start = opening ? Math.max(0, 115 - albumMotion.currentTime) : 0;
+      const delay = start + Math.min(order++, tracks ? 7 : 5) * (tracks ? 30 : 40);
+      const blur = order <= 8;
       target.animate([
         { opacity: 0, transform: "translateY(10px)", filter: !blur ? "none" : tracks ? "blur(3.5px)" : "blur(5.5px)" },
         { opacity: 1, transform: "none", filter: "blur(0px)" },
-      ], { duration: tracks ? 310 : 370, delay, fill: "backwards", easing: "cubic-bezier(.2,.8,.2,1)" });
+      ], { duration: tracks ? 350 : 370, delay, fill: "backwards", easing: "cubic-bezier(.2,.8,.2,1)" });
     }
   });
   entrances.set(container, observer);
@@ -1215,12 +1312,15 @@ function renderConfirmSheet({
         <div class="sheet-header">
           <h2 id="confirmTitle"></h2>
           <p class="sheet-artist"></p>
-          <p id="confirmSubtitle" class="sheet-meta"></p>
+          <div class="album-formats">
+            <img class="sheet-dolby-logo" src="/static/dolby_logo.png" alt="Dolby Atmos" hidden>
+            <span id="confirmSubtitle" class="sheet-meta"></span>
+          </div>
           <div class="sheet-cta-row">
             <button type="button" id="acceptDownload" data-choose-format="flac" disabled>
               <svg viewBox="0 0 24 24"><path d="M12 2v14m-5-5 5 5 5-5M4 21h16"/></svg>Scarica FLAC
             </button>
-            <button type="button" data-choose-format="atmos" disabled><span class="dolby-mark"><img src="/static/dolby_logo.png" alt="" class="sheet-dolby-logo"></span><span>Scarica<br>Dolby Atmos</span></button>
+            <button type="button" data-choose-format="atmos" disabled aria-label="Scarica Dolby Atmos"><span>Scarica</span><img src="/static/dolby_logo.png" alt="" class="sheet-dolby-logo"></button>
           </div>
           <p id="downloadPauseNotice" class="job-warning" hidden></p>
         </div>
@@ -1243,19 +1343,21 @@ function renderConfirmSheet({
     bindAlbumScroll();
   }
   const hero = confirmDialog.querySelector(".hero-image");
-  if (!updating || hero.dataset.art !== artworkUrl) {
+  if (!updating || !hero.querySelector("img")) {
     hero.dataset.art = artworkUrl;
     hero.innerHTML = heroArt;
     const image = hero.querySelector("img");
     image?.addEventListener("error", () => { image.hidden = true; }, { once: true });
     lightAlbum(image);
   }
+  upgradeCover(hero, artworkUrl);
   confirmDialog.querySelector("#confirmTitle").textContent = title;
   confirmDialog.querySelector(".sheet-toolbar strong").textContent = title;
   confirmDialog.querySelector(".sheet-artist").textContent = artist;
   confirmDialog.querySelector("#confirmSubtitle").textContent = [
-    meta, tracks && "Lossless", tracks && confirmDolbyAtmos && mornye && "Dolby Atmos",
+    meta, tracks && "Lossless",
   ].filter(Boolean).join("  ·  ");
+  confirmDialog.querySelector(".album-formats img").hidden = !(mornye && confirmDolbyAtmos);
   confirmDialog.dataset.dolbyAtmos = dual ? (unknown ? "pending" : "true") : "false";
   const atmosButton = confirmDialog.querySelector('[data-choose-format="atmos"]');
   atmosButton.setAttribute("aria-hidden", String(!dual));
@@ -1296,13 +1398,17 @@ async function openStoreAlbumModal(item, origin) {
         : "Caricamento tracce da lucida.to...",
     artworkUrl: item.artwork_url || "",
   });
-  openConfirmModal(origin);
+  openConfirmModal();
 
   try {
-    const preview = await request(`/api/candidates/${item.id}/preview`, {
-      method: "POST", signal: controller.signal,
-    });
+    const fromHistory = origin?.hasAttribute("data-open");
+    const preview = await loadPanelPreview(item, fromHistory, controller.signal);
     if (!isCurrent()) return;
+    if (fromHistory || origin?.matches(".result-row")) {
+      item = { ...item, id: preview.id || item.id };
+      confirmCandidate = item.id;
+      rememberSearch(item);
+    }
     const availableCount = preview.available_count || 0;
     const label = preview.tracks.length === 1 ? "traccia" : "tracce";
     const artUrl = preview.artwork_url || item.artwork_url || "";
@@ -1371,16 +1477,29 @@ function resultMarkup(result, index) {
 
 /** Search the selected provider and render its track and album candidates. */
 async function searchMusic(query) {
+  if (!query) return;
+  pendingSearch?.abort();
+  const controller = new AbortController();
+  pendingSearch = controller;
+  catalogInput.value = query;
+  document.activeElement?.blur();
+  navigate("search", true);
+  searchResultMap.clear();
+  document.querySelector("#resultsTitle").textContent = query;
+  document.querySelector("#resultCount").textContent = "";
+
   searchButton.disabled = true;
   searchButton.querySelector("span").textContent = "Cerco...";
   resultsSection.hidden = false;
-  resultList.innerHTML = '<p class="empty-state">Ricerca in corso...</p>';
+  resultList.innerHTML = '<div class="query-skeleton" aria-hidden="true"><i></i><i></i></div>'.repeat(6);
   try {
     const payload = await request("/api/search", {
       method: "POST",
       body: JSON.stringify({ query }),
+      signal: controller.signal,
     });
-    document.querySelector("#resultsTitle").textContent = `Risultati per “${query}”`;
+    if (controller.signal.aborted) return;
+    document.querySelector("#resultsTitle").textContent = query;
     document.querySelector("#resultCount").textContent = `${payload.results.length} TROVATI`;
     searchResultMap.clear();
     payload.results.forEach((item) => searchResultMap.set(item.id, item));
@@ -1388,8 +1507,9 @@ async function searchMusic(query) {
       ? payload.results.map(resultMarkup).join("")
       : '<p class="empty-state">Nessun risultato. Prova con un’altra ricerca.</p>';
     syncPlayButtonsUI();
-    resultsSection.scrollIntoView({ behavior: reducedMotion.matches ? "auto" : "smooth", block: "start" });
+    revealVisible(resultList, ".result-row");
   } catch (error) {
+    if (controller.signal.aborted) return;
     const needsSession = error.message.toLocaleLowerCase().includes("sessione");
     const message = needsSession
       ? "Prepara la sessione lucida.to prima di cercare."
@@ -1399,6 +1519,8 @@ async function searchMusic(query) {
     showToast(message);
     loadAccessStatus();
   } finally {
+    if (controller !== pendingSearch) return;
+    pendingSearch = null;
     searchButton.disabled = false;
     searchButton.querySelector("span").textContent = "Cerca";
   }
@@ -1471,6 +1593,88 @@ function collectionArtworkMarkup(preview, compact = false) {
 }
 
 /** Resolve a search candidate and open it in the Apple Music full-screen sheet. */
+const historyKey = "proxi.recentSearches.v1";
+let recentSearches = [];
+const historyList = document.querySelector("#historyList");
+
+function sameRecording(a, b) {
+  return ["kind", "artist", "title", "album"].every(field =>
+    (a[field] || "").trim().toLowerCase() === (b[field] || "").trim().toLowerCase());
+}
+
+function renderHistory() {
+  document.querySelector("#eraseHistory").hidden = !recentSearches.length;
+  historyList.innerHTML = recentSearches.map((item, index) => `
+    <div class="history-row">
+      <button class="history-open" data-open="${index}">
+        ${artworkMarkup(item.artwork_url)}
+        <span><strong>${escapeHtml(item.title)}</strong>
+          <small>${item.kind === "album" ? "Album" : "Brano"} · ${escapeHtml(item.artist)}</small>
+          <small>${escapeHtml(serviceName(item.service))}</small></span>
+      </button>
+      <button class="history-remove" data-remove="${index}" aria-label="Rimuovi ${escapeHtml(item.title)}">×</button>
+    </div>`).join("") || '<p class="empty-state">Qui troverai gli album e i brani aperti da Cerca.</p>';
+}
+
+function saveHistory(items) {
+  recentSearches = items.slice(0, 30);
+  try {
+    localStorage.setItem(historyKey, JSON.stringify(recentSearches));
+  } catch {
+    // Keep this session usable in restricted browsing modes.
+  }
+  renderHistory();
+}
+
+function rememberSearch({ id, title, artist, kind, album, artwork_url }) {
+  const item = { id, title, artist, kind, album, artwork_url, service: currentSettings.service };
+  saveHistory([item, ...recentSearches.filter(old => !sameRecording(old, item))]);
+}
+
+function bindHistory() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(historyKey));
+    if (Array.isArray(saved)) recentSearches = saved.filter(item =>
+      item && ["id","title","artist","kind","service"].every(field => typeof item[field] === "string")
+      && ["amazon","proxi-mornye"].includes(item.service) && typeof (item.album || "") === "string"
+    ).slice(0, 30);
+  } catch {
+    recentSearches = [];
+  }
+  renderHistory();
+  document.querySelector("#eraseHistory").addEventListener("click", () => saveHistory([]));
+  historyList.addEventListener("click", async event => {
+    const button = event.target.closest("button");
+    if (!button) return;
+    if (button.hasAttribute("data-remove")) {
+      saveHistory(recentSearches.filter((_, i) => i !== Number(button.dataset.remove)));
+      return;
+    }
+    const item = recentSearches[button.dataset.open];
+    if (item.service !== currentSettings.service) {
+      if (!confirm(`Passare a ${serviceName(item.service)} per aprire ${item.title}?`)) return;
+      await switchSource(item.service);
+      if (currentSettings.service !== item.service || screen !== "history") return;
+    }
+    openStoreAlbumModal(item, button);
+  });
+}
+
+// Candidate IDs expire on the server. Resolve only an unambiguous match.
+async function loadPanelPreview(item, fromHistory, signal) {
+  const preview = id => request(`/api/candidates/${encodeURIComponent(id)}/preview`, { method: "POST", signal });
+  try {
+    return await preview(item.id);
+  } catch (error) {
+    if (error.status !== 404 || !fromHistory || signal.aborted) throw error;
+    const query = item.title + " " + item.artist;
+    const { results } = await request("/api/search", { method: "POST", body: JSON.stringify({ query }), signal });
+    const matches = results.filter(result => sameRecording(item, result));
+    if (matches.length !== 1) throw new Error("Risultato scaduto. Ripeti la ricerca in Cerca.");
+    return preview(matches[0].id);
+  }
+}
+
 async function previewCandidate(row) {
   const candidateId = row?.dataset?.candidate;
   if (!candidateId) return;
@@ -1503,11 +1707,12 @@ function unlockBodyScroll() {
   window.scrollTo(0, lockedScrollY);
 }
 
-let albumOrigin;
+let albumMotion;
 function bindAlbumScroll() {
   const scroller = confirmDialog.querySelector(".sheet-scroll");
   const art = scroller.querySelector(".hero-image");
   const heading = scroller.querySelector("#confirmTitle");
+  const header = heading.parentElement;
   let frame = 0;
   let previous = -1;
   scroller.addEventListener("scroll", () => {
@@ -1515,51 +1720,21 @@ function bindAlbumScroll() {
     frame = requestAnimationFrame(() => {
       frame = 0;
       if (!confirmDialog.open || !scroller.isConnected) return;
-      const distance = Math.max(110, art.offsetHeight - 142);
+      const distance = Math.max(100, heading.offsetTop + header.offsetTop - 48);
       const t = Math.min(1, Math.max(0, scroller.scrollTop / distance));
       if (previous === t) return;
       previous = t;
-      art.style.transform = reducedMotion.matches ? "none" : `translateY(${42*t}px) scale(${1.04-.04*t})`;
+      art.style.transform = reducedMotion.matches ? "none" : `translateY(${42*t}px)`;
       heading.style.opacity = String(Math.min(1, (1-t)*4));
       confirmDialog.classList.toggle("compact", t > .82);
     });
   }, { passive: true });
 }
 
-function flyCover(reverse = false) {
-  const origin = albumOrigin?.getBoundingClientRect();
-  const cover = confirmDialog.querySelector("img.sheet-cover");
-  if (reducedMotion.matches || !cover || !albumOrigin?.naturalWidth || !origin?.width || origin.bottom < 0 || origin.top > innerHeight) return;
-  const hero = cover.getBoundingClientRect();
-  const bounds = confirmDialog.getBoundingClientRect();
-  if (hero.top < bounds.top - 32) return;
-  const clone = albumOrigin.cloneNode();
-  clone.loading = "eager";
-  clone.className = "flying-cover";
-  clone.alt = "";
-  Object.assign(clone.style, {
-    top: hero.top - bounds.top + "px", left: hero.left - bounds.left + "px",
-    width: hero.width + "px", height: hero.height + "px",
-  });
-  confirmDialog.append(clone);
-  const x = origin.left - hero.left;
-  const y = origin.top - hero.top;
-  const animation = clone.animate([
-    { transform: `translate(${x}px,${y}px) scale(${origin.width/hero.width},${origin.height/hero.height})`, borderRadius: "36px" },
-    { opacity: 1, offset: .62 },
-    { transform: "none", borderRadius: "0", opacity: 0 },
-  ], { duration: reverse ? 280 : 420, direction: reverse ? "reverse" : "normal", easing: "cubic-bezier(.22,.72,.24,1)" });
-  animation.onfinish = () => clone.remove();
-  confirmDialog.classList.add("shared-art");
-}
-
-function openConfirmModal(origin) {
-  albumOrigin = (origin?.closest(".store-card") || origin)?.querySelector("img");
-  confirmDialog.classList.remove("compact", "shared-art");
+function openConfirmModal() {
+  confirmDialog.classList.remove("compact");
   confirmDialog.append(miniPlayer, toast);
-  clearTimeout(confirmCloseTimer);
   confirmDialog.classList.remove("is-leaving");
-  confirmDialog.classList.remove("is-entering");
   lockBodyScroll();
   if (!confirmDialog.open) {
     confirmDialog.showModal();
@@ -1567,26 +1742,26 @@ function openConfirmModal(origin) {
     refreshMenuSuspension("flac");
     if (confirmDialog.dataset.dolbyAtmos === "true") refreshMenuSuspension("atmos");
   }
-  flyCover();
-  void confirmDialog.offsetWidth;
-  confirmDialog.classList.add("is-entering");
+  albumMotion?.cancel();
+  albumMotion = reducedMotion.matches ? null : confirmDialog.animate([
+    { opacity: 0, transform: "translateY(38px) scale(.987)" },
+    { opacity: 1, transform: "none" },
+  ], { duration: 390, easing: "cubic-bezier(.22,.74,.24,1)", fill: "both" });
 }
 
 function closeConfirmModal() {
   if (!confirmDialog.open || confirmDialog.classList.contains("is-leaving")) return;
-  confirmDialog.querySelector(".flying-cover")?.remove();
   albumPreviewRequest?.abort();
-  clearTimeout(confirmCloseTimer);
-  confirmDialog.classList.remove("is-entering");
-  flyCover(true);
   confirmDialog.classList.add("is-leaving");
-  confirmCloseTimer = setTimeout(() => {
-    if (confirmDialog.open) {
-      confirmDialog.close();
-    }
-    confirmDialog.classList.remove("is-leaving");
+  const finish = () => {
+    if (!confirmDialog.open) return;
+    confirmDialog.close();
     unlockBodyScroll();
-  }, reducedMotion.matches ? 0 : 280);
+  };
+  if (!albumMotion || !albumMotion.currentTime || reducedMotion.matches) return finish();
+  albumMotion.onfinish = finish;
+  albumMotion.playbackRate = -1.26;
+  albumMotion.play();
 }
 
 /** Prepare the confirmation dialog using the exact candidate and track list. */
@@ -1784,23 +1959,25 @@ async function startDownload(audioFormat = "flac") {
   }
 }
 
-let dockDestination = null;
 
 function showNewDownload({ id, job }, artwork) {
-  dockDestination = 1;
   if (confirmDialog.open) {
-    clearTimeout(confirmCloseTimer);
     confirmDialog.close();
     unlockBodyScroll();
   }
+  navigate("downloads");
   activeJobs.add(id);
+  updateBadge();
   const row = renderJob(job, artwork);
   row.classList.add("is-new");
   setTimeout(() => row.classList.remove("is-new"), 1600);
-  requestAnimationFrame(() => row.scrollIntoView({
-    behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth",
-    block: "start",
-  }));
+  requestAnimationFrame(() => {
+    if (screen !== "downloads") return;
+    const rect = row.getBoundingClientRect();
+    if (rect.top < 0 || rect.top > innerHeight * .55) {
+      row.scrollIntoView({ behavior: reducedMotion.matches ? "auto" : "smooth", block: "start" });
+    }
+  });
   pollJob(id);
 }
 
@@ -1829,6 +2006,7 @@ function updateJob(job) {
   renderJob(job);
   if (!["complete", "error", "cancelled", "paused"].includes(job.status)) return;
   activeJobs.delete(job.id);
+  updateBadge();
   if (job.status === "complete") {
     invalidateStore();
     void Promise.allSettled([loadRecent(), loadAccessStatus()]);
@@ -2138,14 +2316,17 @@ async function prepareAccess() {
 function bindEvents() {
   document.addEventListener("error", handleArtworkFailure, true);
 
-  searchForm.addEventListener("submit", (event) => {
-    event.preventDefault();
-    searchMusic(searchInput.value.trim());
-  });
+  for (const form of [searchForm, dedicatedForm]) {
+    form.addEventListener("submit", event => {
+      event.preventDefault();
+      searchMusic(form.elements.query.value.trim());
+    });
+  }
 
   document.querySelector("#clearSearchBtn").addEventListener("click", () => {
-    resultsSection.hidden = true;
-    resultList.innerHTML = "";
+    clearSearchResultsUI();
+    catalogInput.value = "";
+    catalogInput.focus();
   });
 
   document.querySelectorAll(".source-pill").forEach((pill) => {
@@ -2233,15 +2414,15 @@ function bindEvents() {
     }
   });
   confirmDialog.addEventListener("close", () => {
-    if (!confirmDialog.open) {
-      albumPreviewRequest?.abort();
-      albumPreviewRequest = null;
-      document.querySelector(".dock").after(miniPlayer);
-      document.body.append(toast);
-      entrances.get(confirmDialog.querySelector("#confirmTracks"))?.disconnect();
-      albumOrigin = null;
-    }
-    confirmDialog.classList.remove("is-entering", "is-leaving");
+    if (confirmDialog.open) return;
+    albumPreviewRequest?.abort();
+    albumPreviewRequest = null;
+    document.querySelector(".dock").after(miniPlayer);
+    document.body.append(toast);
+    entrances.get(confirmDialog.querySelector("#confirmTracks"))?.disconnect();
+    albumMotion?.cancel();
+    albumMotion = null;
+    confirmDialog.classList.remove("is-leaving");
     unlockBodyScroll();
   });
 
@@ -2296,7 +2477,7 @@ function bindEvents() {
   });
 
   // Interactive touch drag on artist carousel following the finger in real time
-  const CAROUSEL_SNAP_MS = 220;
+  const CAROUSEL_SNAP_MS = 260;
   const getCarouselStepWidth = () => Math.min(216, Math.max(132, innerWidth * .4)) * .78;
   let dragFrame = 0;
   let touchStartX = null;
@@ -2323,7 +2504,6 @@ function bindEvents() {
       transform: `translateX(${x}%) rotateY(${angle}deg) scale(${at([1,.81,.68,.57,.5])})`,
       opacity: at([1,.91,.55,.25,0]),
       zIndex: 5 - Math.round(d),
-      filter: d <= 1 ? "none" : "blur(1px)",
     };
   };
 
@@ -2332,6 +2512,7 @@ function bindEvents() {
     dragCards.forEach(card => {
       const slot = Number(card.dataset.slotOffset);
       Object.assign(card.style, getCardStyleForOffset(slot + progress));
+      card.style.setProperty("--glow", Math.max(0, 1 - Math.abs(slot + progress)));
     });
   };
 
@@ -2340,7 +2521,7 @@ function bindEvents() {
       card.style.transform = "";
       card.style.opacity = "";
       card.style.zIndex = "";
-      card.style.filter = "";
+      card.style.removeProperty("--glow");
     });
   };
 
@@ -2519,7 +2700,7 @@ function bindEvents() {
   });
 
   // Store-wide click delegation (latest releases, recommended, random tracks)
-  document.querySelector("main.layout").addEventListener("click", (event) => {
+  document.querySelector("#home").addEventListener("click", (event) => {
     const playBtn = event.target.closest("[data-action='play']");
     if (playBtn) {
       event.stopPropagation();
@@ -2618,38 +2799,55 @@ function bindEvents() {
 }
 
 /** Initialize dashboard data and Store discovery. */
-function bindDock() {
-  const links = [...document.querySelectorAll(".dock a")];
-  const sections = links.map(link => document.querySelector(link.hash));
-  let frame = 0;
-  function update() {
-    frame = 0;
-    const line = innerHeight * .42;
-    const bottom = scrollY + innerHeight >= document.documentElement.scrollHeight - 2;
-    // Short lists can place both destinations at the same scroll limit.
-    const activity = sections[1].getBoundingClientRect();
-    const recent = sections[2].getBoundingClientRect();
-    const current = bottom && dockDestination === 1 && activity.bottom > 0 ? 1
-      : bottom || recent.top <= line ? 2 : activity.top <= line ? 1 : 0;
-    links.forEach((link, index) => {
-      if (index === current && !link.hasAttribute("aria-current")) link.setAttribute("aria-current", "location");
-      if (index !== current) link.removeAttribute("aria-current");
-    });
+const tabs = [...document.querySelectorAll(".dock a")];
+const offsets = new Map();
+let screenMotion;
+
+function navigate(next, reset = false) {
+  if (next === screen) {
+    if (reset) window.scrollTo(0, 0);
+    return;
   }
-  links.forEach((link, index) => link.addEventListener("click", event => {
+  offsets.set(screen, window.scrollY);
+  screenMotion?.cancel();
+  document.getElementById(screen).hidden = true;
+  screen = next;
+  document.body.dataset.screen = next;
+  const panel = document.getElementById(next);
+  panel.hidden = false;
+  const banner = document.querySelector("#sessionBanner");
+  if (next === "home") searchForm.before(banner);
+  else if (next === "search") dedicatedForm.before(banner);
+  else document.querySelector("#activitySection").before(banner);
+  for (const link of tabs) {
+    if (link.hash === "#" + next) link.setAttribute("aria-current", "page");
+    else link.removeAttribute("aria-current");
+  }
+  window.scrollTo(0, reset ? 0 : offsets.get(next) || 0);
+  syncStoreVisibility();
+  if (!reducedMotion.matches) {
+    screenMotion = panel.animate([
+      { opacity: .25, transform: "translateY(9px)" },
+      { opacity: 1, transform: "none" },
+    ], { duration: 290, easing: "cubic-bezier(.22,.74,.24,1)" });
+    panel.querySelector("h1").animate([{ filter: "blur(3px)" }, { filter: "none" }], 230);
+  }
+}
+
+function updateBadge() {
+  const badge = document.querySelector("#jobBadge");
+  badge.hidden = !activeJobs.size;
+  badge.textContent = String(activeJobs.size);
+}
+
+function bindDock() {
+  tabs.forEach(link => link.addEventListener("click", event => {
     event.preventDefault();
-    dockDestination = index;
-    sections[index].scrollIntoView({ behavior: reducedMotion.matches ? "auto" : "smooth" });
-    if (!frame) frame = requestAnimationFrame(update);
+    navigate(link.hash.slice(1));
+    if (screen === "search" && resultsSection.hidden) catalogInput.focus({ preventScroll: true });
   }));
-  window.addEventListener("scroll", () => {
-    if (!frame && storeUncovered()) frame = requestAnimationFrame(update);
-  }, { passive: true });
-  const release = () => { dockDestination = null; };
-  window.addEventListener("wheel", release, { passive: true });
-  window.addEventListener("touchstart", release, { passive: true });
   reducedMotion.addEventListener("change", startArtistAutoAdvance);
-  update();
+  bindHistory();
 }
 
 async function initialize() {

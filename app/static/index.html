@@ -17,9 +17,9 @@
       rel="stylesheet"
     />
     <link rel="preload" href="/static/note_home.png" as="image" media="(prefers-reduced-motion: no-preference)">
-    <link rel="stylesheet" href="/static/styles.css?v=17" />
+    <link rel="stylesheet" href="/static/styles.css?v=18" />
   </head>
-  <body>
+  <body data-screen="home">
     <div id="splashOverlay" class="splash-overlay" aria-hidden="true" inert>
       <div class="splash-aura" aria-hidden="true"></div>
       <div class="splash-stage">
@@ -79,7 +79,8 @@
       </div>
     </header>
 
-    <main class="layout">
+    <main>
+    <div class="layout" id="home">
       <section class="store-hero" aria-labelledby="pageTitle">
         <div class="hero-header">
           <h1 id="pageTitle">Store</h1>
@@ -116,7 +117,8 @@
               id="searchInput"
               name="query"
               type="search"
-              placeholder="Cerca artista, brano o album su lucida.to..."
+              aria-label="Cerca artista, brano o album"
+              placeholder="Cerca artista, brano o album"
               autocomplete="off"
               required
               minlength="2"
@@ -131,20 +133,6 @@
             <button class="source-pill" type="button" data-service="proxi-mornye">Proxi-Mornye</button>
           </div>
         </form>
-      </section>
-
-      <section class="results-section glass-card" id="resultsSection" hidden>
-        <div class="section-heading">
-          <div>
-            <p class="eyebrow">RICERCA</p>
-            <h2 id="resultsTitle">Risultati</h2>
-          </div>
-          <div class="section-tools">
-            <span class="result-count" id="resultCount"></span>
-            <button class="glass-pill small-pill" id="clearSearchBtn" type="button">Chiudi</button>
-          </div>
-        </div>
-        <div class="result-list" id="resultList"></div>
       </section>
 
       <section class="store-section" id="storeArtistsSection" aria-label="Artisti della libreria">
@@ -230,11 +218,13 @@
         </div>
       </section>
 
+    </div>
+    <div class="layout" id="downloads" hidden>
+      <h1>Download</h1>
       <section class="activity-section glass-card" id="activitySection" aria-live="polite">
         <div class="section-heading">
           <div>
-            <p class="eyebrow">IN CORSO</p>
-            <h2>Download in corso</h2>
+            <h2>Attività</h2>
           </div>
         </div>
         <div class="job-list" id="jobList">
@@ -245,8 +235,7 @@
       <section id="recent" class="recent-section glass-card">
         <div class="section-heading recent-heading">
           <div>
-            <p class="eyebrow">APPENA AGGIUNTE</p>
-            <h2>Download recenti</h2>
+            <h2>Storico download</h2>
           </div>
           <span class="recent-mark">ULTIMI 12</span>
         </div>
@@ -259,12 +248,35 @@
         <span>Organizzazione automatica per artista e album</span>
         <span id="folderCaption">Destinazione in caricamento</span>
       </footer>
+    </div>
+    <div class="layout" id="history" hidden>
+      <div class="hero-header"><h1>Recenti</h1><button class="text-button" id="eraseHistory" hidden>Cancella tutto</button></div>
+      <div id="historyList"></div>
+    </div>
+    <div class="layout" id="search" hidden>
+      <h1>Cerca</h1>
+      <div id="searchSlot"></div>
+      <section class="results-section glass-card" id="resultsSection" hidden>
+        <div class="section-heading">
+          <div>
+            <h2 id="resultsTitle">Risultati</h2>
+          </div>
+          <div class="section-tools">
+            <span class="result-count" id="resultCount"></span>
+            <button class="glass-pill small-pill" id="clearSearchBtn" type="button">Chiudi</button>
+          </div>
+        </div>
+        <div class="result-list" id="resultList"></div>
+      </section>
+
+    </div>
     </main>
 
     <nav class="dock" aria-label="Sezioni">
-      <a href="#store" aria-current="location"><svg viewBox="0 0 24 24"><path d="M4 10v11h16V10M2 8l2-5h16l2 5a3.35 3.35 0 0 1-6.67 0 3.34 3.34 0 0 1-6.66 0A3.35 3.35 0 0 1 2 8ZM9 21v-6h6v6"/></svg>Store</a>
-      <a href="#activitySection"><svg viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M3 16v4h18v-4"/></svg>Download</a>
-      <a href="#recent"><svg viewBox="0 0 24 24"><path d="M3 11a9 9 0 1 1 2 7M3 5v6h6m3-4v5l4 2"/></svg>Recenti</a>
+      <a href="#home" aria-current="page"><svg viewBox="0 0 24 24"><path d="M3 10 12 2l9 8v11h-6v-8H9v8H3Z"/></svg>Home</a>
+      <a href="#downloads"><svg viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M3 16v4h18v-4"/></svg>Download<span id="jobBadge" hidden></span></a>
+      <a href="#history"><svg viewBox="0 0 24 24"><path d="M3 11a9 9 0 1 1 2 7M3 5v6h6m3-4v5l4 2"/></svg>Recenti</a>
+      <a href="#search"><svg viewBox="0 0 24 24"><circle cx="10" cy="10" r="7.5"/><path d="m16 16 6 6"/></svg>Cerca</a>
     </nav>
     <div class="mini-player glass-card" id="miniPlayer" hidden aria-live="polite">
       <div class="mini-player-art" id="miniPlayerArt"></div>
@@ -381,6 +393,6 @@
     </dialog>
 
     <div class="toast" id="toast" role="status" aria-live="polite"></div>
-    <script src="/static/app.js?v=21" defer></script>
+    <script src="/static/app.js?v=22" defer></script>
   </body>
 </html>
