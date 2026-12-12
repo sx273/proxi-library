@@ -92,12 +92,12 @@ function initSplash() {
   setTimeout(() => {
     document.body.classList.add("splash-revealing");
     overlay.classList.add("is-leaving");
-    setTimeout(() => document.body.classList.add("cards-reveal-ready"), 920);
+    document.body.classList.add("cards-reveal-ready");
     setTimeout(() => {
       overlay.remove();
       document.body.classList.remove("splash-active", "splash-revealing");
-    }, 1650);
-  }, 2500);
+    }, 820);
+  }, 4800);
 }
 
 /** Send a JSON request and turn API errors into readable messages. */

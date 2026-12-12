@@ -851,7 +851,12 @@ def _is_deezer_preview_url(url: str) -> bool:
             target.scheme == "https" and target.port in (None, 443)
             and not target.username and not target.password
             and host.endswith(".dzcdn.net") and "preview" in host.split(".")[0]
-            and target.path.startswith("/stream/") and target.path.lower().endswith(".mp3")
+            and (
+                (target.path.startswith("/stream/") and target.path.lower().endswith(".mp3"))
+                or (host == "cdnt-preview.dzcdn.net" and re.fullmatch(
+                    r"/api/(?:[0-9]+/){3}(?:[a-f0-9]/){3}[a-f0-9]{32}\.mp3", target.path
+                ) is not None)
+            )
         )
     except ValueError:
         return False

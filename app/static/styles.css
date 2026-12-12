@@ -109,7 +109,7 @@ body.splash-active .layout {
 
 body.splash-active.splash-revealing .layout {
   filter: blur(0);
-  transition: filter 1.6s ease-in-out;
+  transition: filter 0.8s cubic-bezier(0.4, 0, 0.2, 1);
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -145,7 +145,7 @@ body.splash-active.splash-revealing .layout {
   height: var(--splash-note-size);
   transform: translate(-50%, -50%);
   transform-origin: center;
-  animation: splashNoteSequence 2.1s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+  animation: splashNoteSequence 1.6s cubic-bezier(0.22, 1, 0.36, 1) forwards;
 }
 
 .splash-note img {
@@ -175,7 +175,7 @@ body.splash-active.splash-revealing .layout {
   filter: blur(8px);
   transform: translateX(-6px);
   will-change: opacity, filter, transform;
-  animation: splashCharReveal 0.45s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+  animation: splashCharReveal 0.34s cubic-bezier(0.22, 1, 0.36, 1) forwards;
   animation-delay: calc(1.6s + var(--i) * 30ms);
 }
 
@@ -185,9 +185,9 @@ body.splash-active.splash-revealing .layout {
   transform: scale(1.04);
   will-change: opacity, filter, transform;
   transition:
-    opacity 1.3s cubic-bezier(0.22, 1, 0.36, 1),
-    filter 1.3s cubic-bezier(0.22, 1, 0.36, 1),
-    transform 1.3s cubic-bezier(0.22, 1, 0.36, 1);
+    opacity 0.8s cubic-bezier(0.4, 0, 0.2, 1),
+    filter 0.8s cubic-bezier(0.4, 0, 0.2, 1),
+    transform 0.8s cubic-bezier(0.4, 0, 0.2, 1);
   pointer-events: none;
 }
 
@@ -195,14 +195,14 @@ body.splash-active.splash-revealing .layout {
   0% {
     opacity: 0;
     left: 50%;
-    transform: translate(-50%, -50%) scale(0.9);
+    transform: translate(-50%, -50%) scale(0.08);
   }
-  22%, 38% {
+  43.75%, 68.75% {
     opacity: 1;
     left: 50%;
     transform: translate(-50%, -50%) scale(1.15);
   }
-  74%, 100% {
+  100% {
     opacity: 1;
     left: 16px;
     transform: translate(0, -50%) scale(0.68);
