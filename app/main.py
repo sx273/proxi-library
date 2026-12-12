@@ -204,6 +204,7 @@ _store_cache: dict[tuple[str, str, str, str], tuple[float, dict[str, Any]]] = {}
 _library_worker: asyncio.Task | None = None
 _library_wakeup = asyncio.Event()
 _library_paths: set[str] = set()
+_library_search_logged: dict[str, float] = {}
 _coverage_tracklists: dict[tuple[str, str], tuple[float, list, bool]] = {}
 _artist_releases_cache: dict[tuple[str, str], tuple[float, list[dict[str, Any]]]] = {}
 
@@ -251,7 +252,6 @@ class DownloadRequest(BaseModel):
 
     track_numbers: list[int] | None = None
     format: str = "flac"
-    redownload: bool = False
 
 
 def _ensure_storage() -> None:
@@ -1600,6 +1600,7 @@ async def _build_session_status() -> dict[str, Any]:
         "status": _access_state["status"],
         "message": _access_state["message"],
         "lucidadl_home": str(lucidadl_home),
+        "library_revision": _library_index.revision,
     }
 
 
@@ -1863,6 +1864,7 @@ def _register_candidate(
         "preview_url": item_copy.get("preview_url", ""),
         **_public_ownership(match),
         "identity": _public_identity(item_copy, kind),
+        "service": service,
         "availability": {"flac": None, "atmos": True if item_copy.get("dolby_atmos") else None},
     }
 
@@ -2587,6 +2589,16 @@ async def search(body: SearchRequest) -> dict[str, Any]:
 
     artwork_urls = await asyncio.gather(*(lookup_artwork(kind, item) for kind, item in pending))
     matches = await asyncio.to_thread(_card_matches, [(kind, item, service) for kind, item in pending])
+    now = time.monotonic()
+    if now - _library_search_logged.get(service, float("-inf")) >= 600:
+        _library_search_logged[service] = now
+        track_ids = [intelligence.describe(item) for kind, item in pending if kind == "track"]
+        logger.info("Library search: service=%s tracks=%d isrc=%d duration=%d ids=%d owned=%d uncertain=%d",
+                     service, len(track_ids), sum(bool(t["isrc"]) for t in track_ids),
+                     sum(bool(t["duration"]) for t in track_ids),
+                     sum(bool(t["recording"] or t["catalog"]) for t in track_ids),
+                     sum(m["status"] in {"present", "complete"} for m in matches),
+                     sum(m["status"] in {"uncertain", "unknown"} for m in matches))
     for (kind, item), artwork_url, match in zip(pending, artwork_urls, matches):
         entries.append(
             _register_candidate(
@@ -2641,7 +2653,7 @@ def _card_matches(entries):
     for kind, item, service in entries:
         start = len(queries)
         cached = _coverage_tracklists.get(_tracklist_key(item, service)) if kind == "album" else None
-        if cached and time.monotonic() - cached[0] < STORE_CACHE_TTL_SECONDS:
+        if cached and time.monotonic() - cached[0] < CANDIDATE_TTL_SECONDS:
             _, tracks, complete = cached
             queries.extend((track, "track") for track in tracks)
             spans.append((start, len(queries), tracks, complete))
@@ -2655,18 +2667,28 @@ def _card_matches(entries):
     ]
 
 
+def _card_entry(candidate):
+    item = candidate["item"]
+    if candidate["kind"] == "track" and candidate.get("preview"):
+        tracks = candidate["preview"]["tracks"]
+        if len(tracks) == 1:
+            item = {**item, **{key: value for key, value in tracks[0].items() if value}}
+    return candidate["kind"], item, candidate["service"]
+
+
 def _refresh_card_ownership(items):
     candidates = [_candidates.get(item["id"]) for item in items]
-    matches = iter(_card_matches([(c["kind"], c["item"], c["service"]) for c in candidates if c]))
+    matches = iter(_card_matches([_card_entry(c) for c in candidates if c]))
     return [{**item, **_public_ownership(next(matches))} if candidate else item
             for item, candidate in zip(items, candidates)]
 
 
 def _preview_track_identity(track):
+    fields = {**track, **track.get("ownership_metadata", {})}
     return {**_public_identity(track, "track"),
-            "disc_number": intelligence.positive(track.get("disc_number") or track.get("discNumber")),
-            "track_number": intelligence.positive(track.get("track_number") or track.get("trackNumber")),
-            "explicit": track.get("explicit"),
+            "disc_number": intelligence.positive(fields.get("disc_number") or fields.get("discNumber")),
+            "track_number": intelligence.positive(fields.get("track_number") or fields.get("trackNumber")),
+            "explicit": fields.get("explicit"),
             "availability": {"flac": None, "atmos": track.get("ownership_atmos")}}
 
 
@@ -2692,10 +2714,15 @@ async def _preview_with_ownership(candidate_id: str, candidate: dict[str, Any]) 
 async def library_ownership(items: list[dict[str, Any]]):
     if len(items) > 30:
         raise HTTPException(422, "Sono ammessi al massimo 30 elementi.")
-    return {"ownership": await asyncio.to_thread(_card_matches, [
-        ("album" if item.get("kind") == "album" else "track", item, str(item.get("service") or ""))
-        for item in items
-    ])}
+    entries = []
+    for item in items:
+        candidate_id = item.get("id")
+        candidate = _candidates.get(candidate_id) if isinstance(candidate_id, str) else None
+        if candidate:
+            entries.append(_card_entry(candidate))
+        else:
+            entries.append(("album" if item.get("kind") == "album" else "track", item, str(item.get("service") or "")))
+    return {"ownership": await asyncio.to_thread(_card_matches, entries)}
 
 
 @app.post("/api/candidates/{candidate_id}/preview")
@@ -2730,6 +2757,7 @@ async def _load_candidate_preview(candidate_id: str) -> dict[str, Any]:
         preview_tracks = []
         track_urls = {}
         edition = mornye_preview.get("album_edition") or {}
+        edition_tags = edition.get("tags") or {}
         for tr in mornye_preview["tracks"]:
             number = tr["number"]
             available = bool(tr.get("available"))
@@ -2737,17 +2765,18 @@ async def _load_candidate_preview(candidate_id: str) -> dict[str, Any]:
                 track_urls[number] = tr["url"]
             track_title = tr["title"]
             track_artist = tr["artist"] or fallback_artist
+            search_item = candidate["item"] if candidate["kind"] == "track" else {}
+            metadata = {
+                "musicbrainz_release_id": edition_tags.get("MUSICBRAINZ_ALBUMID"),
+                "barcode": edition_tags.get("BARCODE"),
+                "album_artist": edition_tags.get("ALBUMARTIST"),
+                **search_item.get("ownership_metadata", {}),
+                **tr.get("ownership_metadata", {}),
+            }
             preview_tracks.append(
                 {
-                    **_preview_track_identity({
-                        **(candidate["item"] if candidate["kind"] == "track" else {}),
-                        **tr,
-                        "disc_number": tr.get("ownership_disc_number"),
-                        "track_number": tr.get("ownership_track_number"),
-                        "musicbrainz_release_id": (edition.get("tags") or {}).get("MUSICBRAINZ_ALBUMID"),
-                        "barcode": (edition.get("tags") or {}).get("BARCODE"),
-                    }),
-                    "album": preview_album,
+                    **_preview_track_identity({**search_item, **tr, "ownership_metadata": metadata}),
+                    "album": (metadata.get("album") or preview_album) if candidate["kind"] == "track" else preview_album,
                     "number": number,
                     "title": track_title,
                     "artist": track_artist,
@@ -2793,10 +2822,13 @@ async def _load_candidate_preview(candidate_id: str) -> dict[str, Any]:
                 track_urls[number] = track["url"]
             track_title = track.get("title") or "Traccia senza titolo"
             track_artist = _artists(track.get("artists")) or fallback_artist
+            track_album = track.get("album")
+            if isinstance(track_album, dict):
+                track_album = track_album.get("title") or track_album.get("name")
             preview_tracks.append(
                 {
                     **_preview_track_identity({**track, "musicbrainz_release_id": info.get("musicbrainz_release_id")}),
-                    "album": preview_album,
+                    "album": preview_album or track_album or "",
                     "number": number,
                     "title": track_title,
                     "artist": track_artist,
@@ -2950,7 +2982,7 @@ async def _run_download_serial(job, candidate, control: DownloadControl) -> None
                 country,
                 str(destination),
                 jobs=3,
-                dedup=not job.get("redownload", False),
+                dedup=True,
                 organize_on=True,
                 reporter=JobReporter(job),
                 track_numbers=[str(number) for number in selected_numbers],
@@ -3044,13 +3076,9 @@ async def confirm_download(
     selected_tracks = [
         track for track in candidate["preview"]["tracks"] if track["number"] in requested_numbers
     ]
-    if not (body and body.redownload):
-        owned_tracks = await asyncio.to_thread(_track_ownership, selected_tracks)
-        if any(audio_format in track["ownership"]["formats"] for track in owned_tracks):
-            raise HTTPException(
-                status_code=409,
-                detail="Una traccia selezionata è già presente in questo formato. Apri i dettagli per riscaricarla.",
-            )
+    owned_tracks = await asyncio.to_thread(_track_ownership, selected_tracks)
+    if any(track["ownership"]["status"] == "present" for track in owned_tracks):
+        raise HTTPException(409, "Una traccia selezionata è già presente in libreria.")
 
     if candidate["service"] == "proxi-mornye" and mornye_service.suspended_sources(audio_format)["blocked"]:
         raise HTTPException(409, "Tutte le sorgenti per questo formato sono temporaneamente sospese.")
@@ -3063,7 +3091,6 @@ async def confirm_download(
         "album": candidate["preview"]["album"],
         "track_numbers": sorted(requested_numbers),
         "format": audio_format,
-        "redownload": bool(body and body.redownload),
         "status": "queued",
         "tracks": {
             str(track["number"]): {

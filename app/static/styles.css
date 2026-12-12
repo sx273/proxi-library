@@ -3208,3 +3208,46 @@ body:has(#settingsDialog[open], #cloudflare-modal[open]) #confirmDialog .shimmer
 @media (prefers-reduced-motion: reduce) {
   .shimmer.shimmer-visible::after, [data-dolby-atmos=true] [data-choose-format=atmos] { animation: none; }
 }
+
+.ownership-mark {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  vertical-align: middle;
+}
+
+.ownership-check {
+  display: inline-grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: rgba(48, 209, 88, 0.88);
+  color: #fff;
+  font: 700 12px/1 system-ui, sans-serif;
+  flex: none;
+}
+
+.ownership-mark img {
+  width: 26px;
+  height: auto;
+  padding: 2px 3px;
+  border-radius: 4px;
+  background: rgba(0, 0, 0, 0.78);
+}
+
+.card-ownership > .ownership-mark {
+  position: absolute;
+  top: 7px;
+  right: 7px;
+  flex-direction: row-reverse;
+}
+
+.card-ownership .ownership-check,
+.row-ownership .ownership-check {
+  width: 28px;
+  height: 28px;
+  font-size: 14px;
+}
+
+.inline-ownership:empty { display: none; }

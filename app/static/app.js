@@ -36,6 +36,8 @@ const miniPlayPause = document.querySelector("#miniPlayPause");
 const miniClose = document.querySelector("#miniClose");
 
 let confirmCandidate = null;
+let confirmSheetTracks = null;
+let confirmSheetItem = null;
 let confirmTrackNumbers = [];
 let confirmIsInteractiveAlbum = false;
 let confirmDolbyAtmos = false;
@@ -399,6 +401,8 @@ async function loadAccessStatus() {
   try {
     const status = await request("/api/session-status");
     applyAccessState(status);
+    if (status.library_revision) libraryRevision = status.library_revision;
+    void refreshVisibleOwnership();
   } catch {
     applyAccessState({
       ready: false,
@@ -765,37 +769,157 @@ function startArtistAutoAdvance() {
 }
 
 /** ---------- Store Cards, Consigliati per te (3x6) & Brani casuali ---------- */
-function ownershipLabel(item, detail = false) {
-  const match = item.ownership;
-  if (!match) return item.already_downloaded ? "Già presente" : "";
-  const formats = (match.formats || []).map(format => ({ flac: "FLAC", atmos: "Atmos", other: "Altro formato" })[format]);
-  if (formats.length) return formats.includes("FLAC") && formats.includes("Atmos")
-    ? "FLAC + Atmos" : formats.join(" + ");
-  if (match.present && match.total) return `${match.present}/${match.total}`;
-  if (match.present) return `${match.present} in libreria`;
-  if (match.status === "present") return "In libreria";
-  return detail && ["uncertain", "unknown"].includes(match.status) ? "Possesso da verificare" : "";
+function isOwned(item) {
+  return item.ownership ? ["present", "complete"].includes(item.ownership.status) : Boolean(item.already_downloaded);
+}
+
+function ownershipMark(item) {
+  if (!isOwned(item)) return "";
+  const atmos = item.ownership?.formats?.includes("atmos");
+  return `<span class="ownership-mark" role="img" aria-label="${atmos ? "Già presente in Dolby Atmos" : "Già presente"}"><span class="ownership-check" aria-hidden="true">✓</span>${atmos ? '<img src="/static/dolby_logo.png?v=2" alt="">' : ""}</span>`;
+}
+
+function storeOwnershipAction(item, card) {
+  if (isOwned(item)) return ownershipMark(item);
+  return `<button class="${card ? "card-quick-add" : "row-add-btn"}" type="button" data-action="quick-add" data-item-id="${escapeHtml(item.id)}" aria-label="Scarica ${escapeHtml(item.title)}" title="Scarica">+</button>`;
+}
+
+let libraryRevision;
+let ownershipUpdating = false;
+let ownershipRefreshPending = false;
+const ownershipRevisions = new WeakMap();
+
+function applyCandidateOwnership(id, ownership) {
+  if (!ownership) return;
+  for (const map of [storeItemMap, searchResultMap]) {
+    const item = map.get(id);
+    if (item) item.ownership = ownership;
+  }
+  if (!id) return;
+  const key = CSS.escape(id);
+  for (const row of document.querySelectorAll(`.store-card[data-item-id="${key}"], .random-track-row[data-item-id="${key}"], .result-row[data-candidate="${key}"]`)) {
+    const item = storeItemMap.get(id) || searchResultMap.get(id);
+    if (!item) continue;
+    const card = row.classList.contains("store-card");
+    const slot = row.querySelector("[data-ownership]");
+    if (card) row.classList.toggle("is-downloaded", isOwned(item));
+    if (row.dataset.candidate) {
+      slot.innerHTML = ownershipMark(item);
+      row.querySelector(".preview-button").textContent = isOwned(item) ? "Dettagli" : "Apri";
+    } else {
+      slot.innerHTML = storeOwnershipAction(item, card);
+    }
+  }
+}
+
+async function refreshVisibleOwnership() {
+  if (!libraryRevision || document.hidden) return;
+  if (ownershipUpdating) {
+    ownershipRefreshPending = true;
+    return;
+  }
+  const revision = libraryRevision;
+  const targets = [];
+  if (confirmDialog.open && confirmSheetItem && confirmSheetTracks) {
+    const panel = confirmSheetItem;
+    targets.push({ item: panel, apply: item => {
+      if (confirmSheetItem !== panel) return;
+      confirmDialog.querySelector("#confirmOwnership").innerHTML = ownershipMark(item);
+      confirmDialog.dataset.allOwned = String(isOwned(item));
+      applyCandidateOwnership(item.id, item.ownership);
+    } });
+    for (const track of confirmSheetTracks) {
+      targets.push({ item: track, apply: item => {
+        if (confirmSheetItem !== panel) return;
+        const row = confirmDialog.querySelector(`[data-track-number="${item.number}"]`);
+        if (!row) return;
+        const choice = row.querySelector(".track-choice");
+        const disabled = !item.available || isOwned(item);
+        if (choice.disabled !== disabled) choice.checked = !disabled;
+        choice.disabled = disabled;
+        row.querySelector("[data-ownership]").innerHTML = ownershipMark(item);
+      } });
+    }
+  } else if (screen === "home" && storeUncovered()) {
+    const seen = new Set();
+    for (const [section, [, selector]] of Object.entries(storeSections)) {
+      if (!storeVisible(section)) continue;
+      for (const row of document.querySelector(selector).querySelectorAll(".store-card[data-item-id], .random-track-row[data-item-id]")) {
+        const { itemId } = row.dataset;
+        const item = storeItemMap.get(itemId);
+        if (!item || seen.has(itemId)) continue;
+        seen.add(itemId);
+        targets.push({ item, apply: value => applyCandidateOwnership(value.id, value.ownership) });
+      }
+    }
+  } else if (screen === "search") {
+    for (const item of searchResultMap.values()) {
+      targets.push({ item, apply: value => applyCandidateOwnership(value.id, value.ownership) });
+    }
+  } else if (screen === "history") {
+    recentSearches.forEach((item, index) => {
+      targets.push({ item, apply: value => {
+        if (recentSearches[index] === value) {
+          const slot = historyList.querySelector(`[data-open="${index}"] [data-ownership]`);
+          if (slot) slot.innerHTML = ownershipMark(value);
+        }
+      } });
+    });
+  }
+  const pending = targets.filter(({ item }) => ownershipRevisions.get(item) !== revision);
+  if (!pending.length) return;
+  ownershipUpdating = true;
+  try {
+    for (let offset = 0; offset < pending.length; offset += 30) {
+      if (document.hidden || libraryRevision !== revision) break;
+      const batch = pending.slice(offset, offset + 30);
+      const payload = await request("/api/library/ownership", {
+        method: "POST",
+        body: JSON.stringify(batch.map(({ item }) => ({
+          ...item.identity, id: item.id, title: item.title, artist: item.artist,
+          album: item.album, kind: item.kind, service: item.service || currentSettings.service,
+          ...(!item.id ? {
+            isrc: item.isrc, musicbrainz_recording_id: item.musicbrainz_recording_id,
+            musicbrainz_release_id: item.musicbrainz_release_id, catalog: item.catalog,
+            barcode: item.barcode, duration_ms: item.duration_ms, album_artist: item.album_artist,
+            disc_number: item.disc_number, track_number: item.track_number, explicit: item.explicit,
+          } : {}),
+        }))),
+      });
+      if (libraryRevision !== revision) break;
+      batch.forEach(({ item, apply }, index) => {
+        const match = payload.ownership[index];
+        if (!match || match.reason === "index_unavailable") return;
+        item.ownership = match;
+        ownershipRevisions.set(item, revision);
+        apply(item);
+      });
+      if (confirmDialog.open && confirmSheetTracks) syncModalTrackSelection(confirmDialog.dataset.allOwned === "true");
+    }
+  } catch {
+    // Keep the last confirmed state while the index is temporarily unavailable.
+  } finally {
+    ownershipUpdating = false;
+    if (ownershipRefreshPending) {
+      ownershipRefreshPending = false;
+      void refreshVisibleOwnership();
+    }
+  }
 }
 
 function storeCardMarkup(item) {
   const isTrack = item.kind === "track";
   const badge = isTrack ? "Brano" : "Album";
   const previewKey = `store:${item.id}`;
-  const ownedLabel = ownershipLabel(item);
-  const isDownloaded = Boolean(item.already_downloaded);
+  const isDownloaded = isOwned(item);
   const playBtn = isTrack
     ? `<button class="card-play-btn" type="button" data-action="play" data-item-id="${escapeHtml(item.id)}" data-preview-key="${escapeHtml(previewKey)}" aria-label="Anteprima ${escapeHtml(item.title)}">${PLAY_ICON_SVG}</button>`
-    : "";
-  const quickAction = `<button class="card-quick-add" type="button" data-action="quick-add" data-item-id="${escapeHtml(item.id)}" aria-label="Scarica ${escapeHtml(item.title)}" title="Scarica">+</button>`;
-  const downloadedTag = ownedLabel
-    ? `<span class="downloaded-badge card-downloaded-badge">${escapeHtml(ownedLabel)}</span>`
     : "";
   return `<article class="store-card${isDownloaded ? " is-downloaded" : ""}" data-item-id="${escapeHtml(item.id)}">
     <div class="store-card-media" data-action="inspect" data-item-id="${escapeHtml(item.id)}">
       ${artworkMarkup(item.artwork_url, item.title)}
       <span class="store-card-kind">${badge}</span>
-      ${quickAction}
-      ${downloadedTag}
+      <span class="card-ownership" data-ownership>${storeOwnershipAction(item, true)}</span>
       ${playBtn}
     </div>
     <button type="button" class="store-card-body" data-action="inspect" data-item-id="${escapeHtml(item.id)}">
@@ -851,16 +975,14 @@ function renderRandomTracks(items) {
   list.innerHTML = items
     .map((item) => {
       const previewKey = `store:${item.id}`;
-      const ownedLabel = ownershipLabel(item);
-      const addControl = `<button class="row-add-btn" type="button" data-action="quick-add" data-item-id="${escapeHtml(item.id)}" aria-label="Scarica ${escapeHtml(item.title)}" title="Scarica">+</button>`;
       return `<article class="random-track-row" data-item-id="${escapeHtml(item.id)}">
         ${artworkMarkup(item.artwork_url, item.title)}
         <div class="track-row-meta">
           <p class="track-row-title">${escapeHtml(item.title)}</p>
-          <p class="track-row-artist">${escapeHtml(item.artist)}${item.album ? ` · ${escapeHtml(item.album)}` : ""}${ownedLabel ? ` · ${escapeHtml(ownedLabel)}` : ""}</p>
+          <p class="track-row-artist">${escapeHtml(item.artist)}${item.album ? ` · ${escapeHtml(item.album)}` : ""}</p>
         </div>
         <button class="row-play-btn" type="button" data-action="play" data-item-id="${escapeHtml(item.id)}" data-preview-key="${escapeHtml(previewKey)}" aria-label="Anteprima ${escapeHtml(item.title)}">${PLAY_ICON_SVG}</button>
-        ${addControl}
+        <span class="row-ownership" data-ownership>${storeOwnershipAction(item, false)}</span>
       </article>`;
     })
     .join("");
@@ -935,6 +1057,7 @@ function syncStoreVisibility() {
     else loadStoreSection(section);
   }
   scheduleStoreExpiry();
+  void refreshVisibleOwnership();
 }
 
 function watchStoreVisibility() {
@@ -1009,6 +1132,7 @@ function applyStoreSection(section, key, payload, at) {
     revealVisible(target, ".store-card:not(.latest-skeleton-card), .random-track-row");
   }
   renderedStore.set(section, { key, at });
+  void refreshVisibleOwnership();
   const ids = new Set(Array.from(document.querySelectorAll(".store-section [data-item-id]"),
     (element) => element.dataset.itemId));
   for (const id of storeItemMap.keys()) {
@@ -1099,6 +1223,7 @@ async function loadStoreSection(section) {
   storeLoading(section, true);
   let message = "";
   try {
+    const revision = libraryRevision;
     const path = section === "latest"
       ? `/api/store/artist-releases?artist=${encodeURIComponent(artist)}`
       : `/api/store/discover?${new URLSearchParams({ section, mode, refresh: String(refresh) })}`;
@@ -1109,6 +1234,11 @@ async function loadStoreSection(section) {
     if (section === "latest" && artist !== storeArtists[activeArtistIndex]?.name) return;
     pendingStoreRefresh.delete(section);
     storeRetryAfter.delete(section);
+    if (revision) {
+      for (const list of [payload.releases, payload.recommended, payload.random_tracks]) {
+        list?.forEach(item => ownershipRevisions.set(item, revision));
+      }
+    }
     if (storeCache.size >= 32) storeCache.delete(storeCache.keys().next().value);
     const at = Date.now();
     storeCache.set(key, { payload, at });
@@ -1168,7 +1298,7 @@ function loadStoreDiscover({ refresh = false } = {}) {
 /** ---------- Quick Download (+) & Store Album Preview Modal ---------- */
 async function quickDownloadItem(item, triggerButton) {
   if (!item) return;
-  if (item.kind === "album" || item.already_downloaded) {
+  if (item.kind === "album" || isOwned(item)) {
     await openStoreAlbumModal(item, triggerButton);
     return;
   }
@@ -1181,12 +1311,12 @@ async function quickDownloadItem(item, triggerButton) {
 
   try {
     const preview = await request(`/api/candidates/${item.id}/preview`, { method: "POST" });
-    if (preview.already_downloaded || preview.dolby_atmos) {
+    if (isOwned(preview) || preview.dolby_atmos) {
       await openStoreAlbumModal(item, triggerButton, preview);
       return;
     }
     const numbers = (preview.tracks || [])
-      .filter((t) => t.available)
+      .filter((t) => t.available && !isOwned(t))
       .map((t) => t.number);
     if (!numbers.length) {
       throw new Error("Nessuna traccia scaricabile trovata per questo brano.");
@@ -1305,6 +1435,7 @@ function renderConfirmSheet({
   artist,
   meta,
   artworkUrl,
+  ownership,
   tracks = null,
   selectedNumbers = null,
   allAlreadyOwned = false,
@@ -1314,7 +1445,7 @@ function renderConfirmSheet({
   confirmDolbyAtmos = Boolean(dolbyAtmos);
   confirmPendingFormat = null;
   confirmDialog.dataset.allOwned = allAlreadyOwned ? "true" : "false";
-  confirmDialog.dataset.manualSelection = String(Boolean(selectedNumbers));
+  confirmSheetTracks = tracks;
   const mornye = currentSettings.service === "proxi-mornye";
   const dual = mornye && confirmDolbyAtmos;
   const heroArt = artworkUrl
@@ -1353,7 +1484,7 @@ function renderConfirmSheet({
           <h2 id="confirmTitle"></h2>
           <p class="sheet-artist"></p>
           <div class="album-formats">
-            <span id="confirmSubtitle" class="sheet-meta"></span>
+            <span id="confirmSubtitle" class="sheet-meta"></span><span id="confirmOwnership" class="inline-ownership"></span>
           </div>
           <div class="sheet-cta-row">
             <button type="button" id="acceptDownload" data-choose-format="flac" disabled>
@@ -1403,6 +1534,7 @@ function renderConfirmSheet({
   confirmDialog.querySelector("#confirmSubtitle").textContent = [
     meta, tracks && "Lossless",
   ].filter(Boolean).join("  ·  ");
+  confirmDialog.querySelector("#confirmOwnership").innerHTML = ownershipMark({ ownership });
   confirmDialog.dataset.dolbyAtmos = String(dual);
   const atmosButton = confirmDialog.querySelector('[data-choose-format="atmos"]');
   atmosButton.setAttribute("aria-hidden", String(!dual));
@@ -1432,6 +1564,7 @@ async function openStoreAlbumModal(item, origin, loadedPreview = null) {
     && !confirmDialog.classList.contains("is-leaving") && confirmCandidate === item.id;
   confirmIsInteractiveAlbum = true;
   confirmCandidate = item.id;
+  confirmSheetItem = null;
   confirmTrackNumbers = [];
 
   renderConfirmSheet({
@@ -1454,19 +1587,27 @@ async function openStoreAlbumModal(item, origin, loadedPreview = null) {
       confirmCandidate = item.id;
       rememberSearch(item);
     }
+    confirmSheetItem = { ...item, ...preview };
+    if (libraryRevision) {
+      ownershipRevisions.set(confirmSheetItem, libraryRevision);
+      preview.tracks.forEach(track => ownershipRevisions.set(track, libraryRevision));
+    }
+    applyCandidateOwnership(item.id, preview.ownership);
     const availableCount = preview.available_count || 0;
     const label = preview.tracks.length === 1 ? "traccia" : "tracce";
     const artUrl = preview.artwork_url || item.artwork_url || "";
     renderConfirmSheet({
       title: preview.title,
       artist: preview.artist,
-      meta: [`${preview.tracks.length} ${label} · ${availableCount} disponibili`, ownershipLabel(preview, true)].filter(Boolean).join(" · "),
+      meta: `${preview.tracks.length} ${label} · ${availableCount} disponibili`,
+      ownership: preview.ownership,
       artworkUrl: artUrl,
       tracks: preview.tracks,
       allAlreadyOwned: Boolean(preview.already_downloaded),
       dolbyAtmos: preview.dolby_atmos,
     });
     syncPlayButtonsUI();
+    void refreshVisibleOwnership();
   } catch (error) {
     if (controller.signal.aborted || !isCurrent()) return;
     renderConfirmSheet({
@@ -1499,13 +1640,9 @@ function syncModalTrackSelection(allAlreadyOwned = false) {
 function resultMarkup(result, index) {
   const album = result.kind === "album";
   const previewKey = `search:${result.id}`;
-  const isDownloaded = Boolean(result.already_downloaded);
+  const isDownloaded = isOwned(result);
   const playBtn = !album
     ? `<button class="row-play-btn" type="button" data-preview-key="${escapeHtml(previewKey)}" data-title="${escapeHtml(result.title)}" data-artist="${escapeHtml(result.artist)}" data-artwork="${escapeHtml(result.artwork_url || "")}" data-preview-url="${escapeHtml(result.preview_url || "")}" aria-label="Anteprima ${escapeHtml(result.title)}">${PLAY_ICON_SVG}</button>`
-    : "";
-  const ownedLabel = ownershipLabel(result);
-  const downloadedBadge = ownedLabel
-    ? `<span class="downloaded-badge">${escapeHtml(ownedLabel)}</span>`
     : "";
   return `<article class="result-row" data-candidate="${escapeHtml(result.id)}" style="animation-delay:${Math.min(index * 30, 240)}ms">
     ${artworkMarkup(result.artwork_url, result.title)}
@@ -1514,7 +1651,7 @@ function resultMarkup(result, index) {
       <p class="result-meta">${escapeHtml(result.artist)}${result.album && !album ? ` · ${escapeHtml(result.album)}` : ""}</p>
     </div>
     <div class="result-actions">
-      ${downloadedBadge}
+      <span class="inline-ownership" data-ownership>${ownershipMark(result)}</span>
       ${playBtn}
       <button class="text-button preview-button" type="button">${isDownloaded ? "Dettagli" : "Apri"}</button>
     </div>
@@ -1539,6 +1676,7 @@ async function searchMusic(query) {
   resultsSection.hidden = false;
   resultList.innerHTML = '<div class="query-skeleton" aria-hidden="true"><i class="shimmer"></i><div><i class="shimmer"></i><i class="shimmer"></i></div></div>'.repeat(6);
   try {
+    const revision = libraryRevision;
     const payload = await request("/api/search", {
       method: "POST",
       body: JSON.stringify({ query }),
@@ -1548,7 +1686,10 @@ async function searchMusic(query) {
     document.querySelector("#resultsTitle").textContent = query;
     document.querySelector("#resultCount").textContent = `${payload.results.length} TROVATI`;
     searchResultMap.clear();
-    payload.results.forEach((item) => searchResultMap.set(item.id, item));
+    payload.results.forEach(item => {
+      searchResultMap.set(item.id, item);
+      if (revision) ownershipRevisions.set(item, revision);
+    });
     const finishShimmer = fadeSkeletons(resultList);
     resultList.innerHTML = payload.results.length
       ? payload.results.map(resultMarkup).join("")
@@ -1556,6 +1697,7 @@ async function searchMusic(query) {
     syncPlayButtonsUI();
     finishShimmer();
     revealVisible(resultList, ".result-row");
+    void refreshVisibleOwnership();
   } catch (error) {
     if (controller.signal.aborted) return;
     const needsSession = error.message.toLocaleLowerCase().includes("sessione");
@@ -1577,20 +1719,14 @@ async function searchMusic(query) {
 /** Render the track list returned by the selected result's preview (with 30s audio play button). */
 function trackMarkup(track, selectable) {
   const number = String(track.number).padStart(2, "0");
-  const ownedLabel = ownershipLabel(track, true);
-  const statusTag = [
-    ownedLabel && ` <span class="downloaded-badge">${escapeHtml(ownedLabel)}</span>`,
-    !track.available && ' <span class="track-unavailable">non disponibile</span>',
-  ].filter(Boolean).join("");
-  const title = `${escapeHtml(track.title)}${statusTag}`;
+  const title = `${escapeHtml(track.title)} <span class="inline-ownership" data-ownership>${ownershipMark(track)}</span>${!track.available ? ' <span class="track-unavailable">non disponibile</span>' : ""}`;
   const previewKey = `track:${selectable ? confirmCandidate : ""}:${track.number}:${track.artist}:${track.title}`;
   const playBtn = `<button class="track-mini-play" type="button" data-preview-key="${escapeHtml(previewKey)}" data-title="${escapeHtml(track.title)}" data-artist="${escapeHtml(track.artist)}" data-artwork="${escapeHtml(track.artwork_url || "")}" data-preview-url="${escapeHtml(track.preview_url || "")}" aria-label="Anteprima ${escapeHtml(track.title)}">${PLAY_ICON_SVG}</button>`;
 
   if (selectable) {
-    const formats = track.ownership?.formats || [];
-    return `<li class="sheet-track">
+    return `<li class="sheet-track" data-track-number="${track.number}">
       <div class="track-pick">
-        <input class="track-choice" aria-label="Seleziona ${escapeHtml(track.title)}" type="checkbox" value="${track.number}" data-owned-formats="${escapeHtml(formats.join(" "))}" ${!track.available ? "disabled" : formats.includes("flac") ? "" : "checked"}>
+        <input class="track-choice" aria-label="Seleziona ${escapeHtml(track.title)}" type="checkbox" value="${track.number}" ${!track.available || isOwned(track) ? "disabled" : "checked"}>
         <span class="track-number">${number}</span>
         <span class="track-copy"><span class="track-title">${title}</span><span class="track-artist">${escapeHtml(track.artist)}</span></span>
         ${playBtn}
@@ -1641,7 +1777,6 @@ function collectionArtworkMarkup(preview, compact = false) {
 /** Resolve a search candidate and open it in the Apple Music full-screen sheet. */
 const historyKey = "proxi.recentSearches.v1";
 let recentSearches = [];
-const historyOwnership = new WeakMap();
 const historyList = document.querySelector("#historyList");
 
 function sameRecording(a, b) {
@@ -1663,9 +1798,9 @@ function renderHistory() {
     <div class="history-row">
       <button class="history-open" data-open="${index}">
         ${artworkMarkup(item.artwork_url)}
-        <span><strong>${escapeHtml(item.title)}</strong>
+        <span><strong>${escapeHtml(item.title)}</strong> <span class="inline-ownership" data-ownership>${ownershipMark(item)}</span>
           <small>${item.kind === "album" ? "Album" : "Brano"} · ${escapeHtml(item.artist)}</small>
-          <small>${escapeHtml(serviceName(item.service))}${historyOwnership.has(item) ? ` · ${escapeHtml(historyOwnership.get(item))}` : ""}</small></span>
+          <small>${escapeHtml(serviceName(item.service))}</small></span>
       </button>
       <button class="history-remove" data-remove="${index}" aria-label="Rimuovi ${escapeHtml(item.title)}">×</button>
     </div>`).join("") || '<p class="empty-state">Qui troverai gli album e i brani aperti da Cerca.</p>';
@@ -1674,7 +1809,7 @@ function renderHistory() {
 function saveHistory(items) {
   recentSearches = items.slice(0, 30);
   try {
-    localStorage.setItem(historyKey, JSON.stringify(recentSearches));
+    localStorage.setItem(historyKey, JSON.stringify(recentSearches.map(({ ownership, ...item }) => item)));
   } catch {
     // Keep this session usable in restricted browsing modes.
   }
@@ -1684,29 +1819,6 @@ function saveHistory(items) {
 function rememberSearch({ id, title, artist, kind, album, artwork_url, identity }) {
   const item = { id, title, artist, kind, album, artwork_url, identity, service: currentSettings.service };
   saveHistory([item, ...recentSearches.filter(old => !sameRecording(old, item))]);
-}
-
-async function refreshHistoryOwnership() {
-  const items = recentSearches.slice();
-  if (!items.length) return;
-  try {
-    const payload = await request("/api/library/ownership", {
-      method: "POST",
-      body: JSON.stringify(items.map(item => ({
-        ...item.identity, title: item.title, artist: item.artist, album: item.album,
-        kind: item.kind, service: item.service,
-      }))),
-    });
-    if (screen !== "history") return;
-    items.forEach((item, index) => {
-      const label = ownershipLabel({ ownership: payload.ownership[index] });
-      if (label) historyOwnership.set(item, label);
-      else historyOwnership.delete(item);
-    });
-    renderHistory();
-  } catch {
-    // Recenti remains usable while the local index is unavailable.
-  }
 }
 
 function bindHistory() {
@@ -1858,6 +1970,7 @@ function openConfirmation(row) {
   confirmIsInteractiveAlbum = true;
   confirmCandidate = row.dataset.candidate;
   const preview = JSON.parse(panel.dataset.preview);
+  confirmSheetItem = preview;
   confirmTrackNumbers = [...panel.querySelectorAll(".track-choice:checked")].map((choice) => Number(choice.value));
   if (!confirmTrackNumbers.length) {
     showToast("Seleziona almeno una traccia.");
@@ -1871,6 +1984,7 @@ function openConfirmation(row) {
     meta: `${preview.album ? `${preview.album} · ` : ""}${confirmTrackNumbers.length} ${countLabel} selezionate`,
     artworkUrl: artUrl,
     tracks: preview.tracks,
+    ownership: preview.ownership,
     selectedNumbers: confirmTrackNumbers,
     allAlreadyOwned: Boolean(preview.already_downloaded),
     dolbyAtmos: preview.dolby_atmos,
@@ -1925,9 +2039,7 @@ function renderMenuSuspensions() {
   const blocked = (format) => Boolean(menuSuspensions.get(format)?.blocked);
   for (const button of confirmDialog.querySelectorAll("[data-choose-format]")) {
     const format = button.dataset.chooseFormat;
-    const selected = confirmDialog.dataset.manualSelection === "true"
-      ? confirmTrackNumbers.length : defaultFormatChoices(format).length;
-    button.disabled = downloadSubmitting || !selected || blocked(format)
+    button.disabled = downloadSubmitting || !confirmTrackNumbers.length || blocked(format)
       || (format === "atmos" && !confirmDolbyAtmos);
   }
   const yes = confirmDialog.querySelector("#formatConfirmYes");
@@ -1994,24 +2106,11 @@ async function refreshPausedJob(id, state) {
   }
 }
 
-function defaultFormatChoices(format) {
-  return [...confirmDialog.querySelectorAll(".track-choice:not(:disabled)")].filter(
-    choice => !choice.dataset.ownedFormats.split(" ").includes(format)
-  );
-}
-
-function isRedownload(format) {
-  return [...confirmDialog.querySelectorAll(".track-choice:checked")].some(
-    choice => choice.dataset.ownedFormats.split(" ").includes(format)
-  );
-}
-
 function openFormatPickerOverlay(format) {
   confirmPendingFormat = format;
   confirmDialog.querySelector("#formatConfirmText").textContent = format === "atmos"
     ? "Scaricare in Dolby Atmos? Priorità Amazon E-AC-3, poi Apple Music e TIDAL. Saranno salvati solo file con JOC verificato."
     : "Sei sicuro di voler scaricare in FLAC?";
-  if (isRedownload(format)) confirmDialog.querySelector("#formatConfirmText").textContent += " La selezione include tracce già presenti in questo formato.";
   confirmDialog.querySelector("#formatSheetOverlay").hidden = false;
   confirmDialog.querySelector(".sheet-scroll").inert = true;
   renderMenuSuspensions();
@@ -2045,7 +2144,6 @@ async function startDownload(audioFormat = "flac") {
       body: JSON.stringify({
         track_numbers: confirmTrackNumbers,
         format: audioFormat === "atmos" ? "atmos" : "flac",
-        redownload: isRedownload(audioFormat),
       }),
     });
     showToast("Download avviato sul server.");
@@ -2475,14 +2573,7 @@ function bindEvents() {
     if (formatButton) {
       if (formatButton.disabled) return;
       const format = formatButton.dataset.chooseFormat;
-      if (confirmDialog.dataset.manualSelection !== "true") {
-        const defaults = new Set(defaultFormatChoices(format));
-        confirmDialog.querySelectorAll(".track-choice:not(:disabled)").forEach(
-          choice => { choice.checked = defaults.has(choice); }
-        );
-        syncModalTrackSelection();
-      }
-      if ((currentSettings.service === "proxi-mornye" && confirmDolbyAtmos) || isRedownload(format)) {
+      if (currentSettings.service === "proxi-mornye" && confirmDolbyAtmos) {
         openFormatPickerOverlay(format);
       } else {
         startDownload("flac");
@@ -2491,7 +2582,6 @@ function bindEvents() {
     }
     const bulk = event.target.closest("#sheetToggleSelectAll, #sheetClearSelection");
     if (bulk) {
-      confirmDialog.dataset.manualSelection = "true";
       confirmDialog.querySelectorAll(".track-choice:not(:disabled)").forEach(choice => {
         choice.checked = bulk.id === "sheetToggleSelectAll";
       });
@@ -2519,7 +2609,6 @@ function bindEvents() {
   confirmDialog.addEventListener("change", (event) => {
     if (!confirmIsInteractiveAlbum) return;
     if (event.target.matches(".track-choice")) {
-      confirmDialog.dataset.manualSelection = "true";
       syncModalTrackSelection(confirmDialog.dataset.allOwned === "true");
     }
   });
@@ -2527,6 +2616,9 @@ function bindEvents() {
     if (confirmDialog.open) return;
     albumPreviewRequest?.abort();
     albumPreviewRequest = null;
+    confirmSheetTracks = null;
+    confirmSheetItem = null;
+    void refreshVisibleOwnership();
     document.querySelector(".dock").after(miniPlayer);
     document.body.append(toast);
     entrances.get(confirmDialog.querySelector("#confirmTracks"))?.disconnect();
@@ -2926,7 +3018,6 @@ function navigate(next, reset = false) {
   screenMotion?.cancel();
   document.getElementById(screen).hidden = true;
   screen = next;
-  if (next === "history") void refreshHistoryOwnership();
   document.body.dataset.screen = next;
   const panel = document.getElementById(next);
   panel.hidden = false;

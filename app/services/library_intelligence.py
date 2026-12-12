@@ -7,13 +7,14 @@ import sqlite3
 import stat
 import subprocess
 import threading
+import time
 import unicodedata
 from contextlib import closing
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
-from uuid import UUID
+from uuid import UUID, uuid4
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("proxi-library.index")
 EXTENSIONS = {".flac", ".mp3", ".m4a", ".mp4", ".aac", ".ogg", ".opus", ".wav", ".alac", ".aiff", ".eac3"}
 SKIP = {"__pycache__", "node_modules", "venv", "@eaDir", "#recycle"}
 VARIANT = re.compile(
@@ -21,6 +22,7 @@ VARIANT = re.compile(
     r"edit|demo|sped up|slowed|mono|stereo|version)\b"
 )
 FEATURE = re.compile(r"\s+[\[(]?\s*(?:feat\.?|ft\.?|featuring)\s+(.+)$", re.I)
+BRACKET_FEATURE = re.compile(r"\s*[\[(]\s*(?:feat\.?|ft\.?|featuring)\s+([^\])]+)[\])]", re.I)
 
 
 def normalized(value):
@@ -94,8 +96,11 @@ def reference(url, kind):
 
 def describe(item, kind="track"):
     raw = item.get("raw") or {}
+    metadata = item.get("ownership_metadata")
+    if not isinstance(metadata, dict):
+        metadata = {}
     fields = {}
-    for source in (raw, item):
+    for source in (raw, item, metadata):
         if isinstance(source, dict):
             if isinstance(source.get("external_ids"), dict):
                 fields.update({k: v for k, v in source["external_ids"].items() if v})
@@ -106,10 +111,15 @@ def describe(item, kind="track"):
         credits = [str(a.get("name") or "") if isinstance(a, dict) else str(a) for a in credits]
     else:
         credits = re.split(r",\s+", str(credits))
-    featured = FEATURE.search(title)
+    featured = BRACKET_FEATURE.search(title)
     if featured:
-        credits.extend(re.split(r",\s+|\s+&\s+", featured[1].rstrip(")]")))
-        title = title[:featured.start()]
+        credits.extend(re.split(r",\s+|\s+&\s+", featured[1]))
+        title = title[:featured.start()] + title[featured.end():]
+    else:
+        featured = FEATURE.search(title)
+        if featured:
+            credits.extend(re.split(r",\s+|\s+&\s+", featured[1].rstrip(")]")))
+            title = title[:featured.start()]
     primary_feature = FEATURE.search(credits[0]) if credits else None
     if primary_feature:
         credits.extend(re.split(r",\s+|\s+&\s+", primary_feature[1].rstrip(")]")))
@@ -122,12 +132,14 @@ def describe(item, kind="track"):
         suffix = re.search(r"(?:\s*[-–—]\s*|\s*[([])([^()\[\]]+)[])]?\s*$", title)
         if suffix and VARIANT.search(normalized(suffix[1])):
             title_key, qualifier = normalized(re.sub(r"[’'ʼ]", "", title[:suffix.start()])), normalized(suffix[1])
-        if "explicit" in fields and isinstance(fields["explicit"], bool):
-            explicit = "explicit" if fields["explicit"] else ""
-            if explicit and explicit not in qualifier.split():
-                qualifier = " ".join(filter(None, (qualifier, explicit)))
+        if (fields.get("explicit") is True or fields.get("is_explicit") is True) and not re.search(
+            r"\b(?:explicit|clean)\b", qualifier
+        ):
+            qualifier = " ".join(filter(None, (qualifier, "explicit")))
     isrc = re.sub(r"[\s-]", "", str(fields.get("isrc") or "")).upper()
-    album = fields.get("album")
+    album = fields.get("album") or fields.get("album_title") or fields.get("album_name")
+    if isinstance(raw, dict) and isinstance(raw.get("album"), dict) and not metadata.get("album"):
+        album = raw["album"]
     if isinstance(album, dict):
         album = album.get("title") or album.get("name")
     album_key = normalized(title if kind == "album" else album)
@@ -140,6 +152,11 @@ def describe(item, kind="track"):
     catalog = next(iter(sorted(r for r in refs if r.split(":")[1] == kind)), "")
     barcode = str(fields.get("barcode") or fields.get("upc") or fields.get("ean") or "")
     barcode = barcode.strip()
+    duration = duration_ms(fields.get("duration_ms") or fields.get("durationMs"))
+    if not duration:
+        duration = duration_ms(fields.get("duration_seconds") or fields.get("duration"), 1000)
+        if duration > 24 * 60 * 60 * 1000:
+            duration = 0
     return {
         "barcode": barcode.zfill(14) if barcode.isascii() and barcode.isdecimal() and len(barcode) in {8, 12, 13, 14} else "",
         "title": title_key, "credits": names, "artist": names[0] if names else "",
@@ -149,8 +166,7 @@ def describe(item, kind="track"):
         "recording": mbid(fields.get("musicbrainz_recording_id") or fields.get("recording_mbid") or fields.get("musicbrainzRecordingId")) if kind == "track" else "",
         "release": mbid(fields.get("musicbrainz_release_id") or fields.get("MUSICBRAINZ_ALBUMID")),
         "catalog": catalog, "references": sorted(refs),
-        "duration": duration_ms(fields.get("duration_ms") or fields.get("durationMs"))
-        or duration_ms(fields.get("duration_seconds") or fields.get("duration"), 1000),
+        "duration": duration,
         "disc": positive(fields.get("disc_number") or fields.get("discNumber")),
         "track": positive(fields.get("track_number") or fields.get("trackNumber")),
     }
@@ -276,6 +292,7 @@ class LibraryIndex:
         self.reader = reader
         self.stop = threading.Event()
         self.configured_roots = set()
+        self.revision = uuid4().hex
 
     def initialize(self):
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -355,6 +372,7 @@ class LibraryIndex:
     def reconcile(self, paths=None):
         self.initialize()
         roots = self.roots()
+        started = time.monotonic()
         self.configured_roots = set(map(str, roots))
         with closing(self.connect(write=True)) as db:
             if paths is not None:
@@ -367,6 +385,7 @@ class LibraryIndex:
                                 self.update_file(db, root, path)
                         except OSError:
                             continue
+                self.revision = uuid4().hex
                 return
             seen_roots = set()
             for root in roots:
@@ -374,6 +393,16 @@ class LibraryIndex:
                     break
                 self.scan_root(db, root, seen_roots)
                 seen_roots.add(root)
+            if not self.stop.is_set():
+                counts = db.execute(
+                    "SELECT COUNT(*), COUNT(NULLIF(json_extract(data,'$.title'),'')),"
+                    " COUNT(NULLIF(json_extract(data,'$.artist'),'')),"
+                    " COUNT(NULLIF(json_extract(data,'$.isrc'),'')),"
+                    " SUM(json_extract(data,'$.duration') > 0), SUM(status <> 'ok') FROM files"
+                ).fetchone()
+                logger.info("Library index: files=%d tagged_titles=%d tagged_artists=%d isrc=%d duration=%d "
+                            "read_errors=%d elapsed=%.1fs", *[n or 0 for n in counts], time.monotonic() - started)
+                self.revision = uuid4().hex
 
     def scan_root(self, db, root, seen_roots):
         db.execute("CREATE TEMP TABLE IF NOT EXISTS seen (path TEXT PRIMARY KEY)")
@@ -385,15 +414,19 @@ class LibraryIndex:
         except OSError:
             with db:
                 db.execute("UPDATE scan_state SET ready=0 WHERE root=?", (str(root),))
+            logger.warning("Library index: root unavailable: %s", root)
             return
         fingerprint = (root_stat.st_dev, root_stat.st_ino)
         db.execute("INSERT OR IGNORE INTO scan_state VALUES (?,2,unixepoch(),?,?)", (str(root), *fingerprint))
+        if previous is not None and tuple(previous) != fingerprint:
+            db.execute("UPDATE scan_state SET ready=0 WHERE root=?", (str(root),))
         db.commit()
-        failed = False
+        directory_errors = 0
+        file_errors = 0
 
         def on_error(_):
-            nonlocal failed
-            failed = True
+            nonlocal directory_errors
+            directory_errors += 1
 
         count = 0
         for directory, subdirs, names in os.walk(root, onerror=on_error, followlinks=False):
@@ -412,8 +445,12 @@ class LibraryIndex:
                 try:
                     if self.update_file(db, root, path):
                         db.execute("INSERT OR IGNORE INTO seen VALUES (?)", (str(path),))
+                except FileNotFoundError:
+                    # An external rename or delete can race enumeration.
+                    pass
                 except OSError:
-                    failed = True
+                    file_errors += 1
+                    db.execute("UPDATE files SET status='retry' WHERE path=?", (str(path),))
                 count += 1
                 if count % 64 == 0:
                     db.commit()
@@ -424,13 +461,22 @@ class LibraryIndex:
             except OSError:
                 same_mount = False
             has_files = db.execute("SELECT 1 FROM seen LIMIT 1").fetchone()
-            ready = not failed and same_mount and (has_files or previous is None or tuple(previous) == fingerprint)
+            accessible = same_mount and (has_files is not None or previous is None or tuple(previous) == fingerprint)
+            ready = accessible and not directory_errors and not file_errors
+            state = 1 if ready else 3 if accessible and has_files else 0
+            if state == 3:
+                # A partially enumerated root can still verify files that were seen.
+                db.execute("UPDATE files SET status='retry' WHERE root=? AND path NOT IN (SELECT path FROM seen)",
+                           (str(root),))
             if ready:
                 db.execute("DELETE FROM files WHERE root=? AND path NOT IN (SELECT path FROM seen)", (str(root),))
                 db.execute("DELETE FROM file_ids WHERE path NOT IN (SELECT path FROM files)")
             remembered = tuple(previous) if not ready and previous else fingerprint
             db.execute("INSERT OR REPLACE INTO scan_state VALUES (?,?,unixepoch(),?,?)",
-                       (str(root), bool(ready), *remembered))
+                       (str(root), state, *remembered))
+        logger.info("Library index: root=%s state=%s candidates=%d directory_errors=%d file_errors=%d",
+                    root, {0: "unavailable", 1: "ready", 3: "partial"}[state], count,
+                    directory_errors, file_errors)
 
     def summary(self):
         try:
@@ -451,7 +497,7 @@ class LibraryIndex:
                 states = dict(db.execute("SELECT root, ready FROM scan_state"))
                 configured = self.configured_roots
                 active = configured or set(states)
-                verified = {root for root in active if states.get(root) in (1, 2)}
+                verified = {root for root in active if states.get(root) in (1, 2, 3)}
                 ready = bool(configured) and all(states.get(root) == 1 for root in configured)
                 return [self.match(db, describe(item, kind), kind, verified, ready)
                         for item, kind in items]
@@ -480,56 +526,86 @@ class LibraryIndex:
         plausible = False
         conflicts = False
         for row in rows.values():
+            if row["root"] not in ready_roots or row["status"] == "retry":
+                plausible = True
+                continue
             local = json.loads(row["data"])
+            # Retain version qualifiers after older, bracketed featuring tags without re-reading audio.
+            if BRACKET_FEATURE.search(str(local["tags"].get("title") or "")):
+                local.update(describe(local["tags"]))
             rank, possible, conflict = track_evidence(query, local)
             plausible |= possible
             conflicts |= conflict
-            if rank and row["root"] not in ready_roots:
-                plausible = True
-                continue
             if rank and rank >= strongest:
                 if rank > strongest:
                     matches.clear()
                 strongest = rank
                 matches.append((local, row["format"]))
-        variants = {local["version"] for local, _ in matches if local["version"]}
+        variants = {recording_variant(local["version"]) for local, _ in matches if local["version"]}
         credits = {frozenset(local["credits"]) for local, _ in matches if local["credits"]}
-        if conflicts or len(variants) > 1 or (strongest <= 2 and len(credits) > 1):
+        if conflicts or len(variants) > 1 or (strongest <= 3 and not compatible_credit_group(credits)):
             return ownership("uncertain", reason="conflicting_metadata")
         if matches:
             if any(len({local[key] for local, _ in matches if local[key]}) > 1 for key in ("isrc", "recording")):
                 return ownership("uncertain", reason="multiple_recordings")
-            if strongest <= 2 and any(
-                abs(local["duration"] - matches[0][0]["duration"]) > 4000
-                for local, _ in matches if local["duration"] and matches[0][0]["duration"]
-            ):
+            durations = [local["duration"] for local, _ in matches if local["duration"]]
+            positions = {(local["disc"] or 1, local["track"]) for local, _ in matches if local["track"]}
+            shared_identifier = any(
+                matches[0][0][key] and all(local[key] == matches[0][0][key] for local, _ in matches)
+                for key in ("isrc", "recording")
+            )
+            different_editions = any(
+                len({local[key] for local, _ in matches if local[key]}) > 1 for key in ("release", "barcode")
+            )
+            if strongest <= 3 and ((durations and max(durations) - min(durations) > 4000)
+                                    or (strongest == 1 and not shared_identifier
+                                        and (len(positions) > 1 or different_editions))):
                 return ownership("uncertain", reason="multiple_recordings")
             return ownership("present", (fmt for _, fmt in matches),
-                             ("", "edition_position", "duration", "catalog_id", "recording_id", "isrc")[strongest])
+                             ("", "album_metadata", "edition_position", "duration", "catalog_id", "recording_id", "isrc")[strongest])
         return ownership("uncertain" if plausible or not ready or not query["artist"] else "absent",
                          reason="insufficient_evidence" if plausible or not ready else "")
 
 
+def same_artist_credits(left, right):
+    if not left or not right:
+        return False
+    if set(left) == set(right):
+        return True
+    # Compare a flattened credit against the full structured credit, without
+    # splitting artist names such as bands into individual artists.
+    return (len(left) == 1 or len(right) == 1) and " ".join(left) == " ".join(right)
+
+
+def compatible_credit_group(groups):
+    if len(groups) <= 1:
+        return True
+    expanded = [group for group in groups if len(group) > 1]
+    return len(expanded) == 1 and all(group <= expanded[0] for group in groups)
+
+
+def recording_variant(version):
+    # Explicit advisory can be missing locally. Keep a known clean version
+    # distinct, as well as mix, performance and edit qualifiers.
+    return "" if version == "explicit" else version.removesuffix(" explicit")
+
+
 def track_evidence(query, local):
-    same_credits = bool(query["credits"] and set(query["credits"]) == set(local["credits"]))
-    artists = same_credits or bool(query["artist"] and query["artist"] == local["artist"])
-    credits = same_credits or (
-        artists and min(len(query["credits"]), len(local["credits"])) == 1
-    )
+    left, right = query["credits"], local["credits"]
+    artists = same_artist_credits(left, right) or bool(left and right and left[0] == right[0])
+    credits = same_artist_credits(left, right) or (artists and min(len(left), len(right)) == 1)
     same_title = bool(query["title"] and query["title"] == local["title"])
-    variants = query["version"] == local["version"]
+    variants = recording_variant(query["version"]) == recording_variant(local["version"])
     equal = [key for key in ("isrc", "recording", "catalog") if query[key] and query[key] == local[key]]
     identity_conflict = any(query[k] and local[k] and query[k] != local[k] for k in ("isrc", "recording"))
     both_durations = query["duration"] and local["duration"]
     drift = abs(query["duration"] - local["duration"])
     if equal:
-        if (identity_conflict or (query["artist"] and local["artist"] and (not artists or not credits))
+        if (identity_conflict or (left and right and not credits)
                 or (query["version"] and local["version"] and not variants)
                 or (both_durations and drift > max(8000, query["duration"] * 0.05))):
             return 0, True, True
-        return 5 - ("isrc", "recording", "catalog").index(equal[0]), True, False
-    if query["version"] and local["version"] and not variants:
-        return 0, False, False
+        return 6 - ("isrc", "recording", "catalog").index(equal[0]), True, False
     if not (same_title and artists and credits and variants) or identity_conflict:
         hints = local["hints"]
         plausible = (same_title and (artists or not local["artist"] or not query["artist"])) or (
@@ -538,10 +614,30 @@ def track_evidence(query, local):
         )
         return 0, plausible, False
     same_edition = any(query[key] and query[key] == local[key] for key in ("release", "barcode"))
-    edition = same_edition and all(query[k] and query[k] == local[k] for k in ("disc", "track"))
-    if both_durations and drift <= min(4000, max(2000, query["duration"] * 0.01)):
-        if len(query["title"].replace(" ", "")) > 2 or edition:
-            return 2, True, False
-    if edition and not both_durations:
+    position_keys = ("disc", "track")
+    same_position = all(query[k] and query[k] == local[k] for k in position_keys)
+    position_conflict = any(query[k] and local[k] and query[k] != local[k] for k in position_keys)
+    short = len(query["title"].replace(" ", "")) <= 2
+    same_album = bool(query["album"] and query["album"] == local["album"])
+    album_variant_conflict = not same_album and bool(
+        query["album"] and local["album"] and
+        (VARIANT.search(query["album"]) or VARIANT.search(local["album"]))
+    )
+    track_position = bool(query["track"] and query["track"] == local["track"] and not position_conflict)
+    if both_durations:
+        if not album_variant_conflict and drift <= min(4000, max(2000, query["duration"] * 0.01)) and (
+            not short or same_edition and same_position or same_album and track_position
+        ):
+            return 3, True, False
+        return 0, True, False
+    if same_edition and same_position:
+        return 2, True, False
+    edition_conflict = any(query[key] and local[key] and query[key] != local[key] for key in ("release", "barcode"))
+    album_artist_conflict = (
+        query["album_artist"] and local["album_artist"] and query["album_artist"] != local["album_artist"]
+    )
+    if same_album and not (position_conflict or edition_conflict or album_artist_conflict) and (
+        not short or track_position
+    ):
         return 1, True, False
     return 0, True, False

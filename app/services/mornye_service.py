@@ -259,6 +259,30 @@ def _has_atmos_marker(obj: Any) -> bool:
     return False
 
 
+def _ownership_track_metadata(raw: Any) -> dict[str, Any]:
+    """Project optional catalogue evidence for the dashboard's matcher."""
+    external_ids = _extract_attr(raw, "external_ids", "externalIds", default={})
+    album = _extract_attr(raw, "album", "album_title", "album_name")
+    if not isinstance(album, str):
+        album = _extract_attr(album, "title", "name")
+    fields = {
+        "album": album,
+        "album_artist": _format_artists(_extract_attr(raw, "album_artist", "albumArtist")),
+        "isrc": _extract_attr(raw, "isrc") or _extract_attr(external_ids, "isrc"),
+        "duration_ms": _extract_attr(raw, "duration_ms", "durationMs"),
+        "duration_seconds": _extract_attr(raw, "duration_seconds", "duration"),
+        "musicbrainz_recording_id": _extract_attr(raw, "musicbrainz_recording_id", "musicbrainzRecordingId", "recording_mbid")
+        or _extract_attr(external_ids, "musicbrainz_recording_id", "musicbrainzRecordingId", "recording_mbid"),
+        "musicbrainz_release_id": _extract_attr(raw, "musicbrainz_release_id", "MUSICBRAINZ_ALBUMID")
+        or _extract_attr(external_ids, "musicbrainz_release_id", "MUSICBRAINZ_ALBUMID"),
+        "barcode": _extract_attr(raw, "barcode", "upc", "ean") or _extract_attr(external_ids, "barcode", "upc", "ean"),
+        "disc_number": _positive_int(_extract_attr(raw, "disc_number", "discNumber", "disc")),
+        "track_number": _positive_int(_extract_attr(raw, "track_number", "trackNumber", "position")),
+        "explicit": _extract_attr(raw, "explicit", "is_explicit") is True,
+    }
+    return {key: value for key, value in fields.items() if value and value != "Unknown"}
+
+
 def _normalize_item(raw: Any, kind: str) -> dict[str, Any]:
     """Convert a Mornye search/metadata result into the dashboard item schema."""
     title = str(_extract_attr(raw, "title", "name", default="")).strip()
@@ -333,6 +357,7 @@ def _normalize_item(raw: Any, kind: str) -> dict[str, Any]:
         "dolby_atmos": _has_atmos_marker(raw),
         "tracks": list(raw_tracks) if isinstance(raw_tracks, (list, tuple)) else [],
         "raw": raw_dict,
+        "ownership_metadata": _ownership_track_metadata(raw) if kind == "track" else {},
     }
 
 
@@ -874,13 +899,8 @@ async def preview_mornye(item: dict[str, Any], kind: str) -> dict[str, Any]:
             tr_url = tr_ext_url or target_url
             tracks_out.append(
                 {
-                    "duration_ms": _extract_attr(tr, "duration_ms", "durationMs", default=None),
-                    "duration_seconds": _extract_attr(tr, "duration_seconds", "duration", default=None),
-                    "musicbrainz_recording_id": _extract_attr(tr, "musicbrainz_recording_id", default=None),
-                    "explicit": _extract_attr(tr, "explicit", default=None),
+                    "ownership_metadata": _ownership_track_metadata(tr),
                     "ownership_atmos": True if _has_atmos_marker(tr) else None,
-                    "ownership_disc_number": _positive_int(_extract_attr(tr, "disc_number", "discNumber", "disc")),
-                    "ownership_track_number": _positive_int(_extract_attr(tr, "track_number", "trackNumber", "position")),
                     "number": idx,
                     "title": tr_title,
                     "artist": tr_artist,
@@ -937,10 +957,7 @@ async def preview_mornye(item: dict[str, Any], kind: str) -> dict[str, Any]:
         tracks_out.append(
             {
                 "number": 1,
-                "duration_ms": _extract_attr(resolved_track_meta, "duration_ms", "durationMs", default=None),
-                "duration_seconds": _extract_attr(resolved_track_meta, "duration_seconds", "duration", default=None),
-                "musicbrainz_recording_id": _extract_attr(resolved_track_meta, "musicbrainz_recording_id", default=None),
-                "explicit": _extract_attr(resolved_track_meta, "explicit", default=None),
+                "ownership_metadata": _ownership_track_metadata(resolved_track_meta),
                 "title": title,
                 "artist": artist,
                 "url": tr_ext_url or target_url,
