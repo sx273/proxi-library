@@ -18,6 +18,7 @@ from time import perf_counter
 from pathlib import Path
 from typing import Any
 
+from app.services import library_intelligence as intelligence
 from app.services.album_tags import apply_album_tags, edition_fields, match_edition_tracks
 from app.services.atmos_container import audio_packet_hash, finalize_container
 from app.services.atmos_validation import validate_atmos_file
@@ -593,179 +594,106 @@ async def search_mornye(query: str, limit: int = 15) -> dict[str, list[dict[str,
     return {"albums": albums, "tracks": tracks}
 
 
-def _probe_extension_atmos_sync(
-    ext_id: str,
-    title: str,
-    artist: str,
-    isrc: str,
-    kind: str,
-    album: str = "",
-) -> bool:
-    """Inspect ext:apple-music / ext:tidal-web / ext:amazon metadata synchronously for Dolby Atmos support."""
+def _track_atmos_marker(metadata: Any) -> bool:
+    """Check structured, track-scoped catalogue audio declarations."""
+    if _extract_attr(metadata, "type", "kind", default="") == "album" or (
+        _extract_attr(metadata, "available", "is_available", default=None) is False
+    ):
+        return False
+    if any(_extract_attr(metadata, key, default=None) is True
+           for key in ("dolby_atmos", "atmos", "is_atmos", "has_atmos")):
+        return True
+    for key in ("quality", "audio_quality", "audioQuality", "audio_modes", "audioModes",
+                "audio_mode", "audioMode", "format", "codec", "qualities", "available_qualities",
+                "formats", "audio_traits", "audioTraits"):
+        value = _extract_attr(metadata, key)
+        values = value if isinstance(value, (list, tuple, set)) else (value,)
+        if any(isinstance(v, str) and re.fullmatch(
+            r"(?:DOLBY[ _-]+)?ATMOS|(?:E[ _-]?AC[ _-]?3[ _-]+)?JOC", v.strip(), re.I
+        ) for v in values):
+            return True
+    for key in ("extra_info", "mediaMetadata"):
+        child = _extract_attr(metadata, key, default=None)
+        if isinstance(child, dict) and _track_atmos_marker(child):
+            return True
+    return False
+
+
+def _same_atmos_track(requested: dict, hit: dict) -> bool:
+    left, right = intelligence.describe(requested), intelligence.describe(hit)
+    shared_ids = set(left["references"]) & set(right["references"])
+    same_id = any(left[k] and left[k] == right[k] for k in ("isrc", "recording")) or any(
+        ":track:" in ref for ref in shared_ids
+    )
+    if any(left[k] and right[k] and left[k] != right[k] for k in ("isrc", "recording")):
+        return False
+    title_agrees = bool(left["title"] and left["title"] == right["title"])
+    artist_agrees = intelligence.same_artist_credits(left["credits"], right["credits"])
+    if (left["title"] and right["title"] and not title_agrees
+            or left["artist"] and right["artist"] and not artist_agrees
+            or intelligence.recording_variant(left["version"]) != intelligence.recording_variant(right["version"])):
+        return False
+    if left["duration"] and right["duration"] and abs(left["duration"] - right["duration"]) > 4000:
+        return False
+    return same_id or bool(title_agrees and artist_agrees and left["album"] and left["album"] == right["album"]
+                           and left["duration"] and right["duration"])
+
+
+def _probe_extension_atmos_sync(ext_id: str, track: dict[str, Any]) -> bool:
+    """Verify an Atmos declaration for the requested track only."""
     from mornye.extensions.provider import JSExtensionProvider
 
     provider = JSExtensionProvider(ext_id, timeout_s=8, signed_requests=False)
     try:
-        if kind == "track":
-            with contextlib.suppress(Exception):
-                avail = provider.check_availability(
-                    isrc=isrc,
-                    track_name=title,
-                    artist_name=artist,
-                    options={},
-                )
-                if isinstance(avail, dict) and (
-                    _has_atmos_marker(avail)
-                    or _has_atmos_marker(avail.get("quality"))
-                    or _has_atmos_marker(avail.get("audio_modes"))
-                ):
-                    return True
-
-        queries: list[str] = []
-        for q in (
-            " ".join(part for part in (artist, title) if part).strip(),
-            " ".join(part for part in (title, album) if part).strip()
-            if album and album.casefold() != title.casefold()
-            else "",
-            " ".join(part for part in (artist, album) if part).strip()
-            if kind == "album" and album and album.casefold() != title.casefold()
-            else "",
-        ):
-            if q and q not in queries:
-                queries.append(q)
-
-        if not queries:
+        query = " ".join(part for part in (track.get("artist"), track.get("title")) if part)
+        result = provider._call("customSearch", query, {"filter": "track" if ext_id == "tidal-web" else "songs", "limit": 5})
+        if isinstance(result, dict):
+            result = result.get("tracks") or result.get("items") or []
+        if not isinstance(result, list):
             return False
-
-        if ext_id == "tidal-web":
-            filt = "album" if kind == "album" else "track"
-        else:
-            filt = "albums" if kind == "album" else "songs"
-
-        for query in queries:
-            search_res = provider._call("customSearch", query, {"filter": filt, "limit": 5})
-            if isinstance(search_res, dict):
-                candidates = (
-                    search_res.get("albums" if kind == "album" else "tracks")
-                    or search_res.get("items")
-                    or []
+        hits = [hit for hit in result[:5] if isinstance(hit, dict) and _same_atmos_track(track, hit)]
+        if any(_track_atmos_marker(hit) for hit in hits):
+            return True
+        for hit in hits[:1]:
+            track_id = str(hit.get("tidal_id") or hit.get("id") or "").split(":")[-1].strip()
+            if not track_id:
+                break
+            options = {"tidal_id" if ext_id == "tidal-web" else "id": track_id}
+            with contextlib.suppress(Exception):
+                available = provider.check_availability(
+                    isrc=hit.get("isrc") or track.get("isrc") or "",
+                    track_name=hit.get("name") or hit.get("title") or track.get("title") or "",
+                    artist_name=_format_artists(hit.get("artists") or hit.get("artist")) or track.get("artist") or "",
+                    options=options,
                 )
-            elif isinstance(search_res, list):
-                candidates = search_res
-            else:
-                candidates = []
-
-            for cand in candidates:
-                if _has_atmos_marker(cand) or (
-                    isinstance(cand, dict)
-                    and (
-                        _has_atmos_marker(cand.get("audio_modes"))
-                        or _has_atmos_marker(cand.get("audioModes"))
-                    )
+                if isinstance(available, dict) and _track_atmos_marker(available) and (
+                    _same_atmos_track(track, available)
+                    or (str(available.get("tidal_id") or available.get("id") or "").split(":")[-1] == track_id
+                        and _same_atmos_track(track, {**hit, **available}))
                 ):
                     return True
-
-            if kind == "track":
-                for cand in candidates[:3]:
-                    if not isinstance(cand, dict):
-                        continue
-                    tid = str(cand.get("tidal_id") or cand.get("id") or "").split(":")[-1].strip()
-                    opts = (
-                        {"tidal_id": tid}
-                        if (ext_id == "tidal-web" and tid)
-                        else ({"id": tid} if tid else {})
-                    )
-                    with contextlib.suppress(Exception):
-                        avail = provider.check_availability(
-                            isrc=str(cand.get("isrc") or isrc or ""),
-                            track_name=str(cand.get("name") or cand.get("title") or title or ""),
-                            artist_name=str(cand.get("artists") or cand.get("artist") or artist or ""),
-                            options=opts,
-                        )
-                        if isinstance(avail, dict) and (
-                            _has_atmos_marker(avail)
-                            or _has_atmos_marker(avail.get("quality"))
-                            or _has_atmos_marker(avail.get("audio_modes"))
-                        ):
-                            return True
-        return False
-    except Exception as exc:
-        logger.debug("Atmos probe failed on %s: %s", ext_id, exc)
         return False
     finally:
         with contextlib.suppress(Exception):
             provider.close()
 
 
-async def _probe_atmos_availability(item: dict[str, Any], kind: str) -> bool:
-    """Check whether Dolby Atmos is available via metadata and apple-music / tidal-web / amazon with a safe timeout."""
-    if (
-        _has_atmos_marker(item)
-        or _has_atmos_marker(item.get("raw"))
-        or _has_atmos_marker(item.get("extra_info"))
-        or _has_atmos_marker(item.get("status"))
-    ):
-        return True
-
-    title = str(item.get("title") or "").strip()
-    artist = str(item.get("artist") or "").strip()
-    album = str(item.get("album") or "").strip()
-    isrc = str(item.get("isrc") or "").strip()
-    if not title and not isrc:
+async def _probe_atmos_availability(track: dict[str, Any]) -> bool:
+    """Run bounded, read-only catalogue checks for a single recording."""
+    if not track.get("title") or not track.get("artist"):
         return False
-
-    async def _probe_ext(
-        ext_id: str,
-        probe_title: str,
-        probe_artist: str,
-        probe_isrc: str,
-        probe_kind: str,
-        probe_album: str,
-    ) -> bool:
-        try:
-            return await asyncio.wait_for(
-                asyncio.to_thread(
-                    _probe_extension_atmos_sync,
-                    ext_id,
-                    probe_title,
-                    probe_artist,
-                    probe_isrc,
-                    probe_kind,
-                    probe_album,
-                ),
-                timeout=7.0,
-            )
-        except Exception:
-            return False
-
+    suspension = await asyncio.to_thread(suspended_sources, "atmos")
+    paused = {source["provider"] for source in suspension["sources"]}
     for service in ATMOS_SERVICES:
-        ext_id = service.removeprefix("ext:")
-        if await _probe_ext(ext_id, title, artist, isrc, kind, album):
-            return True
-
-    if kind == "album":
-        sample_tracks = (item.get("sample_tracks") or item.get("tracks") or [])[:3]
-        for tr in sample_tracks:
-            if not isinstance(tr, dict):
-                continue
-            if _has_atmos_marker(tr):
+        if service in paused:
+            continue
+        try:
+            if await asyncio.wait_for(asyncio.to_thread(
+                _probe_extension_atmos_sync, service.removeprefix("ext:"), track,
+            ), timeout=7):
                 return True
-            tr_title = str(tr.get("title") or tr.get("name") or "").strip()
-            tr_artist = str(tr.get("artist") or artist or "").strip()
-            tr_isrc = str(tr.get("isrc") or "").strip()
-            if not tr_title and not tr_isrc:
-                continue
-            for service in ATMOS_SERVICES:
-                ext_id = service.removeprefix("ext:")
-                if await _probe_ext(
-                    ext_id,
-                    tr_title,
-                    tr_artist,
-                    tr_isrc,
-                    "track",
-                    album or title,
-                ):
-                    return True
+        except Exception as exc:
+            logger.debug("Atmos catalogue check failed on %s: %s", service, exc)
     return False
 
 
@@ -842,7 +770,6 @@ async def preview_mornye(item: dict[str, Any], kind: str) -> dict[str, Any]:
         resolved_tracks = [resolved_track_meta]
 
     tracks_out: list[dict[str, Any]] = []
-    atmos_from_tracks = _has_atmos_marker(resolved_info) if resolved_info else False
     probe_isrc = str(item.get("isrc") or "").strip()
 
     edition = None
@@ -889,18 +816,12 @@ async def preview_mornye(item: dict[str, Any], kind: str) -> dict[str, Any]:
             )
             tr_album_url = _extract_url_value(_extract_attr(tr, "album_url", default=""))
             tr_isrc = str(_extract_attr(tr, "isrc", default="")).strip()
-            if not probe_isrc and tr_isrc:
-                probe_isrc = tr_isrc
             tr_cover = str(_extract_attr(tr, "cover_url", "artwork_url", default="") or "").strip()
-            tr_extra = _extract_attr(tr, "extra_info", default={})
-            tr_status = str(_extract_attr(tr, "status", default="") or "").strip()
-            if _has_atmos_marker(tr) or _has_atmos_marker(tr_extra) or _has_atmos_marker(tr_status):
-                atmos_from_tracks = True
             tr_url = tr_ext_url or target_url
             tracks_out.append(
                 {
                     "ownership_metadata": _ownership_track_metadata(tr),
-                    "ownership_atmos": True if _has_atmos_marker(tr) else None,
+                    "catalog_atmos": True if _track_atmos_marker(tr) else None,
                     "number": idx,
                     "title": tr_title,
                     "artist": tr_artist,
@@ -950,10 +871,6 @@ async def preview_mornye(item: dict[str, Any], kind: str) -> dict[str, Any]:
             _extract_attr(resolved_track_meta, "album_url", default="")
         ) or str(item.get("album_url") or "").strip()
         tr_isrc = str(_extract_attr(resolved_track_meta, "isrc", default="") or probe_isrc).strip()
-        if tr_isrc:
-            probe_isrc = tr_isrc
-        if resolved_track_meta is not None and _has_atmos_marker(resolved_track_meta):
-            atmos_from_tracks = True
         tracks_out.append(
             {
                 "number": 1,
@@ -969,20 +886,16 @@ async def preview_mornye(item: dict[str, Any], kind: str) -> dict[str, Any]:
             }
         )
 
-    probe_item = {
-        **item,
-        "title": title,
-        "artist": artist,
-        "album": album,
-        "isrc": probe_isrc,
-        "url": target_url,
-        "extra_info": _extract_attr(resolved_track_meta, "extra_info", default=item.get("extra_info") or {}),
-        "status": str(
-            _extract_attr(resolved_track_meta, "status", default=item.get("status") or "") or ""
-        ),
-        "sample_tracks": tracks_out[:3],
-    }
-    dolby_atmos = atmos_from_tracks or await _probe_atmos_availability(probe_item, kind)
+    if kind == "track":
+        track = {**tracks_out[0], "album": album}
+        identity = intelligence.describe(item)
+        same_track = _same_atmos_track(item, track)
+        search_marker = same_track and (identity["catalog"] or identity["isrc"]) and _track_atmos_marker(item.get("raw"))
+        resolved_marker = same_track and (
+            intelligence.reference(tr_ext_url, "track") or track["ownership_metadata"].get("isrc")
+        ) and _track_atmos_marker(resolved_track_meta)
+        confirmed = search_marker or resolved_marker or await _probe_atmos_availability(track)
+        tracks_out[0]["catalog_atmos"] = True if confirmed else None
 
     return {
         "title": title,
@@ -990,7 +903,7 @@ async def preview_mornye(item: dict[str, Any], kind: str) -> dict[str, Any]:
         "album": album,
         "artwork_url": artwork_url,
         "tracks": tracks_out,
-        "dolby_atmos": bool(dolby_atmos),
+        "dolby_atmos": any(t.get("catalog_atmos") is True for t in tracks_out),
         "album_edition": edition,
         "complete_tracklist": bool(edition and complete_tracklist and len(source_tracks) == len(resolved_tracks)
                                    and all(_extract_attr(tr, "title", "name", default="") for tr in source_tracks)),

@@ -17,7 +17,7 @@
       rel="stylesheet"
     />
     <link rel="preload" href="/static/note_home.png" as="image" media="(prefers-reduced-motion: no-preference)">
-    <link rel="stylesheet" href="/static/styles.css?v=24" />
+    <link rel="stylesheet" href="/static/styles.css?v=25" />
   </head>
   <body data-screen="home">
     <div id="splashOverlay" class="splash-overlay" aria-hidden="true" inert>
@@ -76,6 +76,12 @@
             <path d="m19.4 15 .1.1a1.7 1.7 0 0 1-2.4 2.4l-.1-.1a1.7 1.7 0 0 0-2.9 1.2v.2a1.7 1.7 0 0 1-3.4 0v-.2a1.7 1.7 0 0 0-2.9-1.2l-.1.1a1.7 1.7 0 1 1-2.4-2.4l.1-.1a1.7 1.7 0 0 0-1.2-2.9H4a1.7 1.7 0 0 1 0-3.4h.2a1.7 1.7 0 0 0 1.2-2.9l-.1-.1a1.7 1.7 0 0 1 2.4-2.4l.1.1a1.7 1.7 0 0 0 2.9-1.2V2a1.7 1.7 0 0 1 3.4 0v.2a1.7 1.7 0 0 0 2.9 1.2l.1-.1a1.7 1.7 0 1 1 2.4 2.4l-.1.1a1.7 1.7 0 0 0 1.2 2.9h.2a1.7 1.7 0 0 1 0 3.4h-.2a1.7 1.7 0 0 0-1.2 2.9Z" />
           </svg>
         </button>
+      </div>
+      <div id="libraryProgress" class="library-progress" data-state="idle" aria-hidden="true">
+        <span class="library-progress-label" role="status">Indicizzazione libreria…</span>
+        <div class="library-progress-track" role="progressbar" aria-label="Indicizzazione libreria">
+          <span></span>
+        </div>
       </div>
     </header>
 
@@ -393,6 +399,6 @@
     </dialog>
 
     <div class="toast" id="toast" role="status" aria-live="polite"></div>
-    <script src="/static/app.js?v=27" defer></script>
+    <script src="/static/app.js?v=28" defer></script>
   </body>
 </html>

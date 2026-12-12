@@ -293,6 +293,7 @@ class LibraryIndex:
         self.stop = threading.Event()
         self.configured_roots = set()
         self.revision = uuid4().hex
+        self.scan_progress = {"state": "idle"}
 
     def initialize(self):
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -370,28 +371,41 @@ class LibraryIndex:
         return True
 
     def reconcile(self, paths=None):
+        started = time.monotonic()
+        if paths is None:
+            self.scan_progress = {"state": "enumerating", "processed": 0, "started": started}
+        try:
+            self._reconcile(paths, started)
+        except (OSError, sqlite3.Error):
+            self.scan_progress = {"state": "error"}
+            raise
+
+    def _reconcile(self, paths, started):
         self.initialize()
         roots = self.roots()
-        started = time.monotonic()
         self.configured_roots = set(map(str, roots))
         with closing(self.connect(write=True)) as db:
             if paths is not None:
                 for path in paths:
                     path = Path(path).absolute()
-                    root = next((r for r in roots if path.is_relative_to(r) and path.resolve() == path), None)
-                    if root and not any(p.startswith(".") or p in SKIP for p in path.relative_to(root).parts):
-                        try:
+                    try:
+                        root = next((r for r in roots if path.is_relative_to(r) and path.resolve() == path), None)
+                        if root and not any(p.startswith(".") or p in SKIP for p in path.relative_to(root).parts):
                             with db:
                                 self.update_file(db, root, path)
-                        except OSError:
-                            continue
+                    except OSError:
+                        continue
                 self.revision = uuid4().hex
                 return
             seen_roots = set()
+            processed = 0
+            ready = bool(roots)
             for root in roots:
                 if self.stop.is_set():
                     break
-                self.scan_root(db, root, seen_roots)
+                count, root_ready = self.scan_root(db, root, seen_roots, processed, len(roots) == 1)
+                processed += count
+                ready = ready and root_ready
                 seen_roots.add(root)
             if not self.stop.is_set():
                 counts = db.execute(
@@ -403,8 +417,19 @@ class LibraryIndex:
                 logger.info("Library index: files=%d tagged_titles=%d tagged_artists=%d isrc=%d duration=%d "
                             "read_errors=%d elapsed=%.1fs", *[n or 0 for n in counts], time.monotonic() - started)
                 self.revision = uuid4().hex
+                self.scan_progress = {"state": "idle" if ready else "error"}
 
-    def scan_root(self, db, root, seen_roots):
+    def progress_status(self):
+        progress = self.scan_progress
+        if progress["state"] in {"enumerating", "indexing"} and time.monotonic() - progress["started"] >= 2:
+            return {key: value for key, value in progress.items() if key != "started"}
+        return {"state": "error" if progress["state"] == "error" else "idle"}
+
+    def scan_root(self, db, root, seen_roots, processed, single_root):
+        started = self.scan_progress["started"]
+        self.scan_progress = {"state": "enumerating", "processed": processed, "started": started}
+        db.execute("CREATE TEMP TABLE IF NOT EXISTS scan_queue (path TEXT PRIMARY KEY)")
+        db.execute("DELETE FROM scan_queue")
         db.execute("CREATE TEMP TABLE IF NOT EXISTS seen (path TEXT PRIMARY KEY)")
         db.execute("DELETE FROM seen")
         db.commit()
@@ -415,7 +440,7 @@ class LibraryIndex:
             with db:
                 db.execute("UPDATE scan_state SET ready=0 WHERE root=?", (str(root),))
             logger.warning("Library index: root unavailable: %s", root)
-            return
+            return 0, False
         fingerprint = (root_stat.st_dev, root_stat.st_ino)
         db.execute("INSERT OR IGNORE INTO scan_state VALUES (?,2,unixepoch(),?,?)", (str(root), *fingerprint))
         if previous is not None and tuple(previous) != fingerprint:
@@ -428,32 +453,40 @@ class LibraryIndex:
             nonlocal directory_errors
             directory_errors += 1
 
+        # Spool paths in SQLite during the only filesystem walk. Their exact
+        # count is known before metadata processing begins.
         count = 0
         for directory, subdirs, names in os.walk(root, onerror=on_error, followlinks=False):
             if self.stop.is_set():
                 db.rollback()
-                return
+                return 0, False
             subdirs[:] = [d for d in subdirs if not d.startswith(".") and d not in SKIP
                           and Path(directory, d) not in seen_roots]
-            for name in names:
-                if self.stop.is_set():
-                    db.rollback()
-                    return
-                path = Path(directory, name)
-                if name.startswith(".") or path.suffix.lower() not in EXTENSIONS:
-                    continue
-                try:
-                    if self.update_file(db, root, path):
-                        db.execute("INSERT OR IGNORE INTO seen VALUES (?)", (str(path),))
-                except FileNotFoundError:
-                    # An external rename or delete can race enumeration.
-                    pass
-                except OSError:
-                    file_errors += 1
-                    db.execute("UPDATE files SET status='retry' WHERE path=?", (str(path),))
-                count += 1
-                if count % 64 == 0:
-                    db.commit()
+            batch = [(str(Path(directory, name)),) for name in names
+                     if not name.startswith(".") and Path(name).suffix.lower() in EXTENSIONS]
+            db.executemany("INSERT INTO scan_queue VALUES (?)", batch)
+            count += len(batch)
+        db.commit()
+
+        progress = {"state": "indexing", "started": started, "total": count if single_root else None}
+        self.scan_progress = {**progress, "processed": processed}
+        paths = db.execute("SELECT path FROM scan_queue")
+        for number, (path,) in enumerate(paths, 1):
+            if self.stop.is_set():
+                db.rollback()
+                return number - 1, False
+            try:
+                if self.update_file(db, root, Path(path)):
+                    db.execute("INSERT INTO seen VALUES (?)", (path,))
+            except FileNotFoundError:
+                # An external rename or delete can race enumeration.
+                pass
+            except OSError:
+                file_errors += 1
+                db.execute("UPDATE files SET status='retry' WHERE path=?", (path,))
+            if number % 64 == 0:
+                db.commit()
+            self.scan_progress = {**progress, "processed": processed + number}
         with db:
             try:
                 current = root.stat()
@@ -477,6 +510,7 @@ class LibraryIndex:
         logger.info("Library index: root=%s state=%s candidates=%d directory_errors=%d file_errors=%d",
                     root, {0: "unavailable", 1: "ready", 3: "partial"}[state], count,
                     directory_errors, file_errors)
+        return count, ready
 
     def summary(self):
         try:

@@ -3228,12 +3228,15 @@ body:has(#settingsDialog[open], #cloudflare-modal[open]) #confirmDialog .shimmer
   flex: none;
 }
 
-.ownership-mark img {
-  width: 26px;
-  height: auto;
-  padding: 2px 3px;
-  border-radius: 4px;
-  background: rgba(0, 0, 0, 0.78);
+/* Crop the existing Dolby artwork to its Double-D symbol. */
+.ownership-dolby {
+  width: 16px;
+  height: 11px;
+  flex: none;
+  background: rgb(255 255 255 / 90%);
+  filter: drop-shadow(0 1px 1px #0006);
+  -webkit-mask: url("/static/dolby_logo.png?v=2") -8.4px -9.65px / 112px auto no-repeat;
+  mask: url("/static/dolby_logo.png?v=2") -8.4px -9.65px / 112px auto no-repeat;
 }
 
 .card-ownership > .ownership-mark {
@@ -3251,3 +3254,67 @@ body:has(#settingsDialog[open], #cloudflare-modal[open]) #confirmDialog .shimmer
 }
 
 .inline-ownership:empty { display: none; }
+
+
+.library-progress {
+  position: absolute;
+  z-index: 1;
+  inset-inline: var(--side);
+  inset-block-start: calc(100% - 5px);
+  display: grid;
+  gap: 3px;
+  pointer-events: none;
+  opacity: 1;
+  filter: blur(0);
+  transition: opacity .24s ease, filter .24s ease, visibility 0s;
+}
+
+.library-progress[data-state="idle"] {
+  opacity: 0;
+  filter: blur(5px);
+  visibility: hidden;
+  transition-delay: 0s, 0s, .24s;
+}
+
+.library-progress-label {
+  justify-self: end;
+  font-size: 10px;
+  color: var(--ink);
+  text-shadow: 0 0 5px var(--surface-subtle);
+  font-variant-numeric: tabular-nums;
+}
+
+.library-progress-track {
+  height: 2px;
+  border-radius: 999px;
+  background: rgb(235 30 88 / 16%);
+  overflow: hidden;
+  box-shadow: 0 0 7px rgb(240 32 91 / 22%);
+}
+
+.library-progress-track span {
+  display: block;
+  width: var(--library-progress, 0%);
+  height: 100%;
+  border-radius: inherit;
+  background: linear-gradient(90deg, #c90d47, #ff4d7d);
+  transition: width .45s ease;
+}
+
+.library-progress-track:not([aria-valuenow]) span {
+  width: 32%;
+  animation: library-progress-sweep 1.65s ease-in-out infinite;
+}
+
+.library-progress[data-state="error"] .library-progress-track { display: none; }
+.library-progress[data-state="idle"] .library-progress-track span { animation: none; }
+
+@keyframes library-progress-sweep {
+  from { transform: translateX(-100%); }
+  to { transform: translateX(320%); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .library-progress, .library-progress-track span { transition: none; }
+  .library-progress-track:not([aria-valuenow]) span { animation: none; }
+}

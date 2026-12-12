@@ -38,6 +38,7 @@ const miniClose = document.querySelector("#miniClose");
 let confirmCandidate = null;
 let confirmSheetTracks = null;
 let confirmSheetItem = null;
+let confirmPanelGeneration = 0;
 let confirmTrackNumbers = [];
 let confirmIsInteractiveAlbum = false;
 let confirmDolbyAtmos = false;
@@ -385,6 +386,27 @@ function applyAccessState(status) {
   renderPrepareState(status);
 }
 
+function renderLibraryProgress(scan) {
+  const panel = document.querySelector("#libraryProgress");
+  const state = scan?.state || "idle";
+  panel.dataset.state = state;
+  panel.setAttribute("aria-hidden", String(state === "idle"));
+  const progress = panel.querySelector('[role="progressbar"]');
+  const label = panel.querySelector(".library-progress-label");
+  if (state === "idle") return;
+  if (state === "error") {
+    label.textContent = "Indice libreria da verificare";
+    return;
+  }
+  const knownTotal = Number.isFinite(scan.total) && scan.total > 0;
+  const percent = knownTotal ? Math.min(100, Math.floor(100 * scan.processed / scan.total)) : null;
+  if (knownTotal) progress.setAttribute("aria-valuenow", String(percent));
+  else progress.removeAttribute("aria-valuenow");
+  progress.style.setProperty("--library-progress", (percent ?? 0) + "%");
+  const count = scan.processed > 0 ? ` · ${scan.processed.toLocaleString("it-IT")} file elaborati` : "";
+  label.textContent = "Indicizzazione libreria…" + (knownTotal ? ` ${percent}%` : "") + count;
+}
+
 /** Reflect the persisted lucidadl browser-session state in the header and banner. */
 async function loadAccessStatus() {
   if (navigator.onLine === false) {
@@ -402,6 +424,7 @@ async function loadAccessStatus() {
     const status = await request("/api/session-status");
     applyAccessState(status);
     if (status.library_revision) libraryRevision = status.library_revision;
+    renderLibraryProgress(status.library_scan);
     void refreshVisibleOwnership();
   } catch {
     applyAccessState({
@@ -776,7 +799,7 @@ function isOwned(item) {
 function ownershipMark(item) {
   if (!isOwned(item)) return "";
   const atmos = item.ownership?.formats?.includes("atmos");
-  return `<span class="ownership-mark" role="img" aria-label="${atmos ? "Già presente in Dolby Atmos" : "Già presente"}"><span class="ownership-check" aria-hidden="true">✓</span>${atmos ? '<img src="/static/dolby_logo.png?v=2" alt="">' : ""}</span>`;
+  return `<span class="ownership-mark" role="img" aria-label="${atmos ? "Già presente in Dolby Atmos" : "Già presente"}"><span class="ownership-check" aria-hidden="true">✓</span>${atmos ? '<span class="ownership-dolby" aria-hidden="true"></span>' : ""}</span>`;
 }
 
 function storeOwnershipAction(item, card) {
@@ -1309,8 +1332,12 @@ async function quickDownloadItem(item, triggerButton) {
     triggerButton.textContent = "…";
   }
 
+  const originScreen = screen;
+  const panelGeneration = confirmPanelGeneration;
   try {
     const preview = await request(`/api/candidates/${item.id}/preview`, { method: "POST" });
+    if (screen !== originScreen || confirmPanelGeneration !== panelGeneration || confirmDialog.open
+        || (triggerButton && !triggerButton.isConnected)) return;
     if (isOwned(preview) || preview.dolby_atmos) {
       await openStoreAlbumModal(item, triggerButton, preview);
       return;
@@ -1439,15 +1466,11 @@ function renderConfirmSheet({
   tracks = null,
   selectedNumbers = null,
   allAlreadyOwned = false,
-  dolbyAtmos = null,
   errorMessage = "",
 }) {
-  confirmDolbyAtmos = Boolean(dolbyAtmos);
   confirmPendingFormat = null;
   confirmDialog.dataset.allOwned = allAlreadyOwned ? "true" : "false";
   confirmSheetTracks = tracks;
-  const mornye = currentSettings.service === "proxi-mornye";
-  const dual = mornye && confirmDolbyAtmos;
   const heroArt = artworkUrl
     ? `<img class="sheet-cover" src="/api/artwork?url=${encodeURIComponent(artworkUrl)}" alt="${escapeHtml(title)}">`
     : '<div class="sheet-cover sheet-cover-fallback" aria-hidden="true">♫</div>';
@@ -1535,9 +1558,7 @@ function renderConfirmSheet({
     meta, tracks && "Lossless",
   ].filter(Boolean).join("  ·  ");
   confirmDialog.querySelector("#confirmOwnership").innerHTML = ownershipMark({ ownership });
-  confirmDialog.dataset.dolbyAtmos = String(dual);
-  const atmosButton = confirmDialog.querySelector('[data-choose-format="atmos"]');
-  atmosButton.setAttribute("aria-hidden", String(!dual));
+  setConfirmAtmos(false);
   const list = confirmDialog.querySelector("#confirmTracks");
   const finishShimmer = fadeSkeletons(list);
   list.innerHTML = tracksBody;
@@ -1551,12 +1572,12 @@ function renderConfirmSheet({
   }
   if (tracks) {
     syncModalTrackSelection(allAlreadyOwned);
-    if (updating && mornye && confirmDolbyAtmos) refreshMenuSuspension("atmos");
   }
 }
 
 async function openStoreAlbumModal(item, origin, loadedPreview = null) {
   if (!item) return;
+  confirmPanelGeneration++;
   albumPreviewRequest?.abort();
   const controller = new AbortController();
   albumPreviewRequest = controller;
@@ -1604,7 +1625,6 @@ async function openStoreAlbumModal(item, origin, loadedPreview = null) {
       artworkUrl: artUrl,
       tracks: preview.tracks,
       allAlreadyOwned: Boolean(preview.already_downloaded),
-      dolbyAtmos: preview.dolby_atmos,
     });
     syncPlayButtonsUI();
     void refreshVisibleOwnership();
@@ -1622,12 +1642,29 @@ async function openStoreAlbumModal(item, origin, loadedPreview = null) {
   }
 }
 
+function setConfirmAtmos(available) {
+  const changed = confirmDolbyAtmos !== available;
+  confirmDolbyAtmos = available;
+  confirmDialog.dataset.dolbyAtmos = String(available);
+  confirmDialog.querySelector('[data-choose-format="atmos"]').setAttribute("aria-hidden", String(!available));
+  if (!available && confirmPendingFormat === "atmos") closeFormatPickerOverlay();
+  if (changed && available && confirmDialog.open) void refreshMenuSuspension("atmos");
+}
+
+function selectionSupportsAtmos(tracks, numbers) {
+  return numbers.length > 0 && numbers.every(number =>
+    tracks?.some(track => track.number === number && track.availability?.atmos === true)
+  );
+}
+
 function syncModalTrackSelection(allAlreadyOwned = false) {
   const container = document.querySelector("#confirmTracks");
   if (!container) return;
   const choices = [...container.querySelectorAll(".track-choice:not(:disabled)")];
   const selected = choices.filter((c) => c.checked);
   confirmTrackNumbers = selected.map((c) => Number(c.value));
+  setConfirmAtmos(currentSettings.service === "proxi-mornye" &&
+    selectionSupportsAtmos(confirmSheetTracks, confirmTrackNumbers));
   const count = container.querySelector(".modal-selection-count");
   container.querySelector("#sheetToggleSelectAll").disabled = selected.length === choices.length;
   container.querySelector("#sheetClearSelection").disabled = !selected.length;
@@ -1967,6 +2004,7 @@ function openConfirmation(row) {
     previewCandidate(row);
     return;
   }
+  confirmPanelGeneration++;
   confirmIsInteractiveAlbum = true;
   confirmCandidate = row.dataset.candidate;
   const preview = JSON.parse(panel.dataset.preview);
@@ -1987,7 +2025,6 @@ function openConfirmation(row) {
     ownership: preview.ownership,
     selectedNumbers: confirmTrackNumbers,
     allAlreadyOwned: Boolean(preview.already_downloaded),
-    dolbyAtmos: preview.dolby_atmos,
   });
   openConfirmModal();
   syncPlayButtonsUI();
@@ -2128,7 +2165,8 @@ function closeFormatPickerOverlay() {
 
 /** Submit the user's explicit confirmation and start polling the new download. */
 async function startDownload(audioFormat = "flac") {
-  if (!confirmCandidate || downloadSubmitting || menuSuspensions.get(audioFormat)?.blocked) return;
+  if (!confirmCandidate || downloadSubmitting || menuSuspensions.get(audioFormat)?.blocked
+      || (audioFormat === "atmos" && !confirmDolbyAtmos)) return;
   if (!confirmTrackNumbers.length) {
     showToast("Seleziona almeno una traccia.");
     return;

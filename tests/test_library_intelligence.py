@@ -63,6 +63,100 @@ class LibraryIntelligenceTests(unittest.TestCase):
         self.assertNotEqual(self.match(title="Don't Go", artist="Artist", musicbrainz_release_id=release,
                                        disc_number=1, track_number=1)["status"], "present")
 
+    def test_sparse_catalog_metadata_and_collaborations(self):
+        self.put("a.flac", "one", title="Don’t Go (feat. Guest)", artist="Artist", album="An Album",
+                 duration_seconds=180, format="flac")
+        self.put("b.m4a", "two", title="Bright-Day", artist="Artist, Guest", album="Another Album",
+                 duration_seconds=190, format="other")
+        self.index.reconcile()
+        query = {"title": "Don't Go", "artist": "Artist", "album": "an album"}
+        self.assertEqual(self.match(**query)["reason"], "album_metadata")
+        self.assertNotEqual(self.match(**{**query, "album": "Other Album"})["status"], "present")
+        self.assertNotEqual(self.match(**{**query, "artist": "Another Artist"})["status"], "present")
+        self.assertNotEqual(self.match(**{**query, "duration_seconds": 200})["status"], "present")
+        self.assertEqual(self.match(title="Bright Day", artist="Artist & Guest", album="Another Album")["status"],
+                         "present")
+
+    def test_mornye_explicit_advisory_with_sparse_metadata(self):
+        self.put("track.flac", "one", title="Some Song", artist="Artist", album="An Album", format="flac")
+        self.index.reconcile()
+        query = {"title": "Some Song", "artist": "Artist", "album": "An Album", "is_explicit": True}
+        self.assertEqual(self.match(**query)["reason"], "album_metadata")
+        self.put("track.flac", "two", title="Some Song (Clean)", artist="Artist", album="An Album", format="flac")
+        self.index.reconcile()
+        self.assertNotEqual(self.match(**query)["status"], "present")
+
+    def test_sparse_metadata_rejects_versions_and_ambiguous_recordings(self):
+        self.put("a.flac", "one", title="Some Song (feat. Guest) [Live]", artist="Artist", album="Record",
+                 duration_seconds=180, format="flac")
+        self.index.reconcile()
+        query = {"title": "Some Song", "artist": "Artist", "album": "Record"}
+        self.assertNotEqual(self.match(**query)["status"], "present")
+        self.assertEqual(self.match(**{**query, "title": "Some Song [Live]"})["status"], "present")
+        self.put("b.flac", "two", **query, duration_seconds=180, format="flac")
+        self.put("c.flac", "three", **query, duration_seconds=240, format="flac")
+        self.index.reconcile()
+        self.assertEqual(self.match(**query)["status"], "uncertain")
+
+    def test_partial_root_keeps_verified_files_and_changes_revision(self):
+        query = {"title": "Some Song", "artist": "Artist", "album": "Album"}
+        self.put("a.flac", "one", **query, format="flac")
+        inaccessible = self.root / "subdirectory"
+        inaccessible.mkdir()
+        (inaccessible / "b.flac").write_text("two")
+        self.items["two"] = ({"title": "Another Song", "artist": "Artist", "album": "Album"}, "ok")
+        self.index.reconcile()
+        revision = self.index.revision
+
+        def partial_walk(root, onerror, followlinks):
+            yield str(root), ["subdirectory"], ["a.flac"]
+            onerror(PermissionError("subdirectory"))
+
+        with patch.object(lib.os, "walk", partial_walk):
+            self.index.reconcile()
+        self.assertNotEqual(revision, self.index.revision)
+        self.assertEqual(self.match(**query)["status"], "present")
+        self.assertEqual(self.match(**{**query, "title": "Another Song"})["status"], "uncertain")
+
+    def test_progress_uses_one_walk_and_actual_files(self):
+        for number in range(130):
+            self.put(f"{number}.flac", str(number), title=f"Track {number}", artist="Artist")
+        snapshots = []
+        reader = self.index.reader
+
+        def read(path):
+            snapshots.append(self.index.scan_progress.copy())
+            return reader(path)
+
+        self.index.reader = read
+        walk = lib.os.walk
+
+        def enumerate_files(*args, **kwargs):
+            self.assertEqual(self.index.scan_progress["state"], "enumerating")
+            self.assertNotIn("total", self.index.scan_progress)
+            return walk(*args, **kwargs)
+
+        with patch.object(lib.os, "walk", side_effect=enumerate_files) as walked:
+            self.index.reconcile()
+            self.assertEqual(walked.call_count, 1)
+        self.assertEqual(len(snapshots), 130)
+        self.assertEqual({state["total"] for state in snapshots}, {130})
+        self.assertEqual({state["processed"] for state in snapshots}, set(range(130)))
+        self.assertEqual(self.index.progress_status(), {"state": "idle"})
+
+    def test_restart_reuses_tags_and_requests_do_not_walk(self):
+        self.put("track.flac", "one", title="Some Song", artist="Artist", album="Record")
+        self.index.reconcile()
+        query = {"title": "Some Song", "artist": "Artist", "album": "Record"}
+        restarted = lib.LibraryIndex(self.index.path, self.index.roots, self.index.path_hints, self.index.reader)
+        with patch.object(lib.os, "walk", side_effect=AssertionError("interactive scan")):
+            self.assertEqual(restarted.match_many([(query, "track")])[0]["status"], "present")
+            self.assertEqual(restarted.summary()["scanned_files"], 1)
+            self.assertEqual(restarted.progress_status(), {"state": "idle"})
+        restarted.reconcile()
+        self.assertEqual(self.reads, ["one"])
+        self.assertEqual(restarted.match_many([(query, "track")])[0]["status"], "present")
+
     def test_incremental_rename_removal_and_unavailable_root(self):
         path = self.put("old.flac", "one", title="Some Song", artist="Artist",
                         duration_seconds=123, format="flac")
@@ -77,6 +171,7 @@ class LibraryIntelligenceTests(unittest.TestCase):
         self.root.rename(off)
         self.index.reconcile()
         self.assertEqual(self.match(**query)["status"], "uncertain")
+        self.assertEqual(self.index.progress_status(), {"state": "error"})
         self.assertEqual(self.index.summary()["scanned_files"], 1)
         off.rename(self.root)
         (self.root / "new.flac").unlink()

@@ -1601,6 +1601,7 @@ async def _build_session_status() -> dict[str, Any]:
         "message": _access_state["message"],
         "lucidadl_home": str(lucidadl_home),
         "library_revision": _library_index.revision,
+        "library_scan": _library_index.progress_status(),
     }
 
 
@@ -1865,7 +1866,7 @@ def _register_candidate(
         **_public_ownership(match),
         "identity": _public_identity(item_copy, kind),
         "service": service,
-        "availability": {"flac": None, "atmos": True if item_copy.get("dolby_atmos") else None},
+        "availability": {"flac": None, "atmos": None},
     }
 
 
@@ -2689,7 +2690,7 @@ def _preview_track_identity(track):
             "disc_number": intelligence.positive(fields.get("disc_number") or fields.get("discNumber")),
             "track_number": intelligence.positive(fields.get("track_number") or fields.get("trackNumber")),
             "explicit": fields.get("explicit"),
-            "availability": {"flac": None, "atmos": track.get("ownership_atmos")}}
+            "availability": {"flac": None, "atmos": track.get("catalog_atmos")}}
 
 
 async def _preview_with_ownership(candidate_id: str, candidate: dict[str, Any]) -> dict[str, Any]:
@@ -2737,7 +2738,7 @@ async def _load_candidate_preview(candidate_id: str) -> dict[str, Any]:
     if not candidate:
         raise HTTPException(status_code=404, detail="Risultato scaduto. Ripeti la ricerca.")
     if (
-        candidate["kind"] == "album" and candidate.get("preview")
+        candidate.get("preview")
         and time.monotonic() - candidate.get("preview_loaded_at", -60) < 60
     ):
         return await _preview_with_ownership(candidate_id, candidate)
@@ -2796,7 +2797,7 @@ async def _load_candidate_preview(candidate_id: str) -> dict[str, Any]:
             "album": preview_album,
             "artwork_url": artwork_url,
             "dolby_atmos": bool(mornye_preview.get("dolby_atmos", False)),
-            "availability": {"flac": None, "atmos": bool(mornye_preview.get("dolby_atmos", False))},
+            "availability": {"flac": None, "atmos": True if mornye_preview.get("dolby_atmos") else None},
         }
         candidate["album_edition"] = mornye_preview.get("album_edition")
         candidate["complete_tracklist"] = mornye_preview.get("complete_tracklist", False)
@@ -3082,6 +3083,11 @@ async def confirm_download(
 
     if candidate["service"] == "proxi-mornye" and mornye_service.suspended_sources(audio_format)["blocked"]:
         raise HTTPException(409, "Tutte le sorgenti per questo formato sono temporaneamente sospese.")
+    if audio_format == "atmos" and (
+        candidate["service"] != "proxi-mornye" or
+        not all(track.get("availability", {}).get("atmos") is True for track in selected_tracks)
+    ):
+        raise HTTPException(409, "Dolby Atmos non confermato per tutte le tracce selezionate.")
     job_id = uuid.uuid4().hex
     job = {
         "id": job_id,
