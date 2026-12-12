@@ -1078,12 +1078,21 @@ class JobReporter:
         """Update the current provider status for a track."""
         if key in self.job["tracks"]:
             track = self.job["tracks"][key]
-            track["status"] = message
             phase = {
                 "Download in corso...": "downloading",
                 "Trasferimento completato": "transferred",
                 "Finalizzazione e validazione": "finalizing",
             }.get(message)
+            # Broadcaster snapshots can repeat a transfer after it has moved on.
+            previous_phase = track["phase"]
+            if phase == "downloading" and previous_phase in {"transferred", "finalizing", "complete", "error"}:
+                return
+            if phase == "transferred" and previous_phase in {"finalizing", "complete", "error"}:
+                track["transferred"] = True
+                return
+            track["status"] = message
+            if phase == "downloading" and previous_phase != phase:
+                track["progress"] = None
             if phase:
                 track["phase"] = phase
             if phase in {"downloading", "transferred"}:

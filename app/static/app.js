@@ -2312,7 +2312,7 @@ async function actOnJob(button) {
 }
 
 function currentJobTrack(job, previous) {
-  const ids = (job.track_numbers || Object.keys(job.tracks || {})).map(String);
+  const ids = [...new Set((job.track_numbers || Object.keys(job.tracks || {})).map(String))];
   const c = job.tracks || {};
   const transferred = ids.filter(id => ["transferred", "complete"].includes(c[id]?.phase)
     || (c[id]?.phase !== "queued" && c[id]?.transferred));
@@ -2330,7 +2330,6 @@ function currentJobTrack(job, previous) {
   return {
     key: key || "",
     title: track?.title || track?.label?.replace(/^\d+\.\s+/, "") || (job.kind !== "album" ? job.title : phase),
-    position: key ? ids.indexOf(key) + 1 : null,
     total: ids.length,
     album: job.kind === "album" || ids.length > 1,
     transferred: transferred.length,
@@ -2352,11 +2351,13 @@ function renderActiveTrack(row, frame) {
       outgoing.setAttribute("aria-hidden", "true");
       layer.after(outgoing);
       outgoing.animate([
-        { opacity: 1, filter: "blur(0px)" }, { opacity: 0, filter: "blur(7px)" },
-      ], { duration: 330, easing: "ease-in-out", fill: "forwards" }).onfinish = () => outgoing.remove();
+        { opacity: 1, transform: "translateY(0) scale(1)", filter: "blur(0px)" },
+        { opacity: 0, transform: "translateY(-65%) scale(.91)", filter: "blur(7px)" },
+      ], { duration: 430, easing: "cubic-bezier(.22,.74,.24,1)", fill: "forwards" }).onfinish = () => outgoing.remove();
       layer.animate([
-        { opacity: 0, filter: "blur(7px)" }, { opacity: 1, filter: "blur(0px)" },
-      ], { duration: 370, easing: "ease-out" });
+        { opacity: 0, transform: "translateY(65%) scale(.91)", filter: "blur(7px)" },
+        { opacity: 1, transform: "translateY(0) scale(1)", filter: "blur(0px)" },
+      ], { duration: 460, easing: "cubic-bezier(.22,.74,.24,1)" });
     }
   }
   layer.dataset.track = frame.key;
@@ -2368,14 +2369,12 @@ function renderActiveTrack(row, frame) {
   meter.classList.toggle("indeterminate", frame.transferring && frame.percent === null);
   if (frame.percent === null) meter.removeAttribute("aria-valuenow");
   else meter.setAttribute("aria-valuenow", frame.percent);
-  meter.querySelector("span").style.width = frame.percent === null
-    ? (frame.transferring ? "" : "0%") : `${frame.percent}%`;
+  meter.querySelector("span").style.transform = frame.transferring && frame.percent === null
+    ? "" : `scaleX(${(frame.percent ?? 0) / 100})`;
   const detail = layer.querySelector(".job-playing-detail");
   detail.textContent = frame.percent === null ? "" : `${frame.percent}%`;
-  layer.querySelector(".job-playing-counter").textContent = frame.album
-    ? `${frame.position ?? "–"}/${frame.total}` : "";
-  layer.querySelector(".job-playing-transferred").textContent = frame.album
-    ? `${frame.transferred} trasferite` : "";
+  row.querySelector(".job-playing-counter").textContent = frame.album
+    ? `${frame.transferred}/${frame.total}` : "";
 }
 
 function renderActiveJob(row, job) {
@@ -2387,7 +2386,7 @@ function renderActiveJob(row, job) {
         ${album ? `<strong>${escapeHtml(job.title)}</strong>` : ""}
         <span>${escapeHtml(job.artist)}</span>
       </div>
-      <div class="job-active-card">
+      <div class="job-active-card${album ? " has-track-counter" : ""}">
         <div class="job-active-art">${artworkMarkup(row.dataset.artwork, job.title)}</div>
         <div class="job-active-motion">
           <div class="job-playing-track" aria-live="off">
@@ -2396,9 +2395,9 @@ function renderActiveJob(row, job) {
               <div class="download-meter" role="progressbar" aria-label="Trasferimento traccia"><span></span></div>
               <div class="job-playing-meta"><span class="job-playing-phase"></span><span class="job-playing-detail"></span></div>
             </div>
-            <div class="job-playing-position"><span class="job-playing-counter"></span><span class="job-playing-transferred"></span></div>
           </div>
         </div>
+        ${album ? '<span class="job-playing-counter" aria-label="Trasferimenti completati"></span>' : '<span class="job-playing-counter" hidden></span>'}
       </div>
       <p class="job-warning" hidden>Verifica temporaneamente sospesa. <span data-job-pause></span></p>
       <p class="job-verification" hidden></p>
