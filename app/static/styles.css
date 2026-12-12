@@ -2762,7 +2762,7 @@ button:not(.artist-card):enabled:active, .dock a:active { scale: .96; transition
   box-shadow: inset 0 1px 2px #fffd,inset 0 0 0 1px #fff6,inset 0 -3px 12px #fff2,0 6px 18px #12031316;
 }
 #acceptDownload {
-  background: linear-gradient(152deg,color-mix(in srgb,var(--sheet-glass) 91%,var(--tint)),var(--sheet-glass));
+  background: linear-gradient(152deg,color-mix(in srgb,var(--sheet-glass) 84%,var(--tint)),var(--sheet-glass));
   color: white;
   box-shadow: var(--sheet-rim);
 }
@@ -2778,7 +2778,9 @@ button:not(.artist-card):enabled:active, .dock a:active { scale: .96; transition
   max-width: 100%;
   object-fit: contain;
   margin: 6px auto 8px;
-  filter: drop-shadow(0 0 0 white) drop-shadow(0 0 0 white) drop-shadow(0 0 0 white);
+  /* Reinforce the PNG alpha without adding a halo. */
+  filter: drop-shadow(0 0 0 white) drop-shadow(0 0 0 white)
+    drop-shadow(0 0 0 white) drop-shadow(0 0 0 white);
 }
 .sheet-cta-row button:disabled { opacity: .53; cursor: default; }
 [data-dolby-atmos=true] .sheet-cta-row {
@@ -2942,7 +2944,8 @@ button:not(.artist-card):enabled:active, .dock a:active { scale: .96; transition
 .artist-dots { margin-top: -1px; }
 .artist-reflection { height: 26px; }
 .sheet-cta-row button[data-choose-format=atmos] {
-  background: linear-gradient(155deg,var(--wash),var(--sheet-bg));
+  background: linear-gradient(155deg,color-mix(in srgb,var(--wash) 55%,var(--sheet-bg)),
+    color-mix(in srgb,var(--sheet-bg) 92%,transparent));
   box-shadow: var(--sheet-rim);
 }
 .sheet-tracks .downloaded-badge { border-color: var(--sheet-line); margin-left: 4px; }
@@ -3106,13 +3109,21 @@ body:not([data-screen=home]) .ambient-bg { visibility: hidden; }
 .sheet-artist { font-weight: 550; margin-top: 5px; }
 .album-formats { display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: 0 4px; min-height: 40px; margin: 0 auto 6px; }
 .album-formats .sheet-meta { margin: 0; line-height: 1.5; }
-.sheet-cta-row [data-choose-format=atmos] { gap: 5px; }
-.sheet-cta-row [data-choose-format=atmos] svg { width: min(22px,16%); flex: none; }
+.sheet-cta-row [data-choose-format=atmos] svg {
+  position: absolute;
+  inset-inline-start: min(14px,8%);
+  top: 50%;
+  width: min(22px,16%);
+  transform: translateY(-50%);
+}
 .sheet-cta-row .sheet-dolby-logo {
-  width: min(115px,68%);
+  width: clamp(0px,calc(100% - 58px),115px);
   height: auto;
   margin: 0;
   flex: none;
+  /* Center the visible mark within its asymmetrically padded image. */
+  transform: translate(-3.3%,5.7%);
+  opacity: .9;
 }
 .sheet-cta-row button[aria-busy=true]::after { position: absolute; right: 7px; }
 .sheet-cta-row button { position: relative; min-height: 52px; }
