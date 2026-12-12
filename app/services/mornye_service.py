@@ -14,7 +14,7 @@ import re
 import shutil
 import tempfile
 from datetime import datetime, timezone
-from time import perf_counter
+from time import perf_counter, time
 from pathlib import Path
 from typing import Any
 
@@ -1154,13 +1154,20 @@ async def _relay_mornye_progress(
     except Exception:
         return
 
+    started = time()
     broadcaster = DownloadBroadcaster()
     queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
     await broadcaster.subscribe(queue)
-    track_keys_by_title = {
-        str(tr.get("title") or "").casefold(): str(tr["number"])
-        for tr in selected_tracks
-    }
+    tracks_by_title: dict[str, list[dict[str, Any]]] = {}
+    tracks_by_spotify: dict[str, list[dict[str, Any]]] = {}
+    for track in selected_tracks:
+        title = intelligence.normalized(track.get("title"))
+        tracks_by_title.setdefault(title, []).append(track)
+        url_ref = intelligence.reference(track.get("url"), "track")
+        refs = set(track.get("references") or []) | {url_ref}
+        for ref in refs:
+            if ref.startswith("spotify:track:"):
+                tracks_by_spotify.setdefault(ref.rsplit(":", 1)[-1], []).append(track)
     try:
         while not stop_event.is_set():
             try:
@@ -1168,10 +1175,16 @@ async def _relay_mornye_progress(
             except asyncio.TimeoutError:
                 continue
             for entry in stats.get("downloads") or []:
-                name = str(entry.get("track_name") or "").casefold()
-                key = track_keys_by_title.get(name)
-                if not key:
+                spotify_id = str(entry.get("spotify_id") or "").rsplit(":", 1)[-1]
+                matches = tracks_by_spotify.get(spotify_id) or tracks_by_title.get(
+                    intelligence.normalized(entry.get("track_name")), []
+                )
+                if len(matches) != 1:
+                    artist = intelligence.normalized(entry.get("artist_name"))
+                    matches = [tr for tr in matches if artist and artist == intelligence.normalized(tr.get("artist"))]
+                if len(matches) != 1:
                     continue
+                key = str(matches[0]["number"])
                 status_val = str(entry.get("status") or "").lower()
                 progress_mb = float(entry.get("progress") or 0.0)
                 total_mb = float(entry.get("total_size") or 0.0)
@@ -1180,6 +1193,9 @@ async def _relay_mornye_progress(
                     if total_mb > 0:
                         reporter.progress(key, progress_mb, total_mb)
                 elif status_val == "completed":
+                    ended = entry.get("end_time")
+                    if isinstance(ended, (int, float)) and ended < started:
+                        continue
                     reporter.progress(key, 100, 100)
                     reporter.status(key, "Trasferimento completato")
     finally:

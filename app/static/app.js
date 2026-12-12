@@ -1657,6 +1657,38 @@ function selectionSupportsAtmos(tracks, numbers) {
   );
 }
 
+const checkedAtmosTracks = new WeakMap();
+let pendingAtmosCheck = null;
+
+async function refineSelectedAtmos() {
+  const panel = confirmSheetItem;
+  const tracks = confirmSheetTracks;
+  if (!confirmDialog.open || panel?.kind !== "album" || currentSettings.service !== "proxi-mornye"
+      || !tracks || pendingAtmosCheck?.panel === panel) return;
+  const unresolved = tracks.filter(track => confirmTrackNumbers.includes(track.number)
+    && track.availability?.atmos == null);
+  if (unresolved.length !== 1 || Date.now() - (checkedAtmosTracks.get(unresolved[0]) ?? -Infinity) < 60000) return;
+
+  const track = unresolved[0];
+  const operation = { panel };
+  const id = confirmCandidate;
+  pendingAtmosCheck = operation;
+  try {
+    const result = await request(`/api/candidates/${encodeURIComponent(id)}/tracks/${track.number}/atmos`, { method: "POST" });
+    if (confirmDialog.open && confirmSheetItem === panel && confirmCandidate === id && result.atmos === true) {
+      track.availability = { ...track.availability, atmos: true };
+    }
+  } catch {
+    // A failed catalogue check leaves availability unknown.
+  } finally {
+    checkedAtmosTracks.set(track, Date.now());
+    if (pendingAtmosCheck === operation) pendingAtmosCheck = null;
+    if (confirmDialog.open && confirmSheetItem === panel && confirmCandidate === id) {
+      syncModalTrackSelection(confirmDialog.dataset.allOwned === "true");
+    }
+  }
+}
+
 function syncModalTrackSelection(allAlreadyOwned = false) {
   const container = document.querySelector("#confirmTracks");
   if (!container) return;
@@ -1671,6 +1703,7 @@ function syncModalTrackSelection(allAlreadyOwned = false) {
   count.textContent = !choices.length && allAlreadyOwned ? "Già in libreria"
     : selected.length === 1 ? "1 selezionata" : `${selected.length} selezionate`;
   renderMenuSuspensions();
+  void refineSelectedAtmos();
 }
 
 /** ---------- Search Results & Tracklist Preview ---------- */
@@ -1974,6 +2007,7 @@ function openConfirmModal() {
     renderMenuSuspensions();
     refreshMenuSuspension("flac");
     if (atmosphereAvailable) refreshMenuSuspension("atmos");
+    else void refineSelectedAtmos();
   }
   albumMotion?.cancel();
   albumMotion = reducedMotion.matches ? null : confirmDialog.animate([
@@ -2255,18 +2289,31 @@ function updateJob(job) {
   }
 }
 
+const jobPolls = new Map();
+
 async function pollJob(jobId) {
   if (!activeJobs.has(jobId)) return;
   const revision = jobRevisions.get(jobId);
+  const poll = {};
+  jobPolls.set(jobId, poll);
+  const isCurrent = () => jobPolls.get(jobId) === poll && activeJobs.has(jobId)
+    && revision === jobRevisions.get(jobId);
   try {
     const job = await request(`/api/jobs/${jobId}`);
-    if (activeJobs.has(jobId) && revision === jobRevisions.get(jobId) && !jobActions.has(jobId)) updateJob(job);
+    if (isCurrent() && !jobActions.has(jobId)) updateJob(job);
   } catch (error) {
-    if (!activeJobs.has(jobId) || revision !== jobRevisions.get(jobId)) return;
-    showToast(error.message);
-    loadAccessStatus();
+    if (isCurrent()) {
+      showToast(error.message);
+      loadAccessStatus();
+    }
+  } finally {
+    if (jobPolls.get(jobId) === poll) {
+      if (!activeJobs.has(jobId)) jobPolls.delete(jobId);
+      else setTimeout(() => {
+        if (jobPolls.get(jobId) === poll) pollJob(jobId);
+      }, 1200);
+    }
   }
-  if (activeJobs.has(jobId)) setTimeout(() => pollJob(jobId), 1200);
 }
 
 function jobErrorMessage(job) {
@@ -2292,6 +2339,7 @@ async function actOnJob(button) {
       const list = document.querySelector("#jobList");
       if (!list.children.length) list.innerHTML = '<p class="empty-state">Nessun download in corso.</p>';
       jobRevisions.delete(id);
+      jobPolls.delete(id);
     } else {
       const result = await request(`/api/jobs/${id}/${action}`, { method: "POST" });
       if (action === "retry") showNewDownload(result);
@@ -2304,6 +2352,139 @@ async function actOnJob(button) {
     jobActions.delete(id);
     button.disabled = false;
   }
+}
+
+function currentJobTrack(job, previous) {
+  const ids = (job.track_numbers || Object.keys(job.tracks || {})).map(String);
+  const c = job.tracks || {};
+  const transferred = ids.filter(id => ["transferred", "complete"].includes(c[id]?.phase)
+    || (c[id]?.phase !== "queued" && c[id]?.transferred));
+  const downloading = ids.filter(id => c[id]?.phase === "downloading");
+  const key = downloading.includes(previous) ? previous : downloading[0]
+    || (previous && c[previous] && c[previous].phase !== "queued" ? previous : transferred.at(-1));
+  const track = c[key];
+  const finalizing = ids.some(id => c[id]?.phase === "finalizing");
+  const phase = {
+    queued: "In coda", paused: "Sospeso", cancelling: "Annullamento…",
+  }[job.status] || (job.publishing ? "Pubblicazione dei file"
+    : track?.phase === "downloading" ? "Download in corso" : finalizing ? "Finalizzazione e verifica"
+    : track?.phase === "transferred" ? "Trasferita" : "In attesa");
+  const transferring = job.status === "downloading" && !job.publishing && track?.phase === "downloading";
+  return {
+    key: key || "",
+    title: track?.title || track?.label?.replace(/^\d+\.\s+/, "") || (job.kind !== "album" ? job.title : phase),
+    position: key ? ids.indexOf(key) + 1 : null,
+    total: ids.length,
+    album: job.kind === "album" || ids.length > 1,
+    transferred: transferred.length,
+    phase,
+    transferring,
+    percent: transferring && Number.isFinite(track.progress) ? track.progress : null,
+  };
+}
+
+function renderActiveTrack(row, frame) {
+  const layer = row.querySelector(".job-playing-track");
+  const changed = Boolean(layer.dataset.track) && layer.dataset.track !== frame.key;
+  if (changed) {
+    layer.getAnimations().forEach(animation => animation.cancel());
+    row.querySelector(".job-outgoing-track")?.remove();
+    if (!reducedMotion.matches) {
+      const outgoing = layer.cloneNode(true);
+      outgoing.classList.add("job-outgoing-track");
+      outgoing.setAttribute("aria-hidden", "true");
+      layer.after(outgoing);
+      outgoing.animate([
+        { opacity: 1, filter: "blur(0px)" }, { opacity: 0, filter: "blur(7px)" },
+      ], { duration: 330, easing: "ease-in-out", fill: "forwards" }).onfinish = () => outgoing.remove();
+      layer.animate([
+        { opacity: 0, filter: "blur(7px)" }, { opacity: 1, filter: "blur(0px)" },
+      ], { duration: 370, easing: "ease-out" });
+    }
+  }
+  layer.dataset.track = frame.key;
+  layer.querySelector(".job-playing-title").textContent = frame.title;
+  layer.querySelector(".job-playing-phase").textContent = frame.phase === frame.title ? "" : frame.phase;
+  const meter = layer.querySelector(".download-meter");
+  meter.setAttribute("aria-hidden", String(!frame.transferring));
+  if (changed) meter.replaceChildren(document.createElement("span"));
+  meter.classList.toggle("indeterminate", frame.transferring && frame.percent === null);
+  if (frame.percent === null) meter.removeAttribute("aria-valuenow");
+  else meter.setAttribute("aria-valuenow", frame.percent);
+  meter.querySelector("span").style.width = frame.percent === null
+    ? (frame.transferring ? "" : "0%") : `${frame.percent}%`;
+  const detail = layer.querySelector(".job-playing-detail");
+  detail.textContent = frame.percent === null ? "" : `${frame.percent}%`;
+  layer.querySelector(".job-playing-counter").textContent = frame.album
+    ? `${frame.position ?? "–"}/${frame.total}` : "";
+  layer.querySelector(".job-playing-transferred").textContent = frame.album
+    ? `${frame.transferred} trasferite` : "";
+}
+
+function renderActiveJob(row, job) {
+  const album = job.kind === "album" || job.track_numbers?.length > 1;
+  if (!row.hasAttribute("data-active-card")) {
+    row.setAttribute("data-active-card", "");
+    row.innerHTML = `
+      <div class="job-active-heading">
+        ${album ? `<strong>${escapeHtml(job.title)}</strong>` : ""}
+        <span>${escapeHtml(job.artist)}</span>
+      </div>
+      <div class="job-active-card">
+        <div class="job-active-art">${artworkMarkup(row.dataset.artwork, job.title)}</div>
+        <div class="job-active-motion">
+          <div class="job-playing-track" aria-live="off">
+            <div class="job-playing-body">
+              <strong class="job-playing-title"></strong>
+              <div class="download-meter" role="progressbar" aria-label="Trasferimento traccia"><span></span></div>
+              <div class="job-playing-meta"><span class="job-playing-phase"></span><span class="job-playing-detail"></span></div>
+            </div>
+            <div class="job-playing-position"><span class="job-playing-counter"></span><span class="job-playing-transferred"></span></div>
+          </div>
+        </div>
+      </div>
+      <p class="job-warning" hidden>Verifica temporaneamente sospesa. <span data-job-pause></span></p>
+      <p class="job-verification" hidden></p>
+      <div class="job-actions">
+        <button class="text-button" type="button" data-job-action="retry" hidden>Riprova download</button>
+        <button class="text-button" type="button" data-job-action="cancel">Annulla download</button>
+      </div>
+      <details class="job-details" hidden><summary>Dettagli</summary><pre class="job-log"></pre></details>`;
+  }
+  renderActiveTrack(row, currentJobTrack(job, row.querySelector(".job-playing-track").dataset.track));
+  const paused = pausedJobs.get(job.id);
+  const warning = row.querySelector(".job-warning");
+  warning.hidden = !paused;
+  if (paused) warning.querySelector("[data-job-pause]").textContent = paused.can_retry
+    ? "Puoi riprovare il download." : pauseText(paused);
+  const verification = row.querySelector(".job-verification");
+  verification.textContent = jobVerificationMessage(job) || "";
+  verification.hidden = Boolean(paused) || !verification.textContent;
+  const retry = row.querySelector('[data-job-action="retry"]');
+  retry.hidden = !paused;
+  retry.disabled = !paused?.can_retry || activeJobs.size > 0 || jobActions.has(job.id);
+  const cancel = row.querySelector('[data-job-action="cancel"]');
+  cancel.hidden = job.status === "cancelling" || job.can_cancel === false;
+  cancel.disabled = jobActions.has(job.id);
+  const logs = jobLogText(job);
+  row.querySelector("details").hidden = !logs;
+  row.querySelector(".job-log").textContent = logs;
+  return row;
+}
+
+function jobVerificationMessage(job) {
+  return {
+    automatic: "Verifica automatica in corso",
+    manual: job.cloudflare_required && job.vnc_ready
+      ? "Verifica manuale richiesta · Browser virtuale pronto" : "Verifica manuale richiesta · browser in attesa",
+    complete: "Verifica completata",
+    failed: "Verifica fallita",
+    backoff: "Verifica sospesa temporaneamente",
+  }[job.verification_status];
+}
+
+function jobLogText(job) {
+  return [...(job.logs || []), job.error, job.browser_error, job.browser_viewer_reason].filter(Boolean).join("\n");
 }
 
 /** Update the download queue with status, progress bars, and recent log lines. */
@@ -2320,6 +2501,11 @@ function renderJob(job, artwork) {
     list.prepend(row);
   }
   if (artwork) row.dataset.artwork = artwork;
+  if (!["complete", "error", "cancelled"].includes(job.status)) {
+    row.dataset.state = job.status;
+    return renderActiveJob(row, job);
+  }
+  row.removeAttribute("data-active-card");
   const cover = row.querySelector(".artwork-frame");
   const allTracks = Object.values(job.tracks || {});
   const completed = allTracks.filter((track) => track.phase === "complete").length;
@@ -2354,16 +2540,8 @@ function renderJob(job, artwork) {
       : "";
     return `<div class="job-track"><div class="job-track-heading"><span>${escapeHtml(track.label)}</span><span class="job-track-status${phase === "error" ? (terminal ? " is-error" : " is-warning") : ""}">${tick}${escapeHtml(label)}</span></div>${progress}</div>`;
   }).join("");
-  const verification = {
-    automatic: "Verifica automatica in corso",
-    manual: job.cloudflare_required && job.vnc_ready
-      ? "Verifica manuale richiesta · Browser virtuale pronto" : "Verifica manuale richiesta · browser in attesa",
-    complete: "Verifica completata",
-    failed: "Verifica fallita",
-    backoff: "Verifica sospesa temporaneamente",
-  }[job.verification_status];
-  const logs = [...(job.logs || []), job.error, job.browser_error, job.browser_viewer_reason]
-    .filter(Boolean).map(escapeHtml).join("\n");
+  const verification = jobVerificationMessage(job);
+  const logs = escapeHtml(jobLogText(job));
   const detailsOpen = row.querySelector("details")?.open ? " open" : "";
   row.innerHTML = `
     <div class="job-header">

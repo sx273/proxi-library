@@ -25,6 +25,19 @@ FEATURE = re.compile(r"\s+[\[(]?\s*(?:feat\.?|ft\.?|featuring)\s+(.+)$", re.I)
 BRACKET_FEATURE = re.compile(r"\s*[\[(]\s*(?:feat\.?|ft\.?|featuring)\s+([^\])]+)[\])]", re.I)
 
 
+# Normalized aliases are used only when comparing library ownership.
+ARTIST_ALIASES = {"tha supreme": "thasup"}
+
+
+def artist_identity(name):
+    return ARTIST_ALIASES.get(name, name)
+
+
+def equivalent_artist_names(name):
+    canonical = artist_identity(name)
+    return (canonical, *(alias for alias, target in ARTIST_ALIASES.items() if target == canonical))
+
+
 def normalized(value):
     return " ".join("".join(
         c if c.isalnum() else " " for c in unicodedata.normalize("NFKC", str(value or "")).casefold()
@@ -542,8 +555,10 @@ class LibraryIndex:
         if kind == "album":
             if not query["album"]:
                 return ownership("unknown")
-            exists = db.execute("SELECT 1 FROM files WHERE album=? AND artist=? LIMIT 1",
-                                (query["album"], query["artist"])).fetchone()
+            names = equivalent_artist_names(query["artist"])
+            slots = ",".join("?" for _ in names)
+            exists = db.execute(f"SELECT 1 FROM files WHERE album=? AND artist IN ({slots}) LIMIT 1",
+                                (query["album"], *names)).fetchone()
             return ownership("unknown" if exists or not ready else "absent")
         rows = {}
         for key in ("isrc", "recording", "catalog"):
@@ -576,7 +591,7 @@ class LibraryIndex:
                 strongest = rank
                 matches.append((local, row["format"]))
         variants = {recording_variant(local["version"]) for local, _ in matches if local["version"]}
-        credits = {frozenset(local["credits"]) for local, _ in matches if local["credits"]}
+        credits = {frozenset(map(artist_identity, local["credits"])) for local, _ in matches if local["credits"]}
         if conflicts or len(variants) > 1 or (strongest <= 3 and not compatible_credit_group(credits)):
             return ownership("uncertain", reason="conflicting_metadata")
         if matches:
@@ -625,7 +640,7 @@ def recording_variant(version):
 
 
 def track_evidence(query, local):
-    left, right = query["credits"], local["credits"]
+    left, right = (list(dict.fromkeys(map(artist_identity, track["credits"]))) for track in (query, local))
     artists = same_artist_credits(left, right) or bool(left and right and left[0] == right[0])
     credits = same_artist_credits(left, right) or (artists and min(len(left), len(right)) == 1)
     same_title = bool(query["title"] and query["title"] == local["title"])
@@ -643,7 +658,7 @@ def track_evidence(query, local):
     if not (same_title and artists and credits and variants) or identity_conflict:
         hints = local["hints"]
         plausible = (same_title and (artists or not local["artist"] or not query["artist"])) or (
-            query["title"] == hints["title"] and (not hints["artist"] or hints["artist"] == query["artist"])
+            query["title"] == hints["title"] and (not hints["artist"] or artist_identity(hints["artist"]) == artist_identity(query["artist"]))
             and (not local["title"] or not local["artist"])
         )
         return 0, plausible, False
@@ -668,7 +683,8 @@ def track_evidence(query, local):
         return 2, True, False
     edition_conflict = any(query[key] and local[key] and query[key] != local[key] for key in ("release", "barcode"))
     album_artist_conflict = (
-        query["album_artist"] and local["album_artist"] and query["album_artist"] != local["album_artist"]
+        query["album_artist"] and local["album_artist"]
+        and artist_identity(query["album_artist"]) != artist_identity(local["album_artist"])
     )
     if same_album and not (position_conflict or edition_conflict or album_artist_conflict) and (
         not short or track_position

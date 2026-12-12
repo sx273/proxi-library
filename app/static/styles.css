@@ -3318,3 +3318,87 @@ body:has(#settingsDialog[open], #cloudflare-modal[open]) #confirmDialog .shimmer
   .library-progress, .library-progress-track span { transition: none; }
   .library-progress-track:not([aria-valuenow]) span { animation: none; }
 }
+
+.job-row[data-active-card].is-new { padding-inline: 0; }
+
+.job-active-heading {
+  display: grid;
+  gap: 2px;
+  min-inline-size: 0;
+  margin: 0 0 8px 2px;
+}
+.job-active-heading strong {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 16px;
+  letter-spacing: -.025em;
+}
+.job-active-heading span { color: var(--muted); font-size: 12px; }
+
+.job-active-card {
+  display: grid;
+  grid-template-columns: 54px minmax(0, 1fr);
+  gap: 12px;
+  align-items: center;
+  padding: 11px;
+  border: 1px solid var(--glass-border);
+  border-radius: 17px;
+  background: linear-gradient(125deg,#ffffff10,transparent 58%,#ffffff07),var(--glass-bg);
+  box-shadow: var(--glass-shadow);
+}
+.job-active-art, .job-active-art .artwork-frame {
+  inline-size: 54px;
+  block-size: 54px;
+  border-radius: 10px;
+}
+.job-active-motion {
+  position: relative;
+  min-inline-size: 0;
+  block-size: 54px;
+  overflow: hidden;
+}
+.job-playing-track {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 4.65em;
+  gap: 10px;
+  align-items: center;
+}
+.job-outgoing-track { pointer-events: none; }
+.job-playing-body, .job-playing-position { min-inline-size: 0; }
+.job-playing-title {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 14px;
+}
+.job-playing-body .download-meter { margin-block: 5px 3px; }
+.job-playing-meta {
+  display: flex;
+  justify-content: space-between;
+  gap: 4px;
+  height: 15px;
+  font-size: 10px;
+  line-height: 15px;
+  color: var(--muted);
+}
+.job-playing-meta span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.job-playing-detail, .job-playing-counter { color: var(--accent); font-variant-numeric: tabular-nums; }
+.job-playing-position { text-align: right; }
+.job-playing-counter { display: block; font-size: 15px; font-weight: 750; }
+.job-playing-transferred { display: block; font-size: 10px; white-space: nowrap; color: var(--muted); }
+.job-playing-position:has(.job-playing-counter:empty) { display: none; }
+.job-playing-track:has(.job-playing-counter:empty) { grid-template-columns: minmax(0, 1fr); }
+
+@media (max-width: 400px) {
+  .job-active-card { grid-template-columns: 44px minmax(0, 1fr); gap: 8px; padding: 9px; }
+  .job-active-art, .job-active-art .artwork-frame { inline-size: 44px; block-size: 44px; }
+  .job-playing-track { gap: 6px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .job-active-card .download-meter span { transition: none; }
+  .job-active-card .download-meter.indeterminate span { animation: none; }
+}

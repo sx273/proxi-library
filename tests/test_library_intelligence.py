@@ -63,6 +63,17 @@ class LibraryIntelligenceTests(unittest.TestCase):
         self.assertNotEqual(self.match(title="Don't Go", artist="Artist", musicbrainz_release_id=release,
                                        disc_number=1, track_number=1)["status"], "present")
 
+    def test_explicit_artist_alias_is_bidirectional(self):
+        for slot, artist in (("Uno", "tha Supreme"), ("Due", "thasup")):
+            self.put(f"{slot}.flac", slot, title=f"Brano {slot}", artist=artist, album_artist=artist,
+                     album=f"Disco {slot}", format="flac")
+        self.index.reconcile()
+        for slot, alias in (("Uno", "THASUP"), ("Due", "Tha Supreme")):
+            query = {"title": f"Brano {slot}", "artist": alias, "album_artist": alias, "album": f"Disco {slot}"}
+            self.assertEqual(self.match(**query)["status"], "present")
+            self.assertNotEqual(self.match(**{**query, "artist": "Supreme"})["status"], "present")
+        self.assertIn("tha Supreme", self.index.summary()["artist_names"])
+
     def test_sparse_catalog_metadata_and_collaborations(self):
         self.put("a.flac", "one", title="Don’t Go (feat. Guest)", artist="Artist", album="An Album",
                  duration_seconds=180, format="flac")

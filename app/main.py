@@ -1060,7 +1060,7 @@ class JobReporter:
         self.job.pop("verification_backoff", None)
         self.job.pop("browser_viewer_reason", None)
         for track in self.job["tracks"].values():
-            track.update(status="In attesa", phase="queued", progress=None)
+            track.update(status="In attesa", phase="queued", progress=None, transferred=False)
         if _mornye_browser_job is self.job and not _access_state["running"]:
             _access_state["cloudflare_required"] = False
 
@@ -1069,7 +1069,10 @@ class JobReporter:
 
     def start(self, key: str, label: str) -> None:
         """Record that a track has entered the download queue."""
-        self.job["tracks"][key] = {"label": label, "status": "In attesa", "phase": "queued", "progress": None}
+        title = self.job["tracks"].get(key, {}).get("title")
+        self.job["tracks"][key] = {
+            "label": label, "title": title, "status": "In attesa", "phase": "queued", "progress": None,
+        }
 
     def status(self, key: str, message: str) -> None:
         """Update the current provider status for a track."""
@@ -1083,6 +1086,8 @@ class JobReporter:
             }.get(message)
             if phase:
                 track["phase"] = phase
+            if phase in {"downloading", "transferred"}:
+                track["transferred"] = phase == "transferred"
 
     def _clear_recovered_verification(self) -> None:
         if _mornye_browser_job is self.job and self.job.get("verification_status") == "failed":
@@ -2731,6 +2736,38 @@ async def preview_candidate(request: Request, candidate_id: str):
     return await _cancel_on_disconnect(request, _load_candidate_preview(candidate_id))
 
 
+@app.post("/api/candidates/{candidate_id}/tracks/{number}/atmos")
+async def candidate_track_atmos(candidate_id: str, number: int):
+    """Refine one unresolved selection through the existing catalogue probe."""
+    _prune_candidates()
+    candidate = _candidates.get(candidate_id)
+    if not candidate or candidate["service"] != "proxi-mornye" or not candidate.get("preview"):
+        raise HTTPException(404, "Risultato scaduto. Riavvia l’anteprima.")
+    preview = candidate["preview"]
+    track = next((t for t in preview["tracks"] if t["number"] == number and t["available"]), None)
+    if not track:
+        raise HTTPException(404, "Traccia non disponibile.")
+    availability = track["availability"]
+    if availability.get("atmos") is True:
+        return {"atmos": True}
+    # Keep one bounded check per candidate in flight. Unknown remains retryable.
+    if candidate.get("atmos_check_pending") or time.monotonic() - track.get("atmos_checked_at", float("-inf")) < 60:
+        return {"atmos": None}
+    candidate["atmos_check_pending"] = True
+    try:
+        confirmed = await mornye_service._probe_atmos_availability(track)
+        if candidate.get("preview") is not preview:
+            return {"atmos": None}
+        track["atmos_checked_at"] = time.monotonic()
+        if confirmed:
+            availability["atmos"] = True
+        logger.info("Atmos catalogue: candidate=%s track=%d album=%r confirmed=%s",
+                    candidate_id, number, preview["album"], confirmed)
+        return {"atmos": availability.get("atmos")}
+    finally:
+        candidate.pop("atmos_check_pending", None)
+
+
 async def _load_candidate_preview(candidate_id: str) -> dict[str, Any]:
     """Resolve availability and reuse recent album metadata with current ownership."""
     _prune_candidates()
@@ -3092,6 +3129,7 @@ async def confirm_download(
     job = {
         "id": job_id,
         "candidate_id": candidate_id,
+        "kind": candidate["kind"],
         "title": candidate["preview"]["title"],
         "artist": candidate["preview"]["artist"],
         "album": candidate["preview"]["album"],
@@ -3101,6 +3139,7 @@ async def confirm_download(
         "tracks": {
             str(track["number"]): {
                 "label": f"{track['number']:02d}. {track['title']}",
+                "title": track["title"],
                 "status": "In attesa", "phase": "queued", "progress": None,
             }
             for track in selected_tracks
@@ -3122,6 +3161,7 @@ async def confirm_download(
 def _job_status_payload(job):
     payload = {**job, **_browser_status()}
     control = _job_controls.get(job["id"])
+    payload["publishing"] = bool(control and control.committing and job["status"] == "downloading")
     payload["can_cancel"] = bool(
         control and job["status"] in ("queued", "downloading", "paused") and not control.committing
     )
