@@ -13,6 +13,8 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import tempfile
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -165,6 +167,11 @@ async def _startup_checks() -> None:
 
 _candidates: dict[str, dict[str, Any]] = {}
 _jobs: dict[str, dict[str, Any]] = {}
+_job_tasks: dict[str, asyncio.Task] = {}
+_job_candidates: dict[str, dict[str, Any]] = {}
+_job_controls: dict[str, "DownloadControl"] = {}
+_ACTIVE_DOWNLOADS = {"queued", "downloading", "cancelling"}
+_FINISHED_DOWNLOADS = {"complete", "error", "cancelled"}
 _jobs_lock = asyncio.Lock()
 _download_lock = asyncio.Lock()
 _access_lock = asyncio.Lock()
@@ -1037,12 +1044,83 @@ def _save_download(
         )
 
 
+class DownloadControl:
+    def __init__(self) -> None:
+        self.cancelled = asyncio.Event()
+        self.lock = threading.Lock()
+        self.committing = False
+
+    def request_cancel(self) -> bool:
+        with self.lock:
+            if self.committing:
+                return False
+            self.cancelled.set()
+            return True
+
+    def check(self) -> None:
+        if self.cancelled.is_set():
+            raise asyncio.CancelledError
+
+    def begin_publication(self) -> None:
+        with self.lock:
+            self.check()
+            self.committing = True
+
+    async def interrupt(self, method, *args, **kwargs):
+        self.check()
+        work = asyncio.create_task(method(*args, **kwargs))
+        stop = asyncio.create_task(self.cancelled.wait())
+        try:
+            done, _ = await asyncio.wait((work, stop), return_when=asyncio.FIRST_COMPLETED)
+            if stop in done:
+                raise asyncio.CancelledError
+            return work.result()
+        finally:
+            for task in (work, stop):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(work, stop, return_exceptions=True)
+
+
+class LucidaJobClient:
+    """Cancel Lucida's network operations while allowing started file workers to drain."""
+
+    def __init__(self, client, control: DownloadControl, incoming: str):
+        self.client = client
+        self.control = control
+        self.incoming = incoming
+
+    def __getattr__(self, name):
+        method = getattr(self.client, name)
+        if name not in ("search", "fetch_page_data", "start_download"):
+            return method
+
+        async def run(*args, **kwargs):
+            return await self.control.interrupt(method, *args, **kwargs)
+
+        return run
+
+    async def run_job(self, handoff, server, _destination, *args, **kwargs):
+        return await self.control.interrupt(
+            self.client.run_job, handoff, server, self.incoming, *args, **kwargs,
+        )
+
+
 class JobReporter:
     """Capture lucidadl download messages and per-track progress for polling."""
 
-    def __init__(self, job: dict[str, Any]) -> None:
+    def __init__(self, job: dict[str, Any], control: DownloadControl | None = None) -> None:
         """Attach the reporter to one in-memory dashboard job."""
         self.job = job
+        self.control = control
+
+    def check_cancelled(self) -> None:
+        if self.control is not None:
+            self.control.check()
+
+    def begin_publication(self) -> None:
+        if self.control is not None:
+            self.control.begin_publication()
 
     def log(self, message: object = "") -> None:
         """Append a human-readable event to the job log."""
@@ -1257,7 +1335,7 @@ class _CloudflareLogHandler(logging.Handler):
         except Exception:
             return
         job = _mornye_browser_job
-        if job is not None:
+        if job is not None and job.get("status") != "cancelling":
             if "error in cloudflare bypass" in msg or "turnstile automatico fallito" in msg:
                 if job.get("browser_error") != _MORNYE_BROWSER_ERROR:
                     job.setdefault("logs", []).append(_MORNYE_BROWSER_ERROR)
@@ -1455,7 +1533,7 @@ async def _watch_display_browsers() -> None:
                     continue
             if job is not _mornye_browser_job:
                 continue
-            manual = bool(job and job.get("manual_verification_requested"))
+            manual = bool(job and job.get("status") != "cancelling" and job.get("manual_verification_requested"))
             if browser_open and has_novnc:
                 _access_state.update(
                     cloudflare_required=manual, vnc_ready=True, remote_browser_url=REMOTE_BROWSER_URL,
@@ -1554,14 +1632,18 @@ def _browser_status() -> dict[str, Any]:
     mornye_verification = job is not None and not _access_state["running"]
     request_id = (
         job.get("verification_request_id")
-        if mornye_verification and job.get("manual_verification_requested") else None
+        if mornye_verification and job.get("status") != "cancelling"
+        and job.get("manual_verification_requested") else None
     )
     return {
-        "vnc_ready": _access_state["vnc_ready"],
+        "vnc_ready": _access_state["vnc_ready"] and not (
+            mornye_verification and job.get("status") == "cancelling"
+        ),
         "cloudflare_required": bool(
             _access_state["cloudflare_required"] and (not mornye_verification or request_id)
         ),
         "verification_request_id": request_id,
+        "verification_job_id": job.get("id") if request_id else None,
         "browser_snapshot": time.monotonic_ns() // 1000,
         "remote_browser_url": _access_state.get("remote_browser_url", REMOTE_BROWSER_URL),
     }
@@ -1750,8 +1832,8 @@ async def vnc_websockify(websocket: WebSocket) -> None:
         port = VNC_TEST_PORT
     elif not _access_state["running"]:
         display = os.environ.get("DISPLAY", ":99").strip() or ":99"
-        window = _access_state["vnc_ready"] and await asyncio.to_thread(_visible_chromium_window, display)
-        if not window or not _access_state["vnc_ready"]:
+        window = _browser_status()["vnc_ready"] and await asyncio.to_thread(_visible_chromium_window, display)
+        if not window or not _browser_status()["vnc_ready"]:
             logger.info("Remote browser connection rejected: Chromium window no longer available")
             await websocket.close(code=1013)
             return
@@ -2649,17 +2731,39 @@ async def preview_candidate(candidate_id: str) -> dict[str, Any]:
         await client.aclose()
 
 
-async def _run_download(job_id: str, candidate_id: str) -> None:
-    """Run one confirmed lucidadl download and persist its result."""
-    async with _download_lock:
-        await _run_download_serial(job_id, candidate_id)
+def _mark_cancelled(job: dict[str, Any]) -> None:
+    job.update(status="cancelled", error=None)
+    for field in ("manual_verification_requested", "verification_status", "browser_error", "browser_viewer_reason"):
+        job.pop(field, None)
+    for track in job["tracks"].values():
+        if track["phase"] != "complete":
+            track.update(status="Annullata", phase="cancelled", progress=None)
 
 
-async def _run_download_serial(job_id: str, candidate_id: str) -> None:
+async def _run_download(job_id: str) -> None:
+    job = _jobs[job_id]
+    control = _job_controls[job_id]
+    try:
+        async with _download_lock:
+            control.check()
+            await _run_download_serial(job, _job_candidates[job_id], control)
+    except asyncio.CancelledError:
+        _mark_cancelled(job)
+    except Exception as exc:
+        if control.cancelled.is_set():
+            _mark_cancelled(job)
+        else:
+            job.update(status="error", error=str(exc))
+    finally:
+        _job_tasks.pop(job_id, None)
+        if job["status"] in _FINISHED_DOWNLOADS:
+            _job_controls.pop(job_id, None)
+            _job_candidates.pop(job_id, None)
+
+
+async def _run_download_serial(job, candidate, control: DownloadControl) -> None:
     """Execute a queued download while holding the single-download lock."""
     global _mornye_browser_job
-    job = _jobs[job_id]
-    candidate = _candidates.get(candidate_id)
     if not candidate or not candidate.get("preview"):
         job.update(status="error", error="Anteprima scaduta; ripeti la ricerca.")
         return
@@ -2678,7 +2782,7 @@ async def _run_download_serial(job_id: str, candidate_id: str) -> None:
                 selected_numbers=selected_numbers,
                 destination=destination,
                 audio_format=job.get("format", "flac"),
-                reporter=JobReporter(job),
+                reporter=JobReporter(job, control),
             )
             preview = candidate["preview"]
             _save_download(
@@ -2694,8 +2798,26 @@ async def _run_download_serial(job_id: str, candidate_id: str) -> None:
             for field in ("verification_status", "browser_error", "browser_viewer_reason"):
                 job.pop(field, None)
             job.update(status="complete", files=new_files, error=None)
+        except mornye_service.VerificationPaused as exc:
+            control.check()
+            snapshot = mornye_service.suspended_sources(job["format"])
+            providers = exc.providers or [entry["provider"] for entry in snapshot["sources"]]
+            status = _read_job_pause(job, providers, snapshot)
+            job.update(status="paused", error=None, verification_status="backoff",
+                       pause_providers=providers, pause=status)
+            job["logs"].append(str(exc))
         except Exception as exc:
-            job.update(status="error", error=str(exc))
+            control.check()
+            diagnostic = str(exc)
+            verification_failed = job.get("verification_status") in ("failed", "backoff")
+            status = mornye_service.suspended_sources(job["format"]) if verification_failed else None
+            if not control.committing and status and status["blocked"]:
+                providers = [entry["provider"] for entry in status["sources"]]
+                job.update(status="paused", error=None, verification_status="backoff",
+                           pause_providers=providers, pause=_read_job_pause(job, providers, status))
+                job["logs"].append(diagnostic)
+            else:
+                job.update(status="error", error=diagnostic)
         finally:
             _mornye_browser_job = None
             if not _access_state["running"]:
@@ -2716,20 +2838,24 @@ async def _run_download_serial(job_id: str, candidate_id: str) -> None:
     client: LucidaClient | None = None
     try:
         client, country = await _open_client(service)
-        totals, failures = await downloader.run_batch(
-            client,
-            state,
-            items,
-            kind,
-            service,
-            country,
-            str(destination),
-            jobs=3,
-            dedup=True,
-            organize_on=True,
-            reporter=JobReporter(job),
-            track_numbers=[str(number) for number in selected_numbers],
-        )
+        with tempfile.TemporaryDirectory(prefix=".proxi-lucida-", dir=destination) as incoming:
+            totals, failures = await downloader.run_batch(
+                LucidaJobClient(client, control, incoming),
+                state,
+                items,
+                kind,
+                service,
+                country,
+                str(destination),
+                jobs=3,
+                dedup=True,
+                organize_on=True,
+                reporter=JobReporter(job),
+                track_numbers=[str(number) for number in selected_numbers],
+            )
+        if control.cancelled.is_set():
+            _invalidate_library_cache()
+            control.check()
         new_files = sorted(
             {path for saved_paths in state.done.values() for path in saved_paths} - before
         )
@@ -2754,8 +2880,41 @@ async def _run_download_serial(job_id: str, candidate_id: str) -> None:
     finally:
         if client is not None:
             await client.aclose()
-        _access_state["cloudflare_required"] = False
-        _access_state["vnc_ready"] = False
+        if not _access_state["running"]:
+            _access_state.update(cloudflare_required=False, vnc_ready=False)
+
+
+def _read_job_pause(job, providers, snapshot=None):
+    if snapshot is None:
+        snapshot = mornye_service.suspended_sources(job["format"])
+    active = {entry["provider"]: entry["until"] for entry in snapshot["sources"]}
+    observed = job.setdefault("pause_observed", {})
+    now = time.time()
+    sources = []
+    recovered = False
+    for provider in providers:
+        if provider in active:
+            observed[provider] = active[provider]
+            sources.append({"provider": provider, "until": active[provider]})
+        elif provider in observed and snapshot["known"] and (
+            observed[provider] <= now or provider in snapshot["available"]
+        ):
+            recovered = True
+        elif provider not in snapshot["available"] or not snapshot["known"]:
+            until = observed.get(provider)
+            sources.append({"provider": provider, "until": until if until and until > now else None})
+    can_retry = bool(snapshot["known"] and not snapshot["blocked"] and (
+        recovered or (providers and not observed and set(providers).issubset(snapshot["available"]))
+    ))
+    return {"sources": sources, "can_retry": can_retry, "server_time": now}
+
+
+@app.get("/api/download/suspensions")
+async def download_suspensions(format: Literal["atmos", "flac"] = "atmos") -> dict[str, Any]:
+    state = mornye_service.suspended_sources(format) if _read_settings()["service"] == "proxi-mornye" else {
+        "sources": [], "blocked": False, "known": True,
+    }
+    return {**state, "server_time": time.time()}
 
 
 @app.post("/api/candidates/{candidate_id}/download", status_code=202)
@@ -2813,8 +2972,8 @@ async def confirm_download(
             detail="Brano o album già presente in libreria.",
         )
 
-    if any(job["status"] in {"queued", "downloading"} for job in _jobs.values()):
-        raise HTTPException(status_code=409, detail="È già attivo un download.")
+    if candidate["service"] == "proxi-mornye" and mornye_service.suspended_sources(audio_format)["blocked"]:
+        raise HTTPException(409, "Tutte le sorgenti per questo formato sono temporaneamente sospese.")
     job_id = uuid.uuid4().hex
     job = {
         "id": job_id,
@@ -2837,9 +2996,24 @@ async def confirm_download(
         "error": None,
     }
     async with _jobs_lock:
+        if any(other["status"] in _ACTIVE_DOWNLOADS for other in _jobs.values()):
+            raise HTTPException(409, "È già attivo un download.")
         _jobs[job_id] = job
-    asyncio.create_task(_run_download(job_id, candidate_id))
+        _job_candidates[job_id] = candidate.copy()
+        _job_controls[job_id] = DownloadControl()
+        _job_tasks[job_id] = asyncio.create_task(_run_download(job_id))
     return {"id": job_id, "job": job}
+
+
+def _job_status_payload(job):
+    payload = {**job, **_browser_status()}
+    control = _job_controls.get(job["id"])
+    payload["can_cancel"] = bool(
+        control and job["status"] in ("queued", "downloading", "paused") and not control.committing
+    )
+    if job["status"] == "paused":
+        payload["pause"] = {**job["pause"], "server_time": time.time()}
+    return payload
 
 
 @app.get("/api/jobs/{job_id}")
@@ -2848,7 +3022,78 @@ async def get_job(job_id: str) -> dict[str, Any]:
     job = _jobs.get(job_id)
     if not job:
         raise HTTPException(status_code=404, detail="Download non trovato.")
-    return {**job, **_browser_status()}
+    return _job_status_payload(job)
+
+
+@app.get("/api/jobs/{job_id}/pause")
+async def job_pause(job_id: str) -> dict[str, Any]:
+    job = _jobs.get(job_id)
+    if not job or job["status"] != "paused":
+        raise HTTPException(409, "Il download non è in pausa.")
+    snapshot = mornye_service.suspended_sources(job["format"])
+    if not job["pause_providers"]:
+        job["pause_providers"] = [entry["provider"] for entry in snapshot["sources"]]
+    job["pause"] = _read_job_pause(job, job["pause_providers"], snapshot)
+    return job["pause"]
+
+
+@app.post("/api/jobs/{job_id}/retry", status_code=202)
+async def retry_download(job_id: str) -> dict[str, Any]:
+    async with _jobs_lock:
+        job = _jobs.get(job_id)
+        if not job or job["status"] != "paused":
+            raise HTTPException(409, "Il download non è in pausa.")
+        job["pause"] = _read_job_pause(job, job["pause_providers"])
+        if not job["pause"]["can_retry"] or any(other["status"] in _ACTIVE_DOWNLOADS for other in _jobs.values()):
+            raise HTTPException(409, "Riprova quando la pausa è terminata e la coda è libera.")
+        for field in ("pause", "pause_providers", "pause_observed", "verification_status", "browser_error", "browser_viewer_reason"):
+            job.pop(field, None)
+        for track in job["tracks"].values():
+            track.update(status="In attesa", phase="queued", progress=None)
+        job.update(status="queued", error=None)
+        _job_controls[job_id] = DownloadControl()
+        _job_tasks[job_id] = asyncio.create_task(_run_download(job_id))
+        return {"id": job_id, "job": job}
+
+
+@app.post("/api/jobs/{job_id}/cancel", status_code=202)
+async def cancel_download(job_id: str) -> dict[str, Any]:
+    async with _jobs_lock:
+        job = _jobs.get(job_id)
+        if not job:
+            raise HTTPException(404, "Download non trovato.")
+        status = job["status"]
+        if status == "cancelling":
+            return _job_status_payload(job)
+        if status in _FINISHED_DOWNLOADS:
+            raise HTTPException(409, "Il download è già terminato.")
+        if not _job_controls[job_id].request_cancel():
+            raise HTTPException(409, "Pubblicazione finale in corso. Attendi il completamento.")
+        if status in ("paused", "queued"):
+            task = _job_tasks.pop(job_id, None)
+            if task is not None:
+                task.cancel()
+            _mark_cancelled(job)
+            _job_controls.pop(job_id, None)
+            _job_candidates.pop(job_id, None)
+        else:
+            job["status"] = "cancelling"
+            job.pop("manual_verification_requested", None)
+            if job is _mornye_browser_job:
+                _job_tasks[job_id].cancel()
+        return _job_status_payload(job)
+
+
+@app.delete("/api/jobs/{job_id}", status_code=204)
+async def remove_download(job_id: str) -> Response:
+    async with _jobs_lock:
+        job = _jobs.get(job_id)
+        if not job:
+            return Response(status_code=204)
+        if job["status"] not in _FINISHED_DOWNLOADS:
+            raise HTTPException(409, "Annulla prima il download.")
+        _jobs.pop(job_id)
+    return Response(status_code=204)
 
 
 @app.get("/api/recent")

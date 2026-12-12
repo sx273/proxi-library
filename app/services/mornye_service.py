@@ -5,12 +5,15 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import errno
+import hashlib
+import math
 import json
 import logging
 import os
 import re
 import shutil
 import tempfile
+from datetime import datetime, timezone
 from time import perf_counter
 from pathlib import Path
 from typing import Any
@@ -1153,13 +1156,17 @@ async def _finalize_atmos_files(
     return validated
 
 
-def _publish_atmos_files(downloaded: list[Path], target_dir: Path) -> list[str]:
+def _publish_atmos_files(
+    downloaded: list[Path], target_dir: Path, begin_commit=None, check_cancelled=None
+) -> list[str]:
     """Stage complete files on the library filesystem and roll back failed publication."""
     saved: list[str] = []
     published: list[Path] = []
     with tempfile.TemporaryDirectory(prefix=".proxi-atmos-", dir=target_dir) as directory:
         staged = []
         for index, src in enumerate(downloaded):
+            if check_cancelled is not None:
+                check_cancelled()
             audio = Path(directory) / str(index)
             try:
                 os.link(src.resolve(strict=True), audio)
@@ -1174,6 +1181,8 @@ def _publish_atmos_files(downloaded: list[Path], target_dir: Path) -> list[str]:
                 shutil.copyfile(lrc, lyrics)
                 _clean_lrc_file(lyrics)
             staged.append((audio, lyrics, _safe_filename(src.stem, "Track") + ".m4a"))
+        if begin_commit is not None:
+            begin_commit()
         try:
             for audio, lyrics, name in staged:
                 destination = _unique_destination(target_dir, name, reserve_lrc=True)
@@ -1458,6 +1467,63 @@ def _signed_session_scope(provider: str) -> tuple[str, str] | None:
     return None
 
 
+def suspended_sources(audio_format: str) -> dict[str, Any]:
+    """Read the same local diagnostic used by --signed-sessions."""
+    providers = ATMOS_SERVICES if audio_format == "atmos" else FLAC_SERVICES
+    now = datetime.now(timezone.utc)
+    root = Path(os.environ.get("MORNYE_DATA_DIR", "/data/mornye"))
+    try:
+        from mornye.core.signed_session_status import list_signed_sessions
+
+        rows = list_signed_sessions(directory=root / "signed_sessions", ext_dir=root / "extensions", now=now)
+    except (ImportError, OSError, ValueError, TypeError):
+        return {"sources": [], "blocked": False, "known": False, "available": []}
+    by_provider = {
+        f"ext:{ext}": row for row in rows if row.get("kind") == "gateway"
+        for ext in row.get("extensions", [])
+    }
+    sources = []
+    available = []
+    relevant = [p for p in providers if (root / "extensions" / p.removeprefix("ext:") / "manifest.json").is_file()]
+    for provider in relevant:
+        row = by_provider.get(provider)
+        if row and row.get("state") in ("active", "refresh_due"):
+            available.append(provider)
+            continue
+        if row:
+            until = now.timestamp() + (row.get("auth_paused_s") or 0)
+        else:
+            # The diagnostic only lists existing session files. A shared
+            # backoff can exist before a particular extension has a session.
+            scope = _signed_session_scope(provider)
+            if not scope:
+                continue
+            namespace, gateway = scope
+            if not re.fullmatch(r"[a-zA-Z0-9._-]+", namespace):
+                continue
+            digest = hashlib.sha256(gateway.encode()).hexdigest()[:12]
+            try:
+                path = root / "signed_sessions" / f".{namespace}-{digest}.auth-backoff.json"
+                until = float(json.loads(path.read_text())["not_before"])
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
+        if math.isfinite(until):
+            if until > now.timestamp():
+                sources.append({"provider": provider, "until": until})
+            else:
+                available.append(provider)
+    return {
+        "sources": sources, "blocked": bool(relevant) and len(sources) == len(relevant),
+        "known": True, "available": available,
+    }
+
+
+class VerificationPaused(RuntimeError):
+    def __init__(self, detail: str, providers: list[str]):
+        super().__init__(detail)
+        self.providers = providers
+
+
 def _format_mornye_failures(report: Any, fallback_msg: str) -> str:
     """Build a concise provider: reason summary from a Mornye DownloadReport."""
     failures = getattr(report, "failed", None) if report is not None else None
@@ -1542,6 +1608,9 @@ async def _run_mornye_download_request(
     """Execute a single AsyncMornye.download_request attempt and collect produced audio files."""
     from mornye import DownloadRequest
 
+    check_cancelled = getattr(reporter, "check_cancelled", None)
+    if check_cancelled is not None:
+        check_cancelled()
     begin_attempt = getattr(reporter, "begin_mornye_attempt", None)
     if begin_attempt is not None:
         begin_attempt()
@@ -1586,6 +1655,8 @@ async def _run_mornye_download_request(
         with contextlib.suppress(Exception):
             await progress_task
 
+    if check_cancelled is not None:
+        check_cancelled()
     _log_mornye_report_details(
         report,
         services=services,
@@ -1678,11 +1749,13 @@ async def download_mornye(
         if fmt == "atmos":
             failures = []
             suspended_scopes = set()
+            paused_providers = []
             for index, provider in enumerate(ATMOS_SERVICES):
                 scope = _signed_session_scope(provider)
                 if scope in suspended_scopes:
                     reason = f"{provider}: sospensione della verifica sul gateway condiviso"
                     failures.append(reason)
+                    paused_providers.append(provider)
                     reporter.log(reason)
                     continue
                 label = "eac3" if provider == "ext:amazon" else quality
@@ -1716,20 +1789,26 @@ async def download_mornye(
                     downloaded = await _finalize_atmos_files(downloaded, edition, matched, provider, reporter)
                     break
                 except Exception as exc:
+                    check_cancelled = getattr(reporter, "check_cancelled", None)
+                    if check_cancelled is not None:
+                        check_cancelled()
                     failures.append(f"{provider}: {exc}")
                     reporter.log(f"{provider} ({label}): {exc}")
                     paused = getattr(reporter, "mornye_verification_paused", None)
-                    if scope and (
-                        "verification paused after a failed attempt" in str(exc).lower()
-                        or (paused is not None and paused(scope[0]))
+                    if "verification paused after a failed attempt" in str(exc).lower() or (
+                        scope and paused is not None and paused(scope[0])
                     ):
-                        suspended_scopes.add(scope)
+                        paused_providers.append(provider)
+                        if scope:
+                            suspended_scopes.add(scope)
                     if index + 1 < len(ATMOS_SERVICES):
                         next_provider = ATMOS_SERVICES[index + 1]
                         if _signed_session_scope(next_provider) not in suspended_scopes:
                             reporter.log(f"Fallback su {next_provider}")
             else:
-                failure_reasons = "Dolby Atmos non disponibile (" + "; ".join(failures) + ")"
+                failure_reasons = "; ".join(failures)
+                if paused_providers:
+                    raise VerificationPaused(failure_reasons, paused_providers)
                 for tr in selected_tracks:
                     reporter.finish(str(tr["number"]), False, failure_reasons)
                 raise RuntimeError(failure_reasons)
@@ -1750,6 +1829,16 @@ async def download_mornye(
                 failure_reasons = _format_mornye_failures(
                     report, "Mornye non ha prodotto alcun file audio."
                 )
+                if "verification paused after a failed attempt" in failure_reasons.lower():
+                    paused = suspended_sources("flac")["sources"]
+                    reported = [
+                        p for p in FLAC_SERVICES if any(
+                            str(getattr(failure, "provider", "")).removeprefix("ext:") == p.removeprefix("ext:")
+                            and "verification paused" in str(getattr(failure, "reason", "")).lower()
+                            for failure in report.failed
+                        )
+                    ]
+                    raise VerificationPaused(failure_reasons, [s["provider"] for s in paused] or reported)
                 for tr in selected_tracks:
                     reporter.finish(str(tr["number"]), False, failure_reasons)
                 raise RuntimeError(failure_reasons)
@@ -1774,9 +1863,13 @@ async def download_mornye(
         target_dir = destination / "Artists" / artist_dir / album_dir
         target_dir.mkdir(parents=True, exist_ok=True)
 
+        begin_commit = getattr(reporter, "begin_publication", None)
         if fmt == "atmos":
             started = perf_counter()
-            publication = asyncio.create_task(asyncio.to_thread(_publish_atmos_files, downloaded, target_dir))
+            publication = asyncio.create_task(asyncio.to_thread(
+                _publish_atmos_files, downloaded, target_dir, begin_commit,
+                getattr(reporter, "check_cancelled", None),
+            ))
             try:
                 saved_files = await asyncio.shield(publication)
             except asyncio.CancelledError:
@@ -1784,6 +1877,8 @@ async def download_mornye(
                 raise
             reporter.log(f"Pubblicazione Atmos: {perf_counter() - started:.2f} s")
         else:
+            if begin_commit is not None:
+                begin_commit()
             for src in downloaded:
                 if not edition:
                     _clean_audio_file_lyrics(src)

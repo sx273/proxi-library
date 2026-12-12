@@ -16,7 +16,7 @@
       href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap"
       rel="stylesheet"
     />
-    <link rel="stylesheet" href="/static/styles.css?v=12" />
+    <link rel="stylesheet" href="/static/styles.css?v=13" />
   </head>
   <body>
     <div id="splashOverlay" class="splash-overlay" aria-hidden="true" inert>
@@ -353,11 +353,9 @@
       </div>
     </dialog>
 
-    <div
+    <dialog
       class="cloudflare-modal-backdrop"
       id="cloudflare-modal"
-      role="dialog"
-      aria-modal="true"
       aria-labelledby="cloudflareModalTitle"
       hidden
     >
@@ -378,12 +376,13 @@
           >
             Apri browser virtuale
           </a>
+          <button class="button-secondary" id="cloudflareCancelDownload" data-job-action="cancel" type="button" hidden>Annulla download</button>
           <button class="button-secondary" id="cloudflareModalClose" type="button">Chiudi</button>
         </div>
       </div>
-    </div>
+    </dialog>
 
     <div class="toast" id="toast" role="status" aria-live="polite"></div>
-    <script src="/static/app.js?v=16" defer></script>
+    <script src="/static/app.js?v=17" defer></script>
   </body>
 </html>

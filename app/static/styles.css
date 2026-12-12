@@ -1646,6 +1646,22 @@ body.cards-reveal-ready .store-card {
   cursor: pointer;
 }
 
+.job-warning {
+  margin: 6px 0 0;
+  color: #a35306;
+  color: light-dark(#a35306, #ffbc70);
+  font-size: 12px;
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+}
+
+.job-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 6px;
+}
+
 .job-error {
   margin: 6px 0 0;
   color: var(--accent);
@@ -2587,6 +2603,14 @@ body.modal-scroll-lock {
 .cloudflare-modal-backdrop {
   position: fixed;
   inset: 0;
+  width: 100%;
+  height: 100%;
+  max-width: none;
+  max-height: none;
+  margin: 0;
+  border: 0;
+  color: inherit;
+  box-sizing: border-box;
   z-index: 1200;
   display: flex;
   align-items: center;
@@ -2594,6 +2618,10 @@ body.modal-scroll-lock {
   padding: 20px;
   background: rgba(8, 10, 14, 0.78);
   backdrop-filter: blur(8px);
+}
+
+.cloudflare-modal-backdrop::backdrop {
+  background: transparent;
 }
 
 .cloudflare-modal-card {

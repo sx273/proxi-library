@@ -52,6 +52,17 @@ let lastAccessStatus = {
   message: "",
 };
 const activeJobs = new Set();
+const pausedJobs = new Map();
+const jobRevisions = new Map();
+const jobActions = new Set();
+const menuSuspensions = new Map();
+const providerNames = {
+  "ext:amazon": "Amazon Music", "ext:apple-music": "Apple Music",
+  "ext:tidal-web": "TIDAL", "ext:qobuz-web": "Qobuz", "ext:deezer": "Deezer",
+};
+let suspensionTimer = null;
+let downloadSubmitting = false;
+
 const searchResultMap = new Map();
 
 // Store state
@@ -255,6 +266,7 @@ function applyAccessState(status) {
       vnc_ready: lastAccessStatus.vnc_ready,
       cloudflare_required: lastAccessStatus.cloudflare_required,
       verification_request_id: lastAccessStatus.verification_request_id,
+      verification_job_id: lastAccessStatus.verification_job_id,
       remote_browser_url: lastAccessStatus.remote_browser_url,
     };
   }
@@ -286,7 +298,19 @@ function applyAccessState(status) {
     cloudflareModalLink.setAttribute("href", remoteUrl);
   }
   if (cloudflareModal) {
-    cloudflareModal.hidden = !cloudflareRequired || cloudflareModalDismissed;
+    const cancelDownload = document.querySelector("#cloudflareCancelDownload");
+    const verificationJob = status.verification_job_id;
+    if (cancelDownload) cancelDownload.hidden = !verificationJob;
+    if (verificationJob) cloudflareModal.dataset.job = verificationJob;
+    else delete cloudflareModal.dataset.job;
+    const visible = cloudflareRequired && !cloudflareModalDismissed;
+    if (visible && !cloudflareModal.open) {
+      cloudflareModal.hidden = false;
+      cloudflareModal.showModal?.();
+    } else if (!visible) {
+      if (cloudflareModal.open) cloudflareModal.close?.();
+      cloudflareModal.hidden = true;
+    }
   }
 
   if (cloudflareRequired) {
@@ -1164,6 +1188,7 @@ function renderConfirmSheet({
         ${dolbyLogoMarkup}
         <p class="sheet-artist">${escapeHtml(artist)}</p>
         <p id="confirmSubtitle" class="sheet-meta">${escapeHtml(meta)}</p>
+        <p id="downloadPauseNotice" class="job-warning" hidden></p>
         <div class="sheet-cta-row">
           <button
             id="sheetToggleSelectAll"
@@ -1196,6 +1221,7 @@ function renderConfirmSheet({
             <button type="button" class="format-cancel-btn" id="formatPickerCancel">Annulla</button>
           </div>
         </div>
+        <p id="formatPauseNotice" class="job-warning" hidden></p>
         <div id="formatConfirmStep" hidden>
           <p class="format-sheet-eyebrow">CONFERMA DOWNLOAD</p>
           <h3 id="formatConfirmText" class="format-sheet-title"></h3>
@@ -1215,6 +1241,7 @@ function renderConfirmSheet({
   }
   if (tracks) {
     syncModalTrackSelection(allAlreadyOwned);
+    renderMenuSuspensions();
   }
 }
 
@@ -1319,7 +1346,7 @@ function syncModalTrackSelection(allAlreadyOwned = false) {
       acceptBtn.setAttribute("aria-label", "Già presente in libreria");
     } else {
       acceptBtn.classList.remove("is-owned");
-      acceptBtn.disabled = selected.length === 0;
+      acceptBtn.disabled = selected.length === 0 || downloadSubmitting;
       const label = selected.length === 1
         ? "Scarica brano"
         : `Scarica selezionate (${selected.length})`;
@@ -1327,6 +1354,7 @@ function syncModalTrackSelection(allAlreadyOwned = false) {
       acceptBtn.setAttribute("aria-label", label);
     }
   }
+  renderMenuSuspensions();
 }
 
 /** ---------- Search Results & Tracklist Preview ---------- */
@@ -1489,6 +1517,8 @@ function openConfirmModal() {
   lockBodyScroll();
   if (!confirmDialog.open) {
     confirmDialog.showModal();
+    menuSuspensions.clear();
+    refreshMenuSuspension("flac");
   }
   void confirmDialog.offsetWidth;
   confirmDialog.classList.add("is-entering");
@@ -1545,8 +1575,124 @@ function openConfirmation(row) {
   syncPlayButtonsUI();
 }
 
+function withLocalDeadlines(state) {
+  const now = Date.now();
+  return {
+    ...state,
+    sources: state.sources.map((entry) => ({
+      ...entry,
+      deadline: entry.until ? now + Math.max(0, entry.until - state.server_time) * 1000 : null,
+    })),
+  };
+}
+
+function pauseText(state) {
+  if (!state?.sources.length) return "Tempo residuo non disponibile.";
+  return state.sources.map(({ provider, deadline }) => {
+    const name = providerNames[provider] || provider;
+    return deadline ? `${name} · ${formatSeconds(Math.ceil(Math.max(0, deadline - Date.now()) / 1000))}`
+      : `${name} · sospensione temporanea`;
+  }).join(" · ");
+}
+
+async function refreshMenuSuspension(format) {
+  if (!confirmDialog.open || currentSettings.service !== "proxi-mornye") return;
+  const previous = menuSuspensions.get(format);
+  if (previous?.pending) return;
+  const entry = { ...previous, pending: true };
+  menuSuspensions.set(format, entry);
+  try {
+    const state = withLocalDeadlines(await request(`/api/download/suspensions?format=${format}`));
+    if (menuSuspensions.get(format) === entry) {
+      menuSuspensions.set(format, { ...state, checked: Date.now() });
+      renderMenuSuspensions();
+      scheduleSuspensionTick();
+    }
+  } catch {
+    if (menuSuspensions.get(format) === entry) {
+      menuSuspensions.set(format, { ...previous, pending: false, checked: Date.now() });
+    }
+  }
+}
+
+function renderMenuSuspensions() {
+  if (!confirmDialog.open) return;
+  const formats = confirmDolbyAtmos ? ["flac", "atmos"] : ["flac"];
+  const blocked = (format) => Boolean(menuSuspensions.get(format)?.blocked);
+  const primary = confirmDialog.querySelector("#acceptDownload");
+  if (primary) {
+    primary.disabled = downloadSubmitting || !confirmTrackNumbers.length || formats.every(blocked);
+  }
+  for (const button of confirmDialog.querySelectorAll("[data-choose-format]")) {
+    button.disabled = downloadSubmitting || blocked(button.dataset.chooseFormat);
+  }
+  const yes = confirmDialog.querySelector("#formatConfirmYes");
+  if (yes) yes.disabled = downloadSubmitting || blocked(confirmPendingFormat || "flac");
+  const mainNotice = confirmDialog.querySelector("#downloadPauseNotice");
+  const pickerNotice = confirmDialog.querySelector("#formatPauseNotice");
+  if (mainNotice) {
+    const lines = formats.filter((format) => menuSuspensions.get(format)?.sources?.length)
+      .map((format) => `${format === "atmos" ? "Atmos" : "FLAC"} · ${pauseText(menuSuspensions.get(format))}`);
+    mainNotice.hidden = !lines.length;
+    mainNotice.textContent = lines.join("\n");
+    if (pickerNotice) {
+      const current = confirmPendingFormat && menuSuspensions.get(confirmPendingFormat);
+      pickerNotice.hidden = !(current?.sources?.length || lines.length);
+      pickerNotice.textContent = current?.sources?.length ? pauseText(current) : lines.join("\n");
+    }
+  }
+}
+
+function scheduleSuspensionTick() {
+  if (suspensionTimer !== null) return;
+  const menuHasPauses = [...menuSuspensions.values()].some((state) => state.sources?.length);
+  if (!pausedJobs.size && !(confirmDialog.open && menuHasPauses)) return;
+  suspensionTimer = setTimeout(() => {
+    suspensionTimer = null;
+    const now = Date.now();
+    const due = (state) => {
+      const deadlines = state.sources?.map((entry) => entry.deadline).filter(Boolean) || [];
+      return deadlines.some((deadline) => deadline > state.checked && deadline <= now)
+        || (!deadlines.some((deadline) => deadline > now) && now - state.checked >= 30000);
+    };
+    if (confirmDialog.open) {
+      for (const [format, state] of menuSuspensions) {
+        if (!state.pending && state.sources?.length && due(state) && now - state.checked > 1500) {
+          refreshMenuSuspension(format);
+        }
+      }
+      renderMenuSuspensions();
+    }
+    for (const [id, state] of pausedJobs) {
+      const row = document.querySelector(`[data-job="${id}"]`);
+      const counter = row?.querySelector("[data-job-pause]");
+      if (counter) counter.textContent = state.can_retry ? "Puoi riprovare il download." : pauseText(state);
+      const retry = row?.querySelector('[data-job-action="retry"]');
+      if (retry) retry.disabled = !state.can_retry || activeJobs.size > 0 || jobActions.has(id);
+      if (!state.pending && !state.can_retry && !jobActions.has(id) && due(state) && now - state.checked > 1500) {
+        refreshPausedJob(id, state);
+      }
+    }
+    scheduleSuspensionTick();
+  }, 1000);
+}
+
+async function refreshPausedJob(id, state) {
+  state.pending = true;
+  try {
+    const updated = withLocalDeadlines(await request(`/api/jobs/${id}/pause`));
+    if (pausedJobs.get(id) === state) Object.assign(state, updated);
+  } catch {
+    // Keep the last confirmed state and allow a later local refresh.
+  } finally {
+    state.pending = false;
+    state.checked = Date.now();
+  }
+}
+
 /** Open or close the Apple Music format picker overlay inside confirmDialog. */
 function openFormatPickerOverlay() {
+  refreshMenuSuspension("atmos");
   const overlay = confirmDialog.querySelector("#formatSheetOverlay");
   const pickerStep = confirmDialog.querySelector("#formatPickerStep");
   const confirmStep = confirmDialog.querySelector("#formatConfirmStep");
@@ -1555,6 +1701,7 @@ function openFormatPickerOverlay() {
   pickerStep.hidden = false;
   confirmStep.hidden = true;
   overlay.hidden = false;
+  renderMenuSuspensions();
 }
 
 function closeFormatPickerOverlay() {
@@ -1565,11 +1712,13 @@ function closeFormatPickerOverlay() {
 
 /** Submit the user's explicit confirmation and start polling the new download. */
 async function startDownload(audioFormat = "flac") {
-  if (!confirmCandidate) return;
+  if (!confirmCandidate || downloadSubmitting || menuSuspensions.get(audioFormat)?.blocked) return;
   if (!confirmTrackNumbers.length) {
     showToast("Seleziona almeno una traccia.");
     return;
   }
+  downloadSubmitting = true;
+  renderMenuSuspensions();
   const button = document.querySelector("#acceptDownload");
   if (button) {
     button.disabled = true;
@@ -1588,9 +1737,8 @@ async function startDownload(audioFormat = "flac") {
   } catch (error) {
     showToast(error.message);
   } finally {
-    if (button) {
-      syncModalTrackSelection(confirmDialog.dataset.allOwned === "true");
-    }
+    downloadSubmitting = false;
+    if (button) syncModalTrackSelection(confirmDialog.dataset.allOwned === "true");
   }
 }
 
@@ -1611,44 +1759,92 @@ function showNewDownload({ id, job }) {
   pollJob(id);
 }
 
-/** Poll one job until lucidadl reports completion or an error. */
+function applyJobBrowserStatus(job) {
+  if (!(job.browser_snapshot < lastAccessStatus.browser_snapshot)) {
+    applyAccessState({
+      ...lastAccessStatus,
+      browser_snapshot: job.browser_snapshot,
+      cloudflare_required: Boolean(job.cloudflare_required),
+      verification_request_id: job.verification_request_id,
+      verification_job_id: job.verification_job_id,
+      vnc_ready: Boolean(job.vnc_ready),
+      remote_browser_url: job.remote_browser_url || lastAccessStatus.remote_browser_url,
+    });
+  }
+}
+
+function updateJob(job) {
+  applyJobBrowserStatus(job);
+  if (job.status === "paused") {
+    pausedJobs.set(job.id, { ...withLocalDeadlines(job.pause), checked: Date.now() });
+    scheduleSuspensionTick();
+  } else {
+    pausedJobs.delete(job.id);
+  }
+  renderJob(job);
+  if (!["complete", "error", "cancelled", "paused"].includes(job.status)) return;
+  activeJobs.delete(job.id);
+  if (job.status === "complete") {
+    invalidateStore();
+    void Promise.allSettled([loadRecent(), loadAccessStatus()]);
+    const partial = Object.values(job.tracks || {}).some((track) => track.phase === "error");
+    showToast(partial ? "Download parziale. Alcune tracce non sono state pubblicate."
+      : job.format === "atmos" ? job.logs?.at(-1) || "Download completato." : "Download completato.");
+  } else if (job.status === "error") {
+    showToast(jobErrorMessage(job));
+    loadAccessStatus();
+  }
+}
+
 async function pollJob(jobId) {
+  if (!activeJobs.has(jobId)) return;
+  const revision = jobRevisions.get(jobId);
   try {
     const job = await request(`/api/jobs/${jobId}`);
-    if (!(job.browser_snapshot < lastAccessStatus.browser_snapshot)) {
-      applyAccessState({
-        ...lastAccessStatus,
-        browser_snapshot: job.browser_snapshot,
-        cloudflare_required: Boolean(job.cloudflare_required),
-        verification_request_id: job.verification_request_id,
-        vnc_ready: Boolean(job.vnc_ready),
-        remote_browser_url: job.remote_browser_url || lastAccessStatus.remote_browser_url,
-      });
-    }
-    renderJob(job);
-    if (["complete", "error"].includes(job.status)) {
-      activeJobs.delete(jobId);
-      if (job.status === "complete") {
-        invalidateStore();
-        void Promise.allSettled([loadRecent(), loadAccessStatus()]);
-        const partial = Object.values(job.tracks || {}).some((track) => track.phase === "error");
-        showToast(partial ? "Download parziale. Alcune tracce non sono state pubblicate."
-          : job.format === "atmos" ? job.logs?.at(-1) || "Download completato." : "Download completato.");
-      } else {
-        showToast([job.error || "Download non riuscito.", job.browser_error, job.browser_viewer_reason].filter(Boolean).join(" "));
-        await loadAccessStatus();
-      }
-      const finished = document.querySelectorAll("#jobList [data-finished]");
-      Array.from(finished).slice(3).forEach((row) => row.remove());
-      return;
+    if (activeJobs.has(jobId) && revision === jobRevisions.get(jobId) && !jobActions.has(jobId)) updateJob(job);
+  } catch (error) {
+    if (!activeJobs.has(jobId) || revision !== jobRevisions.get(jobId)) return;
+    showToast(error.message);
+    loadAccessStatus();
+  }
+  if (activeJobs.has(jobId)) setTimeout(() => pollJob(jobId), 1200);
+}
+
+function jobErrorMessage(job) {
+  if (job.verification_status === "failed") return "La verifica automatica non è riuscita.";
+  if (/quality_unavailable|no_atmos_stream/.test(job.error || "")) return "La qualità richiesta non è disponibile.";
+  return "Download non riuscito. Consulta i dettagli.";
+}
+
+async function actOnJob(button) {
+  const row = button.closest("[data-job]");
+  if (!row) return;
+  const id = row.dataset.job;
+  const action = button.dataset.jobAction;
+  if (jobActions.has(id)) return;
+  if (action === "cancel" && !window.confirm("Annullare il download?")) return;
+  jobActions.add(id);
+  jobRevisions.set(id, (jobRevisions.get(id) || 0) + 1);
+  button.disabled = true;
+  try {
+    if (action === "remove") {
+      await request(`/api/jobs/${id}`, { method: "DELETE" });
+      row.remove();
+      const list = document.querySelector("#jobList");
+      if (!list.children.length) list.innerHTML = '<p class="empty-state">Nessun download in corso.</p>';
+      jobRevisions.delete(id);
+    } else {
+      const result = await request(`/api/jobs/${id}/${action}`, { method: "POST" });
+      if (action === "retry") showNewDownload(result);
+      else updateJob(result);
     }
   } catch (error) {
     showToast(error.message);
-    activeJobs.delete(jobId);
-    loadAccessStatus();
-    return;
+    if (action === "retry" && pausedJobs.has(id)) refreshPausedJob(id, pausedJobs.get(id));
+  } finally {
+    jobActions.delete(id);
+    button.disabled = false;
   }
-  setTimeout(() => pollJob(jobId), 1200);
 }
 
 /** Update the download queue with status, progress bars, and recent log lines. */
@@ -1667,13 +1863,17 @@ function renderJob(job) {
   const allTracks = Object.values(job.tracks || {});
   const completed = allTracks.filter((track) => track.phase === "complete").length;
   const finalizing = allTracks.some((track) => track.phase === "finalizing");
-  const terminal = job.status === "complete" || job.status === "error";
+  const terminal = ["complete", "error", "cancelled"].includes(job.status);
+  const paused = pausedJobs.get(job.id);
   row.toggleAttribute("data-finished", terminal);
   const status = ({
     queued: "In coda",
     downloading: finalizing ? "Finalizzazione" : "Download in corso",
     complete: completed < allTracks.length ? "Parziale" : "Completato",
     error: "Non riuscito",
+    paused: "Sospeso",
+    cancelling: "Annullamento…",
+    cancelled: "Annullato",
   })[job.status] || job.status;
   const albumProgress = allTracks.length > 1 ? ` · ${completed}/${allTracks.length} tracce` : "";
   const tracks = allTracks.map((track) => {
@@ -1693,19 +1893,28 @@ function renderJob(job) {
   const verification = {
     automatic: "Verifica automatica in corso",
     manual: job.cloudflare_required && job.vnc_ready
-      ? "Verifica manuale disponibile · Browser virtuale pronto" : "In attesa del browser virtuale",
+      ? "Verifica manuale richiesta · Browser virtuale pronto" : "Verifica manuale richiesta · browser in attesa",
     complete: "Verifica completata",
     failed: "Verifica fallita",
     backoff: "Verifica sospesa temporaneamente",
   }[job.verification_status];
-  const logs = [...(job.logs || []).slice(-5), job.browser_error, job.browser_viewer_reason]
+  const logs = [...(job.logs || []), job.error, job.browser_error, job.browser_viewer_reason]
     .filter(Boolean).map(escapeHtml).join("\n");
   const detailsOpen = row.querySelector("details")?.open ? " open" : "";
   row.innerHTML = `
     <div class="job-header"><strong>${escapeHtml(job.title)} · ${escapeHtml(job.artist)}</strong><span class="job-status">${escapeHtml(status + albumProgress)}</span></div>
-    ${verification ? `<p class="job-verification">${escapeHtml(verification)}</p>` : ""}
+    ${paused
+      ? `<p class="job-warning">Verifica temporaneamente sospesa. <span data-job-pause>${escapeHtml(paused.can_retry ? "Puoi riprovare il download." : pauseText(paused))}</span></p>`
+      : verification ? `<p class="job-verification">${escapeHtml(verification)}</p>` : ""}
     ${tracks}
-    ${job.status === "error" && job.error ? `<p class="job-error">${escapeHtml(job.error)}</p>` : ""}
+    ${job.status === "error" ? `<p class="job-error">${escapeHtml(jobErrorMessage(job))}</p>` : ""}
+    <div class="job-actions">
+      ${paused ? `<button class="text-button" type="button" data-job-action="retry"${paused.can_retry && !activeJobs.size ? "" : " disabled"}>Riprova download</button>` : ""}
+      ${terminal
+        ? '<button class="text-button" type="button" data-job-action="remove">Rimuovi</button>'
+        : job.status !== "cancelling" && job.can_cancel !== false
+          ? '<button class="text-button" type="button" data-job-action="cancel">Annulla download</button>' : ""}
+    </div>
     ${logs ? `<details class="job-details"${detailsOpen}><summary>Dettagli</summary><pre class="job-log">${logs}</pre></details>` : ""}`;
   return row;
 }
@@ -1926,6 +2135,7 @@ function bindEvents() {
         }
         if (pickerStep) pickerStep.hidden = true;
         if (confirmStep) confirmStep.hidden = false;
+        renderMenuSuspensions();
         return;
       }
       if (event.target.closest("#formatConfirmYes")) {
@@ -2368,13 +2578,26 @@ async function initialize() {
   initSplash();
   prepareStoreSkeletons();
   watchStoreVisibility();
+  document.querySelector("#jobList").addEventListener("click", (event) => {
+    const button = event.target.closest("[data-job-action]");
+    if (button) actOnJob(button);
+  });
   syncRemoteBrowserLinks();
   const cloudflareModalClose = document.querySelector("#cloudflareModalClose");
   const cloudflareModal = document.querySelector("#cloudflare-modal");
   if (cloudflareModalClose && cloudflareModal) {
-    cloudflareModalClose.addEventListener("click", () => {
+    const dismissVerification = () => {
       cloudflareModalDismissed = true;
+      if (cloudflareModal.open) cloudflareModal.close();
       cloudflareModal.hidden = true;
+    };
+    cloudflareModalClose.addEventListener("click", dismissVerification);
+    document.querySelector("#cloudflareCancelDownload").addEventListener("click", (event) => {
+      actOnJob(event.currentTarget);
+    });
+    cloudflareModal.addEventListener("cancel", (event) => {
+      event.preventDefault();
+      dismissVerification();
     });
   }
   bindEvents();
