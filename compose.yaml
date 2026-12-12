@@ -1,16 +1,17 @@
+name: proxi-library-ui
 services:
-  proxi-library:
+  proxi-library-ui:
     image: ghcr.io/sx273/proxi-library:newengine-ui
     build: .
-    container_name: proxi-library
+    container_name: proxi-library-ui
     restart: unless-stopped
     shm_size: "512m"
     ports:
-      - "${APP_PORT:-6067}:6067"
+      - "${UI_APP_PORT:-6068}:6067"
     environment:
       LUCIDADL_HOME: /data/lucidadl
       DASHBOARD_DATA: /data/dashboard
       MUSIC_ROOT: /music
     volumes:
       - "${MUSIC_LIBRARY_PATH:-./music}:/music"
-      - "${APP_DATA_PATH:-./app-data}:/data"
+      - "${UI_APP_DATA_PATH:-./app-data-ui}:/data"

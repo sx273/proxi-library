@@ -1,13 +1,13 @@
-name: proxi-library-mornye
+name: proxi-library-mornye-ui
 services:
-  proxi-library-mornye:
+  proxi-library-mornye-ui:
     image: ghcr.io/sx273/proxi-library:newengine-ui
-    container_name: proxi-library-mornye
+    container_name: proxi-library-mornye-ui
     restart: unless-stopped
     network_mode: bridge
     shm_size: "512m"
     ports:
-      - "6069:6067"
+      - "6070:6067"
     environment:
       LUCIDADL_HOME: /data/lucidadl
       MORNYE_DATA_DIR: /data/mornye
@@ -15,19 +15,20 @@ services:
       MUSIC_ROOT: /music
     volumes:
       - /DATA/Media/Music:/music
-      - /DATA/AppData/proxi-library-mornye:/data
+      # Prima del primo avvio, arrestare il container stabile e copiare la sua AppData nella directory UI.
+      - /DATA/AppData/proxi-library-mornye-ui:/data
 
 x-casaos:
   architectures:
     - amd64
     - arm64
-  main: proxi-library-mornye
-  port_map: "6069"
+  main: proxi-library-mornye-ui
+  port_map: "6070"
   scheme: http
   index: /
   icon: https://cdn-icons-png.flaticon.com/512/465/465596.png
   title:
-    en_US: Proxi Library (Mornye)
+    en_US: Proxi Library (UI)
   tagline:
     en_US: Music search and download dashboard
   category: Media
