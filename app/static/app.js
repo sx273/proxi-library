@@ -765,19 +765,30 @@ function startArtistAutoAdvance() {
 }
 
 /** ---------- Store Cards, Consigliati per te (3x6) & Brani casuali ---------- */
+function ownershipLabel(item, detail = false) {
+  const match = item.ownership;
+  if (!match) return item.already_downloaded ? "Già presente" : "";
+  const formats = (match.formats || []).map(format => ({ flac: "FLAC", atmos: "Atmos", other: "Altro formato" })[format]);
+  if (formats.length) return formats.includes("FLAC") && formats.includes("Atmos")
+    ? "FLAC + Atmos" : formats.join(" + ");
+  if (match.present && match.total) return `${match.present}/${match.total}`;
+  if (match.present) return `${match.present} in libreria`;
+  if (match.status === "present") return "In libreria";
+  return detail && ["uncertain", "unknown"].includes(match.status) ? "Possesso da verificare" : "";
+}
+
 function storeCardMarkup(item) {
   const isTrack = item.kind === "track";
   const badge = isTrack ? "Brano" : "Album";
   const previewKey = `store:${item.id}`;
+  const ownedLabel = ownershipLabel(item);
   const isDownloaded = Boolean(item.already_downloaded);
   const playBtn = isTrack
     ? `<button class="card-play-btn" type="button" data-action="play" data-item-id="${escapeHtml(item.id)}" data-preview-key="${escapeHtml(previewKey)}" aria-label="Anteprima ${escapeHtml(item.title)}">${PLAY_ICON_SVG}</button>`
     : "";
-  const quickAction = isDownloaded
-    ? `<button class="card-quick-add is-downloaded" type="button" disabled aria-label="Già presente" title="Già presente">✓</button>`
-    : `<button class="card-quick-add" type="button" data-action="quick-add" data-item-id="${escapeHtml(item.id)}" aria-label="Scarica ${escapeHtml(item.title)}" title="Scarica">+</button>`;
-  const downloadedTag = isDownloaded && !isTrack
-    ? `<span class="downloaded-badge card-downloaded-badge">Già presente</span>`
+  const quickAction = `<button class="card-quick-add" type="button" data-action="quick-add" data-item-id="${escapeHtml(item.id)}" aria-label="Scarica ${escapeHtml(item.title)}" title="Scarica">+</button>`;
+  const downloadedTag = ownedLabel
+    ? `<span class="downloaded-badge card-downloaded-badge">${escapeHtml(ownedLabel)}</span>`
     : "";
   return `<article class="store-card${isDownloaded ? " is-downloaded" : ""}" data-item-id="${escapeHtml(item.id)}">
     <div class="store-card-media" data-action="inspect" data-item-id="${escapeHtml(item.id)}">
@@ -840,15 +851,13 @@ function renderRandomTracks(items) {
   list.innerHTML = items
     .map((item) => {
       const previewKey = `store:${item.id}`;
-      const isDownloaded = Boolean(item.already_downloaded);
-      const addControl = isDownloaded
-        ? `<span class="downloaded-badge">Già presente</span>`
-        : `<button class="row-add-btn" type="button" data-action="quick-add" data-item-id="${escapeHtml(item.id)}" aria-label="Scarica ${escapeHtml(item.title)}" title="Scarica">+</button>`;
+      const ownedLabel = ownershipLabel(item);
+      const addControl = `<button class="row-add-btn" type="button" data-action="quick-add" data-item-id="${escapeHtml(item.id)}" aria-label="Scarica ${escapeHtml(item.title)}" title="Scarica">+</button>`;
       return `<article class="random-track-row" data-item-id="${escapeHtml(item.id)}">
         ${artworkMarkup(item.artwork_url, item.title)}
         <div class="track-row-meta">
           <p class="track-row-title">${escapeHtml(item.title)}</p>
-          <p class="track-row-artist">${escapeHtml(item.artist)}${item.album ? ` · ${escapeHtml(item.album)}` : ""}</p>
+          <p class="track-row-artist">${escapeHtml(item.artist)}${item.album ? ` · ${escapeHtml(item.album)}` : ""}${ownedLabel ? ` · ${escapeHtml(ownedLabel)}` : ""}</p>
         </div>
         <button class="row-play-btn" type="button" data-action="play" data-item-id="${escapeHtml(item.id)}" data-preview-key="${escapeHtml(previewKey)}" aria-label="Anteprima ${escapeHtml(item.title)}">${PLAY_ICON_SVG}</button>
         ${addControl}
@@ -1159,11 +1168,7 @@ function loadStoreDiscover({ refresh = false } = {}) {
 /** ---------- Quick Download (+) & Store Album Preview Modal ---------- */
 async function quickDownloadItem(item, triggerButton) {
   if (!item) return;
-  if (item.already_downloaded) {
-    showToast("Brano o album già presente in libreria.");
-    return;
-  }
-  if (item.kind === "album") {
+  if (item.kind === "album" || item.already_downloaded) {
     await openStoreAlbumModal(item, triggerButton);
     return;
   }
@@ -1176,6 +1181,10 @@ async function quickDownloadItem(item, triggerButton) {
 
   try {
     const preview = await request(`/api/candidates/${item.id}/preview`, { method: "POST" });
+    if (preview.already_downloaded || preview.dolby_atmos) {
+      await openStoreAlbumModal(item, triggerButton, preview);
+      return;
+    }
     const numbers = (preview.tracks || [])
       .filter((t) => t.available)
       .map((t) => t.number);
@@ -1305,6 +1314,7 @@ function renderConfirmSheet({
   confirmDolbyAtmos = Boolean(dolbyAtmos);
   confirmPendingFormat = null;
   confirmDialog.dataset.allOwned = allAlreadyOwned ? "true" : "false";
+  confirmDialog.dataset.manualSelection = String(Boolean(selectedNumbers));
   const mornye = currentSettings.service === "proxi-mornye";
   const dual = mornye && confirmDolbyAtmos;
   const heroArt = artworkUrl
@@ -1413,7 +1423,7 @@ function renderConfirmSheet({
   }
 }
 
-async function openStoreAlbumModal(item, origin) {
+async function openStoreAlbumModal(item, origin, loadedPreview = null) {
   if (!item) return;
   albumPreviewRequest?.abort();
   const controller = new AbortController();
@@ -1437,10 +1447,10 @@ async function openStoreAlbumModal(item, origin) {
 
   try {
     const fromHistory = origin?.hasAttribute("data-open");
-    const preview = await loadPanelPreview(item, fromHistory, controller.signal);
+    const preview = loadedPreview || await loadPanelPreview(item, fromHistory, controller.signal);
     if (!isCurrent()) return;
     if (fromHistory || origin?.matches(".result-row")) {
-      item = { ...item, id: preview.id || item.id };
+      item = { ...item, id: preview.id || item.id, identity: preview.identity || item.identity };
       confirmCandidate = item.id;
       rememberSearch(item);
     }
@@ -1450,7 +1460,7 @@ async function openStoreAlbumModal(item, origin) {
     renderConfirmSheet({
       title: preview.title,
       artist: preview.artist,
-      meta: `${preview.tracks.length} ${label} · ${availableCount} disponibili`,
+      meta: [`${preview.tracks.length} ${label} · ${availableCount} disponibili`, ownershipLabel(preview, true)].filter(Boolean).join(" · "),
       artworkUrl: artUrl,
       tracks: preview.tracks,
       allAlreadyOwned: Boolean(preview.already_downloaded),
@@ -1493,8 +1503,9 @@ function resultMarkup(result, index) {
   const playBtn = !album
     ? `<button class="row-play-btn" type="button" data-preview-key="${escapeHtml(previewKey)}" data-title="${escapeHtml(result.title)}" data-artist="${escapeHtml(result.artist)}" data-artwork="${escapeHtml(result.artwork_url || "")}" data-preview-url="${escapeHtml(result.preview_url || "")}" aria-label="Anteprima ${escapeHtml(result.title)}">${PLAY_ICON_SVG}</button>`
     : "";
-  const downloadedBadge = isDownloaded
-    ? `<span class="downloaded-badge">Già presente</span>`
+  const ownedLabel = ownershipLabel(result);
+  const downloadedBadge = ownedLabel
+    ? `<span class="downloaded-badge">${escapeHtml(ownedLabel)}</span>`
     : "";
   return `<article class="result-row" data-candidate="${escapeHtml(result.id)}" style="animation-delay:${Math.min(index * 30, 240)}ms">
     ${artworkMarkup(result.artwork_url, result.title)}
@@ -1566,22 +1577,20 @@ async function searchMusic(query) {
 /** Render the track list returned by the selected result's preview (with 30s audio play button). */
 function trackMarkup(track, selectable) {
   const number = String(track.number).padStart(2, "0");
-  const isOwned = Boolean(track.already_downloaded);
-  const statusTag = !track.available
-    ? ' <span class="track-unavailable">non disponibile</span>'
-    : isOwned
-      ? ' <span class="downloaded-badge">Già presente</span>'
-      : "";
+  const ownedLabel = ownershipLabel(track, true);
+  const statusTag = [
+    ownedLabel && ` <span class="downloaded-badge">${escapeHtml(ownedLabel)}</span>`,
+    !track.available && ' <span class="track-unavailable">non disponibile</span>',
+  ].filter(Boolean).join("");
   const title = `${escapeHtml(track.title)}${statusTag}`;
   const previewKey = `track:${selectable ? confirmCandidate : ""}:${track.number}:${track.artist}:${track.title}`;
   const playBtn = `<button class="track-mini-play" type="button" data-preview-key="${escapeHtml(previewKey)}" data-title="${escapeHtml(track.title)}" data-artist="${escapeHtml(track.artist)}" data-artwork="${escapeHtml(track.artwork_url || "")}" data-preview-url="${escapeHtml(track.preview_url || "")}" aria-label="Anteprima ${escapeHtml(track.title)}">${PLAY_ICON_SVG}</button>`;
 
   if (selectable) {
-    const allowAtmosRedownload = currentSettings.service === "proxi-mornye" && confirmDolbyAtmos;
-    const canDownload = track.available && (!isOwned || allowAtmosRedownload);
+    const formats = track.ownership?.formats || [];
     return `<li class="sheet-track">
       <div class="track-pick">
-        <input class="track-choice" aria-label="Seleziona ${escapeHtml(track.title)}" type="checkbox" value="${track.number}" ${canDownload ? "checked" : "disabled"}>
+        <input class="track-choice" aria-label="Seleziona ${escapeHtml(track.title)}" type="checkbox" value="${track.number}" data-owned-formats="${escapeHtml(formats.join(" "))}" ${!track.available ? "disabled" : formats.includes("flac") ? "" : "checked"}>
         <span class="track-number">${number}</span>
         <span class="track-copy"><span class="track-title">${title}</span><span class="track-artist">${escapeHtml(track.artist)}</span></span>
         ${playBtn}
@@ -1632,9 +1641,18 @@ function collectionArtworkMarkup(preview, compact = false) {
 /** Resolve a search candidate and open it in the Apple Music full-screen sheet. */
 const historyKey = "proxi.recentSearches.v1";
 let recentSearches = [];
+const historyOwnership = new WeakMap();
 const historyList = document.querySelector("#historyList");
 
 function sameRecording(a, b) {
+  if (a.kind !== b.kind) return false;
+  for (const key of ["isrc", "musicbrainz_recording_id", "catalog"]) {
+    if (a.identity?.[key] && b.identity?.[key]) {
+      if (key !== "catalog" || a.identity.catalog.split(":")[0] === b.identity.catalog.split(":")[0]) {
+        return a.identity[key] === b.identity[key];
+      }
+    }
+  }
   return ["kind", "artist", "title", "album"].every(field =>
     (a[field] || "").trim().toLowerCase() === (b[field] || "").trim().toLowerCase());
 }
@@ -1647,7 +1665,7 @@ function renderHistory() {
         ${artworkMarkup(item.artwork_url)}
         <span><strong>${escapeHtml(item.title)}</strong>
           <small>${item.kind === "album" ? "Album" : "Brano"} · ${escapeHtml(item.artist)}</small>
-          <small>${escapeHtml(serviceName(item.service))}</small></span>
+          <small>${escapeHtml(serviceName(item.service))}${historyOwnership.has(item) ? ` · ${escapeHtml(historyOwnership.get(item))}` : ""}</small></span>
       </button>
       <button class="history-remove" data-remove="${index}" aria-label="Rimuovi ${escapeHtml(item.title)}">×</button>
     </div>`).join("") || '<p class="empty-state">Qui troverai gli album e i brani aperti da Cerca.</p>';
@@ -1663,9 +1681,32 @@ function saveHistory(items) {
   renderHistory();
 }
 
-function rememberSearch({ id, title, artist, kind, album, artwork_url }) {
-  const item = { id, title, artist, kind, album, artwork_url, service: currentSettings.service };
+function rememberSearch({ id, title, artist, kind, album, artwork_url, identity }) {
+  const item = { id, title, artist, kind, album, artwork_url, identity, service: currentSettings.service };
   saveHistory([item, ...recentSearches.filter(old => !sameRecording(old, item))]);
+}
+
+async function refreshHistoryOwnership() {
+  const items = recentSearches.slice();
+  if (!items.length) return;
+  try {
+    const payload = await request("/api/library/ownership", {
+      method: "POST",
+      body: JSON.stringify(items.map(item => ({
+        ...item.identity, title: item.title, artist: item.artist, album: item.album,
+        kind: item.kind, service: item.service,
+      }))),
+    });
+    if (screen !== "history") return;
+    items.forEach((item, index) => {
+      const label = ownershipLabel({ ownership: payload.ownership[index] });
+      if (label) historyOwnership.set(item, label);
+      else historyOwnership.delete(item);
+    });
+    renderHistory();
+  } catch {
+    // Recenti remains usable while the local index is unavailable.
+  }
 }
 
 function bindHistory() {
@@ -1884,7 +1925,9 @@ function renderMenuSuspensions() {
   const blocked = (format) => Boolean(menuSuspensions.get(format)?.blocked);
   for (const button of confirmDialog.querySelectorAll("[data-choose-format]")) {
     const format = button.dataset.chooseFormat;
-    button.disabled = downloadSubmitting || !confirmTrackNumbers.length || blocked(format)
+    const selected = confirmDialog.dataset.manualSelection === "true"
+      ? confirmTrackNumbers.length : defaultFormatChoices(format).length;
+    button.disabled = downloadSubmitting || !selected || blocked(format)
       || (format === "atmos" && !confirmDolbyAtmos);
   }
   const yes = confirmDialog.querySelector("#formatConfirmYes");
@@ -1951,11 +1994,24 @@ async function refreshPausedJob(id, state) {
   }
 }
 
+function defaultFormatChoices(format) {
+  return [...confirmDialog.querySelectorAll(".track-choice:not(:disabled)")].filter(
+    choice => !choice.dataset.ownedFormats.split(" ").includes(format)
+  );
+}
+
+function isRedownload(format) {
+  return [...confirmDialog.querySelectorAll(".track-choice:checked")].some(
+    choice => choice.dataset.ownedFormats.split(" ").includes(format)
+  );
+}
+
 function openFormatPickerOverlay(format) {
   confirmPendingFormat = format;
   confirmDialog.querySelector("#formatConfirmText").textContent = format === "atmos"
     ? "Scaricare in Dolby Atmos? Priorità Amazon E-AC-3, poi Apple Music e TIDAL. Saranno salvati solo file con JOC verificato."
     : "Sei sicuro di voler scaricare in FLAC?";
+  if (isRedownload(format)) confirmDialog.querySelector("#formatConfirmText").textContent += " La selezione include tracce già presenti in questo formato.";
   confirmDialog.querySelector("#formatSheetOverlay").hidden = false;
   confirmDialog.querySelector(".sheet-scroll").inert = true;
   renderMenuSuspensions();
@@ -1989,6 +2045,7 @@ async function startDownload(audioFormat = "flac") {
       body: JSON.stringify({
         track_numbers: confirmTrackNumbers,
         format: audioFormat === "atmos" ? "atmos" : "flac",
+        redownload: isRedownload(audioFormat),
       }),
     });
     showToast("Download avviato sul server.");
@@ -2417,8 +2474,16 @@ function bindEvents() {
     const formatButton = event.target.closest("[data-choose-format]");
     if (formatButton) {
       if (formatButton.disabled) return;
-      if (currentSettings.service === "proxi-mornye" && confirmDolbyAtmos) {
-        openFormatPickerOverlay(formatButton.dataset.chooseFormat);
+      const format = formatButton.dataset.chooseFormat;
+      if (confirmDialog.dataset.manualSelection !== "true") {
+        const defaults = new Set(defaultFormatChoices(format));
+        confirmDialog.querySelectorAll(".track-choice:not(:disabled)").forEach(
+          choice => { choice.checked = defaults.has(choice); }
+        );
+        syncModalTrackSelection();
+      }
+      if ((currentSettings.service === "proxi-mornye" && confirmDolbyAtmos) || isRedownload(format)) {
+        openFormatPickerOverlay(format);
       } else {
         startDownload("flac");
       }
@@ -2426,6 +2491,7 @@ function bindEvents() {
     }
     const bulk = event.target.closest("#sheetToggleSelectAll, #sheetClearSelection");
     if (bulk) {
+      confirmDialog.dataset.manualSelection = "true";
       confirmDialog.querySelectorAll(".track-choice:not(:disabled)").forEach(choice => {
         choice.checked = bulk.id === "sheetToggleSelectAll";
       });
@@ -2453,6 +2519,7 @@ function bindEvents() {
   confirmDialog.addEventListener("change", (event) => {
     if (!confirmIsInteractiveAlbum) return;
     if (event.target.matches(".track-choice")) {
+      confirmDialog.dataset.manualSelection = "true";
       syncModalTrackSelection(confirmDialog.dataset.allOwned === "true");
     }
   });
@@ -2859,6 +2926,7 @@ function navigate(next, reset = false) {
   screenMotion?.cancel();
   document.getElementById(screen).hidden = true;
   screen = next;
+  if (next === "history") void refreshHistoryOwnership();
   document.body.dataset.screen = next;
   const panel = document.getElementById(next);
   panel.hidden = false;

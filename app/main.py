@@ -38,7 +38,7 @@ from lucidadl.session import (
     load_clearance,
 )
 
-from app.services import mornye_service
+from app.services import library_intelligence as intelligence, mornye_service
 
 
 APP_DIR = Path(__file__).resolve().parent
@@ -48,9 +48,7 @@ NAVIDROME_MUSIC_ROOT = os.environ.get("NAVIDROME_MUSIC_ROOT", "").strip()
 SETTINGS_FILE = DATA_DIR / "settings.json"
 DATABASE_FILE = DATA_DIR / "dashboard.sqlite3"
 ALLOWED_SERVICES = {"amazon", "proxi-mornye"}
-AUDIO_EXTENSIONS = {".flac", ".mp3", ".m4a", ".aac", ".ogg", ".opus", ".wav", ".alac"}
 CANDIDATE_TTL_SECONDS = 15 * 60
-LIBRARY_CACHE_TTL_SECONDS = 180
 PREVIEW_CACHE_TTL_SECONDS = 30 * 60
 STORE_CACHE_TTL_SECONDS = 5 * 60
 NOVNC_DIR = Path(os.environ.get("NOVNC_DIR", "/usr/share/novnc"))
@@ -200,10 +198,13 @@ _connectivity_cache: dict[str, Any] = {"checked_at": 0.0, "online": True}
 _artwork_cache: dict[tuple[str, str], list[dict[str, Any]]] = {}
 _preview_cache: dict[tuple[str, str], tuple[float, str]] = {}
 _preview_requests: dict[tuple[str, str], asyncio.Task[str]] = {}
-_library_cache: dict[str, Any] = {"checked_at": 0.0, "data": None, "generation": 0}
+_library_cache: dict[str, Any] = {"data": None}
 _artist_info_cache: dict[str, tuple[float, dict[str, Any]]] = {}
 _store_cache: dict[tuple[str, str, str, str], tuple[float, dict[str, Any]]] = {}
-_store_scan_task: asyncio.Task | None = None
+_library_worker: asyncio.Task | None = None
+_library_wakeup = asyncio.Event()
+_library_paths: set[str] = set()
+_coverage_tracklists: dict[tuple[str, str], tuple[float, list, bool]] = {}
 _artist_releases_cache: dict[tuple[str, str], tuple[float, list[dict[str, Any]]]] = {}
 
 FALLBACK_ARTISTS = [
@@ -250,6 +251,7 @@ class DownloadRequest(BaseModel):
 
     track_numbers: list[int] | None = None
     format: str = "flac"
+    redownload: bool = False
 
 
 def _ensure_storage() -> None:
@@ -591,18 +593,16 @@ def _strip_track_prefix(stem: str) -> str:
 
 
 def _core_title(value: str) -> str:
-    """Strip common featured/edition annotations for resilient library matching."""
+    """Strip common featured/edition annotations for the existing preview lookup."""
     stripped = _EDITION_SUFFIX_RE.sub("", value).strip()
     return stripped or value.strip()
 
 
-def _invalidate_library_cache() -> None:
-    """Clear cached Navidrome library and store discovery results after downloads."""
-    global _store_scan_task
-    _store_scan_task = None
-    _library_cache.update(checked_at=0.0, data=None, generation=_library_cache["generation"] + 1)
-    _store_cache.clear()
-    _artist_releases_cache.clear()
+def _invalidate_library_cache(paths=()) -> None:
+    """Queue published paths without invalidating provider data."""
+    _library_paths.update(map(str, paths))
+    if paths:
+        _library_wakeup.set()
 
 
 def _library_scan_roots() -> list[Path]:
@@ -619,10 +619,10 @@ def _library_scan_roots() -> list[Path]:
             resolved = root.resolve()
         except OSError:
             continue
-        if resolved.is_dir() and not any(
+        if not any(
             resolved == existing or existing in resolved.parents for existing in unique
         ):
-            # If parent precedes child, replace child; if child came first, keep both deduplicated via visited dirs.
+            # Preserve child-root hints when the parent is scanned later.
             unique.append(resolved)
     return unique
 
@@ -662,133 +662,48 @@ def _parse_audio_path(
     return artist, album, title
 
 
-def _scan_navidrome_library(force: bool = False) -> dict[str, Any]:
-    """Recursively index Navidrome audio files and SQLite download history."""
-    now = time.monotonic()
-    generation = _library_cache["generation"]
-    if (
-        not force
-        and _library_cache["data"] is not None
-        and (now - _library_cache["checked_at"]) < LIBRARY_CACHE_TTL_SECONDS
-    ):
-        return _library_cache["data"]
+_library_index = intelligence.LibraryIndex(
+    (DATA_DIR / "library-intelligence.sqlite3").absolute(), _library_scan_roots, _parse_audio_path,
+)
 
-    artist_counts: dict[str, int] = {}
-    artist_display: dict[str, str] = {}
-    track_keys: set[tuple[str, str]] = set()
-    track_titles_no_artist: set[str] = set()
-    all_track_titles: set[str] = set()
-    album_keys: set[tuple[str, str]] = set()
-    scanned_files = 0
-    seen_files: set[Path] = set()
-    skip_dirs = {".git", "__pycache__", "node_modules", ".venv", "venv", "@eaDir", "#recycle"}
 
-    def record_entry(artist: str, album: str, title: str, kind: str = "track") -> None:
-        norm_a = _normalized_text(artist)
-        norm_t = _normalized_text(title)
-        norm_core_t = _normalized_text(_core_title(title))
-        norm_alb = _normalized_text(album)
-        norm_core_alb = _normalized_text(_core_title(album))
-        if norm_a and artist.strip().lower() not in _IGNORED_FOLDER_NAMES:
-            artist_counts[norm_a] = artist_counts.get(norm_a, 0) + 1
-            artist_display.setdefault(norm_a, artist.strip())
-        if kind == "album":
-            target_alb = norm_alb or norm_t
-            target_core_alb = norm_core_alb or norm_core_t
-            if target_alb:
-                album_keys.add((norm_a, target_alb))
-            if target_core_alb:
-                album_keys.add((norm_a, target_core_alb))
-            return
-        if norm_t:
-            all_track_titles.add(norm_t)
-            if norm_a:
-                track_keys.add((norm_a, norm_t))
-            else:
-                track_titles_no_artist.add(norm_t)
-        if norm_core_t:
-            all_track_titles.add(norm_core_t)
-            if norm_a:
-                track_keys.add((norm_a, norm_core_t))
-            else:
-                track_titles_no_artist.add(norm_core_t)
-        if norm_alb:
-            album_keys.add((norm_a, norm_alb))
-        if norm_core_alb:
-            album_keys.add((norm_a, norm_core_alb))
-
-    for root in _library_scan_roots():
+async def _run_library_index():
+    _library_cache["data"] = await asyncio.to_thread(_library_index.summary)
+    next_scan = time.monotonic()
+    while True:
+        paths = list(_library_paths)
+        _library_paths.difference_update(paths)
+        _library_wakeup.clear()
         try:
-            for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
-                dirnames[:] = [
-                    d for d in dirnames if not d.startswith(".") and d not in skip_dirs
-                ]
-                current_dir = Path(dirpath)
-                for filename in filenames:
-                    if Path(filename).suffix.lower() not in AUDIO_EXTENSIONS:
-                        continue
-                    file_path = current_dir / filename
-                    try:
-                        resolved_file = file_path.resolve()
-                    except OSError:
-                        resolved_file = file_path
-                    if resolved_file in seen_files:
-                        continue
-                    seen_files.add(resolved_file)
-                    scanned_files += 1
-                    try:
-                        rel = file_path.relative_to(root)
-                    except ValueError:
-                        rel = Path(filename)
-                    artist, album, title = _parse_audio_path(rel.parts)
-                    record_entry(artist, album, title, kind="track")
-        except OSError as exc:
-            logger.debug("Library scan skipped %s: %s", root, exc)
-
-    if DATABASE_FILE.is_file():
+            if time.monotonic() >= next_scan:
+                await asyncio.to_thread(_library_index.reconcile)
+                next_scan = time.monotonic() + 900 + random.uniform(0, 60)
+            if paths:
+                await asyncio.to_thread(_library_index.reconcile, paths)
+            summary = await asyncio.to_thread(_library_index.summary)
+            _library_cache["data"] = summary
+        except (OSError, sqlite3.Error):
+            logger.warning("Library index update failed", exc_info=True)
+            next_scan = time.monotonic() + 60
         try:
-            with sqlite3.connect(DATABASE_FILE) as connection:
-                connection.row_factory = sqlite3.Row
-                rows = connection.execute(
-                    "SELECT title, artist, album, kind, files FROM downloads"
-                ).fetchall()
-            for row in rows:
-                row_artist = str(row["artist"] or "")
-                row_title = str(row["title"] or "")
-                row_album = str(row["album"] or "")
-                row_kind = str(row["kind"] or "track")
-                primary_artist = row_artist.split(",")[0].strip() if row_artist else ""
-                record_entry(primary_artist, row_album, row_title, kind=row_kind)
-                try:
-                    files = json.loads(row["files"] or "[]")
-                except (ValueError, TypeError):
-                    files = []
-                if isinstance(files, list):
-                    for saved in files:
-                        saved_path = Path(str(saved))
-                        f_artist, f_album, f_title = _parse_audio_path(saved_path.parts[-3:])
-                        record_entry(f_artist or primary_artist, f_album or row_album, f_title, kind="track")
-        except sqlite3.Error as exc:
-            logger.debug("SQLite library scan error: %s", exc)
+            await asyncio.wait_for(_library_wakeup.wait(), max(0, next_scan - time.monotonic()))
+        except asyncio.TimeoutError:
+            pass
 
-    artists = [
-        {"name": artist_display[norm_a], "norm": norm_a, "count": count}
-        for norm_a, count in sorted(
-            artist_counts.items(), key=lambda entry: (-entry[1], artist_display[entry[0]].lower())
-        )
-    ]
-    data = {
-        "artists": artists,
-        "artist_names": [entry["name"] for entry in artists],
-        "track_keys": track_keys,
-        "track_titles_no_artist": track_titles_no_artist,
-        "all_track_titles": all_track_titles,
-        "album_keys": album_keys,
-        "scanned_files": scanned_files,
-    }
-    if _library_cache["generation"] == generation:
-        _library_cache.update(checked_at=now, data=data)
-    return data
+
+@app.on_event("startup")
+async def _start_library_index():
+    global _library_worker
+    _library_index.stop.clear()
+    _library_worker = asyncio.create_task(_run_library_index())
+
+
+@app.on_event("shutdown")
+async def _stop_library_index():
+    _library_index.stop.set()
+    if _library_worker:
+        _library_worker.cancel()
+        await asyncio.gather(_library_worker, return_exceptions=True)
 
 
 def _artists_match(norm_a: str, norm_b: str) -> bool:
@@ -807,40 +722,8 @@ def _is_owned(
     album: str = "",
     kind: str = "track",
 ) -> bool:
-    """Return True if the track or album already exists in Navidrome or SQLite."""
-    norm_t = _normalized_text(title)
-    norm_core_t = _normalized_text(_core_title(title))
-    norm_a = _normalized_text(artist)
-    norm_alb = _normalized_text(album)
-    if not norm_t and not norm_alb:
-        return False
-
-    if kind == "album":
-        if (norm_a, norm_t) in library["album_keys"] or (norm_a, norm_core_t) in library["album_keys"]:
-            return True
-        for lib_a, lib_alb in library["album_keys"]:
-            if not lib_alb:
-                continue
-            if norm_a and lib_a and not _artists_match(norm_a, lib_a):
-                continue
-            if difflib.SequenceMatcher(None, norm_core_t or norm_t, lib_alb).ratio() >= 0.88:
-                return True
-        return False
-
-    if (norm_a, norm_t) in library["track_keys"] or (norm_a, norm_core_t) in library["track_keys"]:
-        return True
-    if norm_t in library["track_titles_no_artist"] or norm_core_t in library["track_titles_no_artist"]:
-        return True
-    for lib_a, lib_t in library["track_keys"]:
-        if norm_a and lib_a and not _artists_match(norm_a, lib_a):
-            continue
-        if (
-            lib_t == norm_t
-            or lib_t == norm_core_t
-            or difflib.SequenceMatcher(None, norm_core_t or norm_t, lib_t).ratio() >= 0.90
-        ):
-            return True
-    return False
+    match = _library_index.match_many([({"title": title, "artist": artist, "album": album}, kind)])[0]
+    return match["status"] in {"present", "complete"}
 
 
 def _is_deezer_preview_url(url: str) -> bool:
@@ -1270,7 +1153,6 @@ async def update_settings(body: SettingsRequest) -> dict[str, str]:
     _write_settings(settings)
     _store_cache.clear()
     _artist_releases_cache.clear()
-    _invalidate_library_cache()
     return await get_settings()
 
 
@@ -1949,7 +1831,7 @@ def _register_candidate(
     service: str,
     artwork_url: str = "",
     preview_url: str = "",
-    library: dict[str, Any] | None = None,
+    match: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Store a verified lucida.to item in _candidates and return its public card payload."""
     item_copy = dict(item)
@@ -1960,14 +1842,8 @@ def _register_candidate(
     title = item_copy.get("title") or "Titolo sconosciuto"
     artist = item_copy.get("artist") or "Artista sconosciuto"
     album = item_copy.get("album") or ""
-    lib = library if library is not None else _scan_navidrome_library()
-    already_downloaded = _is_owned(
-        lib,
-        title=title,
-        artist=artist,
-        album=album,
-        kind=kind,
-    )
+    if match is None:
+        match = _card_matches([(kind, item_copy, service)])[0]
     candidate_id = uuid.uuid4().hex
     _candidates[candidate_id] = {
         "id": candidate_id,
@@ -1985,7 +1861,9 @@ def _register_candidate(
         "album": album,
         "artwork_url": item_copy.get("artwork_url", ""),
         "preview_url": item_copy.get("preview_url", ""),
-        "already_downloaded": already_downloaded,
+        **_public_ownership(match),
+        "identity": _public_identity(item_copy, kind),
+        "availability": {"flac": None, "atmos": True if item_copy.get("dolby_atmos") else None},
     }
 
 
@@ -2021,13 +1899,13 @@ async def _enrich_store_items(
         )
 
     artworks = await asyncio.gather(*(resolve_art(kind, item) for kind, item in pairs))
-    library = await _scan_store_library(False)
+    matches = await asyncio.to_thread(_card_matches, [(kind, item, service) for kind, item in pairs])
     return [
         _register_candidate(
             kind, item, service, artwork_url=art,
-            preview_url=str(item.get("preview_url") or ""), library=library
+            preview_url=str(item.get("preview_url") or ""), match=match
         )
-        for (kind, item), art in zip(pairs, artworks)
+        for (kind, item), art, match in zip(pairs, artworks, matches)
     ]
 
 
@@ -2201,7 +2079,7 @@ async def _build_artist_releases(
             if len(valid_items) == len(cached_items):
                 for item in valid_items:
                     _candidates[item["id"]]["expires_at"] = time.time() + CANDIDATE_TTL_SECONDS
-                return valid_items, False
+                return await asyncio.to_thread(_refresh_card_ownership, valid_items), False
 
     if service == "proxi-mornye":
         seen_queries: list[str] = [artist_name]
@@ -2295,10 +2173,7 @@ async def _cancel_on_disconnect(request: Request, operation):
 
 
 async def _scan_store_library(force: bool):
-    global _store_scan_task
-    if _store_scan_task is None or _store_scan_task.done():
-        _store_scan_task = asyncio.create_task(asyncio.to_thread(_scan_navidrome_library, force))
-    return await asyncio.shield(_store_scan_task)
+    return _library_cache["data"] or await asyncio.to_thread(_library_index.summary)
 
 
 @app.get("/api/store/artist-releases")
@@ -2327,7 +2202,7 @@ async def _store_artist_releases(artist: str, refresh: bool) -> dict[str, Any]:
         ):
             for item in cached_items:
                 _candidates[item["id"]]["expires_at"] = time.time() + CANDIDATE_TTL_SECONDS
-            return {"lucida_ready": True, "artist": artist_name, "releases": cached_items}
+            return {"lucida_ready": True, "artist": artist_name, "releases": await asyncio.to_thread(_refresh_card_ownership, cached_items)}
 
     client: LucidaClient | None = None
     if service != "proxi-mornye":
@@ -2382,7 +2257,10 @@ async def _store_discover(mode: str, refresh: bool, artist: str, section: str) -
         if all(item["id"] in _candidates for item in items):
             for item in items:
                 _candidates[item["id"]]["expires_at"] = time.time() + CANDIDATE_TTL_SECONDS
-            return payload
+            return {**payload, **{
+                key: await asyncio.to_thread(_refresh_card_ownership, payload[key])
+                for key in ("latest_releases", "recommended", "random_tracks")
+            }}
 
     library = await _scan_store_library(refresh and section == "all")
 
@@ -2422,8 +2300,7 @@ async def _store_discover(mode: str, refresh: bool, artist: str, section: str) -
             "library_stats": {"artists": len(library["artists"]), "files": library["scanned_files"]},
             "latest_releases": [], "recommended": [], "random_tracks": [],
         }
-        if _library_cache["data"] is library:
-            _cache_store_payload(cache_key, payload)
+        _cache_store_payload(cache_key, payload)
         return payload
 
     if not session_ready:
@@ -2568,6 +2445,14 @@ async def _store_discover(mode: str, refresh: bool, artist: str, section: str) -
                 any_success = True
                 valid_responses.append(res)
 
+        owned_by_item = {}
+        pairs_to_check = [(kind, item, service) for res in valid_responses
+                          for kind, key in (("album", "albums"), ("track", "tracks"))
+                          for item in (res.get(key) or [])]
+        possession = await asyncio.to_thread(_card_matches, pairs_to_check)
+        for (_, item, _), match in zip(pairs_to_check, possession):
+            owned_by_item[id(item)] = match["status"] in {"present", "complete"}
+
         for res in valid_responses:
             albums = list(res.get("albums") or [])[:4]
             tracks = list(res.get("tracks") or [])[:6]
@@ -2580,10 +2465,9 @@ async def _store_discover(mode: str, refresh: bool, artist: str, section: str) -
             for kind, item in interleaved:
                 title = str(item.get("title") or "").strip()
                 item_artist = str(item.get("artist") or "").strip()
-                album_name = str(item.get("album") or "").strip()
                 if not title or not item.get("url"):
                     continue
-                if _is_owned(library, title, item_artist, album_name, kind=kind):
+                if owned_by_item[id(item)]:
                     continue
                 key = (kind, _normalized_text(title), _normalized_text(item_artist))
                 if include_recommended and key not in rec_seen and len(rec_pairs) < 18:
@@ -2601,10 +2485,9 @@ async def _store_discover(mode: str, refresh: bool, artist: str, section: str) -
                 for item in res.get("tracks") or []:
                     title = str(item.get("title") or "").strip()
                     item_artist = str(item.get("artist") or "").strip()
-                    album_name = str(item.get("album") or "").strip()
                     if not title or not item.get("url"):
                         continue
-                    if _is_owned(library, title, item_artist, album_name, kind="track"):
+                    if owned_by_item[id(item)]:
                         continue
                     tkey = (_normalized_text(title), _normalized_text(item_artist))
                     if tkey not in random_seen:
@@ -2652,8 +2535,7 @@ async def _store_discover(mode: str, refresh: bool, artist: str, section: str) -
             "random_tracks": random_tracks,
             "message": "",
         }
-        if _library_cache["data"] is library:
-            _cache_store_payload(cache_key, payload)
+        _cache_store_payload(cache_key, payload)
         return payload
     finally:
         if client is not None:
@@ -2704,37 +2586,116 @@ async def search(body: SearchRequest) -> dict[str, Any]:
         )
 
     artwork_urls = await asyncio.gather(*(lookup_artwork(kind, item) for kind, item in pending))
-    library = await _scan_store_library(False)
-    for (kind, item), artwork_url in zip(pending, artwork_urls):
+    matches = await asyncio.to_thread(_card_matches, [(kind, item, service) for kind, item in pending])
+    for (kind, item), artwork_url, match in zip(pending, artwork_urls, matches):
         entries.append(
             _register_candidate(
                 kind,
                 item,
                 service,
                 artwork_url=artwork_url,
-                library=library,
+                match=match,
             )
         )
     return {"results": entries, "query": query}
 
 
+def _public_ownership(match):
+    return {"ownership": match, "already_downloaded": match["status"] in {"present", "complete"}}
+
+
+def _public_identity(item, kind):
+    desc = intelligence.describe(item, kind)
+    return {
+        "isrc": desc["isrc"], "musicbrainz_recording_id": desc["recording"],
+        "musicbrainz_release_id": desc["release"], "barcode": desc["barcode"], "duration_ms": desc["duration"],
+        "references": desc["references"], "album_artist": desc["album_artist"],
+        "catalog": desc["catalog"],
+    }
+
+
+def _tracklist_key(item, service):
+    return service, intelligence.describe(item, "album")["catalog"] or str(item.get("url") or "")
+
+
+def _track_ownership(tracks):
+    matches = _library_index.match_many([(track, "track") for track in tracks])
+    return [{**track, **_public_ownership(match)} for track, match in zip(tracks, matches)]
+
+
+def _coverage(tracks, complete):
+    positions = []
+    for track in tracks:
+        identity = intelligence.describe(track)
+        recording = identity["isrc"] or identity["recording"] or (
+            identity["artist"], identity["title"], identity["version"],
+        )
+        positions.append({"disc": identity["disc"], "track": identity["track"],
+                          "recording": recording, "ownership": track["ownership"]})
+    return intelligence.album_coverage(positions, complete)
+
+
+def _card_matches(entries):
+    queries = []
+    spans = []
+    for kind, item, service in entries:
+        start = len(queries)
+        cached = _coverage_tracklists.get(_tracklist_key(item, service)) if kind == "album" else None
+        if cached and time.monotonic() - cached[0] < STORE_CACHE_TTL_SECONDS:
+            _, tracks, complete = cached
+            queries.extend((track, "track") for track in tracks)
+            spans.append((start, len(queries), tracks, complete))
+        else:
+            queries.append((item, kind))
+            spans.append((start, len(queries), None, False))
+    matches = _library_index.match_many(queries)
+    return [
+        _coverage([{**track, "ownership": match} for track, match in zip(tracks, matches[start:end])], complete)
+        if tracks is not None else matches[start] for start, end, tracks, complete in spans
+    ]
+
+
+def _refresh_card_ownership(items):
+    candidates = [_candidates.get(item["id"]) for item in items]
+    matches = iter(_card_matches([(c["kind"], c["item"], c["service"]) for c in candidates if c]))
+    return [{**item, **_public_ownership(next(matches))} if candidate else item
+            for item, candidate in zip(items, candidates)]
+
+
+def _preview_track_identity(track):
+    return {**_public_identity(track, "track"),
+            "disc_number": intelligence.positive(track.get("disc_number") or track.get("discNumber")),
+            "track_number": intelligence.positive(track.get("track_number") or track.get("trackNumber")),
+            "explicit": track.get("explicit"),
+            "availability": {"flac": None, "atmos": track.get("ownership_atmos")}}
+
+
 async def _preview_with_ownership(candidate_id: str, candidate: dict[str, Any]) -> dict[str, Any]:
     preview = candidate["preview"]
-    library = await _scan_store_library(False)
-    tracks = [
-        {**track, "already_downloaded": _is_owned(
-            library, track["title"], track["artist"], preview["album"], kind="track",
-        )}
-        for track in preview["tracks"]
-    ]
-    available = [track for track in tracks if track["available"]]
-    owned = _is_owned(
-        library, preview["title"], preview["artist"], preview["album"], kind=candidate["kind"],
-    ) or (bool(available) and all(track["already_downloaded"] for track in available))
+    tracks = await asyncio.to_thread(_track_ownership, preview["tracks"])
+    match = (_coverage(tracks, candidate.get("complete_tracklist", False))
+             if candidate["kind"] == "album" else tracks[0]["ownership"])
+    if candidate["kind"] == "album":
+        key = _tracklist_key(candidate["item"], candidate["service"])
+        if len(_coverage_tracklists) >= 80 and key not in _coverage_tracklists:
+            _coverage_tracklists.pop(next(iter(_coverage_tracklists)))
+        _coverage_tracklists[key] = (time.monotonic(), preview["tracks"], candidate.get("complete_tracklist", False))
     return {
         "id": candidate_id, "kind": candidate["kind"], **preview,
-        "tracks": tracks, "already_downloaded": owned, "available_count": len(available),
+        "tracks": tracks, **_public_ownership(match),
+        "identity": _public_identity(candidate["item"], candidate["kind"]),
+        "available_count": sum(track["available"] for track in tracks),
     }
+
+
+@app.post("/api/library/ownership")
+async def library_ownership(items: list[dict[str, Any]]):
+    if len(items) > 30:
+        raise HTTPException(422, "Sono ammessi al massimo 30 elementi.")
+    return {"ownership": await asyncio.to_thread(_card_matches, [
+        ("album" if item.get("kind") == "album" else "track", item, str(item.get("service") or ""))
+        for item in items
+    ])}
 
 
 @app.post("/api/candidates/{candidate_id}/preview")
@@ -2768,6 +2729,7 @@ async def _load_candidate_preview(candidate_id: str) -> dict[str, Any]:
         artwork_url = mornye_preview["artwork_url"] or candidate["item"].get("artwork_url", "")
         preview_tracks = []
         track_urls = {}
+        edition = mornye_preview.get("album_edition") or {}
         for tr in mornye_preview["tracks"]:
             number = tr["number"]
             available = bool(tr.get("available"))
@@ -2777,6 +2739,15 @@ async def _load_candidate_preview(candidate_id: str) -> dict[str, Any]:
             track_artist = tr["artist"] or fallback_artist
             preview_tracks.append(
                 {
+                    **_preview_track_identity({
+                        **(candidate["item"] if candidate["kind"] == "track" else {}),
+                        **tr,
+                        "disc_number": tr.get("ownership_disc_number"),
+                        "track_number": tr.get("ownership_track_number"),
+                        "musicbrainz_release_id": (edition.get("tags") or {}).get("MUSICBRAINZ_ALBUMID"),
+                        "barcode": (edition.get("tags") or {}).get("BARCODE"),
+                    }),
+                    "album": preview_album,
                     "number": number,
                     "title": track_title,
                     "artist": track_artist,
@@ -2796,8 +2767,10 @@ async def _load_candidate_preview(candidate_id: str) -> dict[str, Any]:
             "album": preview_album,
             "artwork_url": artwork_url,
             "dolby_atmos": bool(mornye_preview.get("dolby_atmos", False)),
+            "availability": {"flac": None, "atmos": bool(mornye_preview.get("dolby_atmos", False))},
         }
         candidate["album_edition"] = mornye_preview.get("album_edition")
+        candidate["complete_tracklist"] = mornye_preview.get("complete_tracklist", False)
         candidate["track_urls"] = track_urls
         candidate["preview_loaded_at"] = time.monotonic()
         return await _preview_with_ownership(candidate_id, candidate)
@@ -2822,6 +2795,8 @@ async def _load_candidate_preview(candidate_id: str) -> dict[str, Any]:
             track_artist = _artists(track.get("artists")) or fallback_artist
             preview_tracks.append(
                 {
+                    **_preview_track_identity({**track, "musicbrainz_release_id": info.get("musicbrainz_release_id")}),
+                    "album": preview_album,
                     "number": number,
                     "title": track_title,
                     "artist": track_artist,
@@ -2840,7 +2815,12 @@ async def _load_candidate_preview(candidate_id: str) -> dict[str, Any]:
             "album": preview_album,
             "artwork_url": candidate["item"].get("artwork_url", ""),
             "dolby_atmos": False,
+            "availability": {"flac": None, "atmos": False},
         }
+        declared_count = intelligence.positive(info.get("totalTracks") or info.get("trackCount") or info.get("total_tracks"))
+        candidate["complete_tracklist"] = info.get("type") == "album" and (
+            not declared_count or declared_count == len(tracks)
+        ) and all(track.get("title") and _artists(track.get("artists")) for track in tracks)
         candidate["track_urls"] = track_urls
         candidate["preview_loaded_at"] = time.monotonic()
         return await _preview_with_ownership(candidate_id, candidate)
@@ -2907,6 +2887,7 @@ async def _run_download_serial(job, candidate, control: DownloadControl) -> None
                 reporter=JobReporter(job, control),
             )
             preview = candidate["preview"]
+            _invalidate_library_cache(new_files)
             _save_download(
                 title=preview["title"],
                 artist=preview["artist"],
@@ -2916,7 +2897,6 @@ async def _run_download_serial(job, candidate, control: DownloadControl) -> None
                 files=new_files,
                 artwork_url=preview.get("artwork_url") or candidate["item"].get("artwork_url", ""),
             )
-            _invalidate_library_cache()
             for field in ("verification_status", "browser_error", "browser_viewer_reason"):
                 job.pop(field, None)
             job.update(status="complete", files=new_files, error=None)
@@ -2970,17 +2950,17 @@ async def _run_download_serial(job, candidate, control: DownloadControl) -> None
                 country,
                 str(destination),
                 jobs=3,
-                dedup=True,
+                dedup=not job.get("redownload", False),
                 organize_on=True,
                 reporter=JobReporter(job),
                 track_numbers=[str(number) for number in selected_numbers],
             )
-        if control.cancelled.is_set():
-            _invalidate_library_cache()
-            control.check()
         new_files = sorted(
             {path for saved_paths in state.done.values() for path in saved_paths} - before
         )
+        _invalidate_library_cache(new_files)
+        if control.cancelled.is_set():
+            control.check()
         if failures or totals["fail"]:
             job.update(status="error", error="Download non completato; consulta i dettagli.")
             return
@@ -2994,7 +2974,6 @@ async def _run_download_serial(job, candidate, control: DownloadControl) -> None
             files=new_files,
             artwork_url=candidate["item"].get("artwork_url", ""),
         )
-        _invalidate_library_cache()
         job.update(status="complete", files=new_files, error=None)
     except Exception as exc:
         _invalidate_on_session_error(exc)
@@ -3062,37 +3041,16 @@ async def confirm_download(
         raise HTTPException(status_code=422, detail="Seleziona almeno una traccia disponibile.")
 
     audio_format = "atmos" if (body is not None and body.format == "atmos") else "flac"
-    library = _scan_navidrome_library()
-    preview = candidate["preview"]
     selected_tracks = [
-        track for track in preview["tracks"] if track["number"] in requested_numbers
+        track for track in candidate["preview"]["tracks"] if track["number"] in requested_numbers
     ]
-    album_already_owned = (
-        candidate["kind"] == "album"
-        and requested_numbers == available_numbers
-        and _is_owned(
-            library,
-            title=preview["title"],
-            artist=preview["artist"],
-            album=preview["album"],
-            kind="album",
-        )
-    )
-    all_selected_owned = bool(selected_tracks) and all(
-        _is_owned(
-            library,
-            title=track["title"],
-            artist=track["artist"],
-            album=preview["album"],
-            kind="track",
-        )
-        for track in selected_tracks
-    )
-    if audio_format != "atmos" and (album_already_owned or all_selected_owned):
-        raise HTTPException(
-            status_code=409,
-            detail="Brano o album già presente in libreria.",
-        )
+    if not (body and body.redownload):
+        owned_tracks = await asyncio.to_thread(_track_ownership, selected_tracks)
+        if any(audio_format in track["ownership"]["formats"] for track in owned_tracks):
+            raise HTTPException(
+                status_code=409,
+                detail="Una traccia selezionata è già presente in questo formato. Apri i dettagli per riscaricarla.",
+            )
 
     if candidate["service"] == "proxi-mornye" and mornye_service.suspended_sources(audio_format)["blocked"]:
         raise HTTPException(409, "Tutte le sorgenti per questo formato sono temporaneamente sospese.")
@@ -3105,6 +3063,7 @@ async def confirm_download(
         "album": candidate["preview"]["album"],
         "track_numbers": sorted(requested_numbers),
         "format": audio_format,
+        "redownload": bool(body and body.redownload),
         "status": "queued",
         "tracks": {
             str(track["number"]): {

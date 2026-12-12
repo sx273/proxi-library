@@ -874,6 +874,13 @@ async def preview_mornye(item: dict[str, Any], kind: str) -> dict[str, Any]:
             tr_url = tr_ext_url or target_url
             tracks_out.append(
                 {
+                    "duration_ms": _extract_attr(tr, "duration_ms", "durationMs", default=None),
+                    "duration_seconds": _extract_attr(tr, "duration_seconds", "duration", default=None),
+                    "musicbrainz_recording_id": _extract_attr(tr, "musicbrainz_recording_id", default=None),
+                    "explicit": _extract_attr(tr, "explicit", default=None),
+                    "ownership_atmos": True if _has_atmos_marker(tr) else None,
+                    "ownership_disc_number": _positive_int(_extract_attr(tr, "disc_number", "discNumber", "disc")),
+                    "ownership_track_number": _positive_int(_extract_attr(tr, "track_number", "trackNumber", "position")),
                     "number": idx,
                     "title": tr_title,
                     "artist": tr_artist,
@@ -930,6 +937,10 @@ async def preview_mornye(item: dict[str, Any], kind: str) -> dict[str, Any]:
         tracks_out.append(
             {
                 "number": 1,
+                "duration_ms": _extract_attr(resolved_track_meta, "duration_ms", "durationMs", default=None),
+                "duration_seconds": _extract_attr(resolved_track_meta, "duration_seconds", "duration", default=None),
+                "musicbrainz_recording_id": _extract_attr(resolved_track_meta, "musicbrainz_recording_id", default=None),
+                "explicit": _extract_attr(resolved_track_meta, "explicit", default=None),
                 "title": title,
                 "artist": artist,
                 "url": tr_ext_url or target_url,
@@ -964,6 +975,8 @@ async def preview_mornye(item: dict[str, Any], kind: str) -> dict[str, Any]:
         "tracks": tracks_out,
         "dolby_atmos": bool(dolby_atmos),
         "album_edition": edition,
+        "complete_tracklist": bool(edition and complete_tracklist and len(source_tracks) == len(resolved_tracks)
+                                   and all(_extract_attr(tr, "title", "name", default="") for tr in source_tracks)),
     }
 
 
