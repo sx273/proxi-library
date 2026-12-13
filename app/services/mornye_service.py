@@ -1737,7 +1737,8 @@ class _AmazonAtmosTrace(logging.Filter):
         args = record.args
         if not isinstance(args, tuple) or not args or args[0] != "ext:amazon":
             return
-        context = _amazon_trace_frame(record.name, "download_track_async")
+        # Mornye 2.3.6 logs from the inner method, which owns output_path.
+        context = _amazon_trace_frame(record.name, "_do_download_async")
         provider = context.get("self")
         if provider is None:
             return
@@ -1798,7 +1799,15 @@ class _AmazonAtmosTrace(logging.Filter):
 
 @contextlib.contextmanager
 def _observe_amazon_atmos(directory: Path, enabled: bool):
-    if not enabled or os.environ.get(_AMAZON_TRACE_ENV) != "1" or not _AMAZON_TRACE_LOCK.acquire(blocking=False):
+    if os.environ.get(_AMAZON_TRACE_ENV) != "1":
+        yield None
+        return
+    if not enabled:
+        logger.info("Amazon Atmos trace stato=non_attivato motivo=selezione_multipla")
+        yield None
+        return
+    if not _AMAZON_TRACE_LOCK.acquire(blocking=False):
+        logger.info("Amazon Atmos trace stato=non_attivato motivo=osservatore_gia_attivo")
         yield None
         return
     runtime = logging.getLogger(_AMAZON_TRACE_RUNTIME)
@@ -1811,6 +1820,12 @@ def _observe_amazon_atmos(directory: Path, enabled: bool):
         provider.addFilter(trace)
         runtime.setLevel(min(logging.DEBUG, runtime.getEffectiveLevel()))
         provider.setLevel(min(logging.INFO, provider.getEffectiveLevel()))
+        # The app logger already writes to stdout. Mornye's propagation
+        # settings do not affect capture on its own logger filters.
+        logger.info(
+            "Amazon Atmos trace stato=attivato provider_info=%s runtime_debug=%s",
+            provider.isEnabledFor(logging.INFO), runtime.isEnabledFor(logging.DEBUG),
+        )
         yield trace
     finally:
         if trace is not None:
@@ -1818,7 +1833,14 @@ def _observe_amazon_atmos(directory: Path, enabled: bool):
             provider.setLevel(levels[1])
             runtime.removeFilter(trace)
             provider.removeFilter(trace)
-        _AMAZON_TRACE_LOCK.release()
+        try:
+            if trace is not None:
+                logger.info(
+                    "Amazon Atmos trace stato=disattivato provider_correlato=%s runtime_correlato=%s",
+                    trace.provider is not None, trace.runtime is not None,
+                )
+        finally:
+            _AMAZON_TRACE_LOCK.release()
 
 
 async def _run_mornye_download_request(
