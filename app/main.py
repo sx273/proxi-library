@@ -2834,6 +2834,7 @@ async def _load_candidate_preview(candidate_id: str) -> dict[str, Any]:
             "availability": {"flac": None, "atmos": True if mornye_preview.get("dolby_atmos") else None},
         }
         candidate["album_edition"] = mornye_preview.get("album_edition")
+        candidate["atmos_evidence"] = mornye_preview.get("atmos_evidence", {})
         candidate["complete_tracklist"] = mornye_preview.get("complete_tracklist", False)
         candidate["track_urls"] = track_urls
         candidate["preview_loaded_at"] = time.monotonic()

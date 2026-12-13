@@ -20,7 +20,7 @@ from time import perf_counter, time
 from pathlib import Path
 from typing import Any
 
-from app.services import library_intelligence as intelligence
+from app.services import amazon_edition, library_intelligence as intelligence
 from app.services.album_tags import apply_album_tags, edition_fields, match_edition_tracks
 from app.services.atmos_container import audio_packet_hash, finalize_container
 from app.services.atmos_validation import validate_atmos_file
@@ -596,6 +596,57 @@ async def search_mornye(query: str, limit: int = 15) -> dict[str, list[dict[str,
     return {"albums": albums, "tracks": tracks}
 
 
+def _catalog_evidence(raw: Any, kind: str) -> dict[str, Any]:
+    """Keep catalogue identity apart from ownership, transport and playback data."""
+    extra = _extract_attr(raw, "extra_info", default={})
+    metadata = _ownership_track_metadata(raw)
+    if extra:
+        metadata = {**_ownership_track_metadata(extra), **metadata}
+    data = {key: value for key, value in metadata.items()
+            if isinstance(value, (str, int, float)) and key != "explicit"}
+    for key, names in {
+        "id": ("id",), "track_id": ("track_id", "trackId"), "album_id": ("album_id", "albumId"),
+        "tidal_id": ("tidal_id",), "spotify_id": ("spotify_id",), "amazon_id": ("amazon_id",),
+        "artist_id": ("artist_id", "artistId"), "asin": ("asin", "ASIN"),
+        "provider": ("source_extension", "provider_id", "source_ext", "extension", "provider", "source"),
+        "title": ("title", "name"), "release_date": ("release_date", "releaseDate", "date"),
+        "version": ("version", "edition"), "album_type": ("album_type", "albumType"),
+        "explicit": ("explicit", "is_explicit"), "upc": ("upc",),
+    }.items():
+        if key == "explicit" and not set(names).intersection(getattr(raw, "model_fields_set", names)):
+            continue
+        value = _extract_attr(raw, *names, default=None)
+        if value is None or value == "":
+            value = _extract_attr(extra, *names, default=None)
+        if isinstance(value, (str, int)) and value != "" and "://" not in str(value):
+            data[key] = value
+    artists = _format_artists(_extract_attr(raw, "artists", "artist", "artist_name"))
+    if artists:
+        data["artist"] = artists
+    refs = set()
+    for source in (raw, extra):
+        for field in ("external_urls", "external_url", "url", "uri", "album_url", "amazon_url"):
+            value = _extract_attr(source, field)
+            for url in value.values() if isinstance(value, dict) else (value,):
+                if not url:
+                    continue
+                ref = _atmos_track_reference(str(url)) if kind == "track" else ""
+                ref = ref or intelligence.reference(url, "album")
+                if ref:
+                    refs.add(ref)
+    if refs:
+        data["references"] = sorted(refs)
+    data["atmos_marker"] = _has_atmos_marker(raw)
+    if data["atmos_marker"]:
+        data["marker_fields"] = [
+            field for field in ("audio_modes", "audioModes", "quality", "qualities", "status", "extra_info",
+                                "audio_quality", "audioQuality", "audio_traits", "audioTraits", "dolby_atmos",
+                                "has_atmos", "is_atmos", "atmos", "format", "codec", "tags", "mediaMetadata")
+            if _has_atmos_marker({field: _extract_attr(raw, field, default=None)})
+        ]
+    return data
+
+
 def _probe_extension_atmos_sync(
     ext_id: str,
     title: str,
@@ -603,9 +654,24 @@ def _probe_extension_atmos_sync(
     isrc: str,
     kind: str,
     album: str = "",
+    observations: list[dict] | None = None,
 ) -> bool:
     """Inspect ext:apple-music / ext:tidal-web / ext:amazon metadata synchronously for Dolby Atmos support."""
     from mornye.extensions.provider import JSExtensionProvider
+
+    def observe(method, response, marker, candidate=None):
+        if observations is None or not isinstance(response, dict):
+            return
+        # A search hit or a resolved ID alone does not establish edition equivalence.
+        with contextlib.suppress(Exception):
+            entry = {"provider": ext_id, "kind": kind, "method": method,
+                     "atmos_marker": marker, "result": _catalog_evidence(response, kind)}
+            if candidate is not None:
+                entry["candidate"] = _catalog_evidence(candidate, kind)
+            if isinstance(response.get("available"), bool):
+                entry["available"] = response["available"]
+            if entry not in observations:
+                observations.append(entry)
 
     provider = JSExtensionProvider(ext_id, timeout_s=8, signed_requests=False)
     try:
@@ -617,11 +683,13 @@ def _probe_extension_atmos_sync(
                     artist_name=artist,
                     options={},
                 )
-                if isinstance(avail, dict) and (
+                marker = isinstance(avail, dict) and (
                     _has_atmos_marker(avail)
                     or _has_atmos_marker(avail.get("quality"))
                     or _has_atmos_marker(avail.get("audio_modes"))
-                ):
+                )
+                observe("checkAvailability", avail, marker)
+                if marker:
                     return True
 
         queries: list[str] = []
@@ -659,13 +727,15 @@ def _probe_extension_atmos_sync(
                 candidates = []
 
             for cand in candidates:
-                if _has_atmos_marker(cand) or (
+                marker = _has_atmos_marker(cand) or (
                     isinstance(cand, dict)
                     and (
                         _has_atmos_marker(cand.get("audio_modes"))
                         or _has_atmos_marker(cand.get("audioModes"))
                     )
-                ):
+                )
+                observe("customSearch", cand, marker)
+                if marker:
                     return True
 
             if kind == "track":
@@ -685,11 +755,13 @@ def _probe_extension_atmos_sync(
                             artist_name=str(cand.get("artists") or cand.get("artist") or artist or ""),
                             options=opts,
                         )
-                        if isinstance(avail, dict) and (
+                        marker = isinstance(avail, dict) and (
                             _has_atmos_marker(avail)
                             or _has_atmos_marker(avail.get("quality"))
                             or _has_atmos_marker(avail.get("audio_modes"))
-                        ):
+                        )
+                        observe("checkAvailability", avail, marker, cand)
+                        if marker:
                             return True
         return False
     except Exception as exc:
@@ -700,15 +772,14 @@ def _probe_extension_atmos_sync(
             provider.close()
 
 
-async def _probe_atmos_availability(item: dict[str, Any], kind: str) -> bool:
+async def _probe_atmos_availability(item: dict[str, Any], kind: str, observations: list[dict] | None = None) -> bool:
     """Check whether Dolby Atmos is available via metadata and apple-music / tidal-web / amazon with a safe timeout."""
-    if (
-        _has_atmos_marker(item)
-        or _has_atmos_marker(item.get("raw"))
-        or _has_atmos_marker(item.get("extra_info"))
-        or _has_atmos_marker(item.get("status"))
-    ):
-        return True
+    if observations is None:
+        observations = []
+    for field in ("item", "raw", "extra_info", "status"):
+        if _has_atmos_marker(item if field == "item" else item.get(field)):
+            observations.append({"method": field, "kind": kind, "atmos_marker": True})
+            return True
 
     title = str(item.get("title") or "").strip()
     artist = str(item.get("artist") or "").strip()
@@ -724,9 +795,12 @@ async def _probe_atmos_availability(item: dict[str, Any], kind: str) -> bool:
         probe_isrc: str,
         probe_kind: str,
         probe_album: str,
+        number: int | None = None,
     ) -> bool:
+        # A timed-out worker can finish after the preview has been cached.
+        local: list[dict] = []
         try:
-            return await asyncio.wait_for(
+            result = await asyncio.wait_for(
                 asyncio.to_thread(
                     _probe_extension_atmos_sync,
                     ext_id,
@@ -735,9 +809,15 @@ async def _probe_atmos_availability(item: dict[str, Any], kind: str) -> bool:
                     probe_isrc,
                     probe_kind,
                     probe_album,
+                    local,
                 ),
                 timeout=7.0,
             )
+            for entry in local:
+                if number is not None:
+                    entry["number"] = number
+                observations.append(entry)
+            return result
         except Exception:
             return False
 
@@ -752,6 +832,8 @@ async def _probe_atmos_availability(item: dict[str, Any], kind: str) -> bool:
             if not isinstance(tr, dict):
                 continue
             if _has_atmos_marker(tr):
+                observations.append({"method": "sample", "kind": "track", "number": tr.get("number"),
+                                     "atmos_marker": True})
                 return True
             tr_title = str(tr.get("title") or tr.get("name") or "").strip()
             tr_artist = str(tr.get("artist") or artist or "").strip()
@@ -767,6 +849,7 @@ async def _probe_atmos_availability(item: dict[str, Any], kind: str) -> bool:
                     tr_isrc,
                     "track",
                     album or title,
+                    tr.get("number"),
                 ):
                     return True
     return False
@@ -845,12 +928,21 @@ async def preview_mornye(item: dict[str, Any], kind: str) -> dict[str, Any]:
         resolved_tracks = [resolved_track_meta]
 
     tracks_out: list[dict[str, Any]] = []
+    observations = []
+    evidence = {
+        "source": _catalog_evidence(item, kind),
+        "search": _catalog_evidence(item.get("raw") or {}, kind),
+        "resolved": _catalog_evidence(resolved_info if kind == "album" else resolved_track_meta, kind),
+        "tracks": {},
+        "observations": observations,
+    }
     atmos_from_tracks = _has_atmos_marker(resolved_info) if resolved_info else False
     probe_isrc = str(item.get("isrc") or "").strip()
 
     edition = None
     if kind == "album":
         source_tracks = resolved_tracks or (item.get("tracks") or [])
+        evidence["track_origin"] = "get_playlist" if resolved_tracks else "search"
         if resolved_tracks:
             first_meta = resolved_tracks[0]
             first_artist = _format_artists(
@@ -897,7 +989,10 @@ async def preview_mornye(item: dict[str, Any], kind: str) -> dict[str, Any]:
             tr_cover = str(_extract_attr(tr, "cover_url", "artwork_url", default="") or "").strip()
             tr_extra = _extract_attr(tr, "extra_info", default={})
             tr_status = str(_extract_attr(tr, "status", default="") or "").strip()
+            track_evidence = _catalog_evidence(tr, "track")
+            evidence["tracks"][idx] = track_evidence
             if _has_atmos_marker(tr) or _has_atmos_marker(tr_extra) or _has_atmos_marker(tr_status):
+                track_evidence["atmos_marker"] = True
                 atmos_from_tracks = True
             tr_url = tr_ext_url or target_url
             tracks_out.append(
@@ -984,7 +1079,7 @@ async def preview_mornye(item: dict[str, Any], kind: str) -> dict[str, Any]:
         ),
         "sample_tracks": tracks_out[:3],
     }
-    dolby_atmos = atmos_from_tracks or await _probe_atmos_availability(probe_item, kind)
+    dolby_atmos = atmos_from_tracks or await _probe_atmos_availability(probe_item, kind, observations)
 
     return {
         "title": title,
@@ -993,6 +1088,7 @@ async def preview_mornye(item: dict[str, Any], kind: str) -> dict[str, Any]:
         "artwork_url": artwork_url,
         "tracks": tracks_out,
         "dolby_atmos": bool(dolby_atmos),
+        "atmos_evidence": evidence,
         "album_edition": edition,
         "complete_tracklist": bool(edition and complete_tracklist and len(source_tracks) == len(resolved_tracks)
                                    and all(_extract_attr(tr, "title", "name", default="") for tr in source_tracks)),
@@ -2000,6 +2096,37 @@ async def _run_mornye_download_request(
     return report, downloaded
 
 
+async def _amazon_atmos_sources(candidate, tracks, original, use_album_source):
+    evidence = candidate.get("atmos_evidence")
+    if not evidence or all(str(url).startswith("https://music.amazon.") for url in original):
+        return original
+    if candidate["kind"] == "album" and not candidate.get("complete_tracklist"):
+        return original
+    cached = candidate.get("_amazon_edition")
+    if cached and time() - cached[0] < 600:
+        edition = cached[1]
+    else:
+        stopped = threading.Event()
+        try:
+            snapshot = suspended_sources("atmos")
+            if snapshot["blocked"] or any(s["provider"] == "ext:amazon" for s in snapshot["sources"]):
+                return original
+            edition = await asyncio.wait_for(
+                asyncio.to_thread(amazon_edition.resolve, candidate, stopped), timeout=12,
+            )
+        except Exception as exc:
+            logger.debug("Amazon: verifica edizione non riuscita (%s)", type(exc).__name__)
+            return original
+        finally:
+            stopped.set()
+        if not edition:
+            return original
+        candidate["_amazon_edition"] = (time(), edition)
+    if use_album_source:
+        return [edition["album"]]
+    return [edition["tracks"][track["number"]] for track in tracks]
+
+
 async def download_mornye(
     candidate: dict[str, Any],
     selected_numbers: list[int],
@@ -2101,6 +2228,8 @@ async def download_mornye(
                     attempt_tracks = selected_tracks
                     sources = list(urls)
                     use_album_source = download_all_album and not validated
+                    if provider == "ext:amazon":
+                        sources = await _amazon_atmos_sources(candidate, attempt_tracks, sources, use_album_source)
                     if validated:
                         attempt_tracks = [
                             tr for tr in selected_tracks
