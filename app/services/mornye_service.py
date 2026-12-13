@@ -1163,10 +1163,11 @@ def _finalize_atmos_track(src: Path, album_tags: dict | None = None, track: dict
 
 
 async def _finalize_atmos_files(
-    downloaded: list[Path], edition: dict | None, matched: dict, provider: str, reporter: Any
-) -> list[Path]:
+    edition: dict | None, matched: dict[Path, dict], provider: str, reporter: Any
+) -> dict[int, Path]:
     started = perf_counter()
-    validated = []
+    downloaded = list(matched)
+    validated = {}
     for offset in range(0, len(downloaded), 2):
         paths = downloaded[offset:offset + 2]
         workers = asyncio.gather(*(
@@ -1180,12 +1181,73 @@ async def _finalize_atmos_files(
             await workers
             raise
         for src, result in zip(paths, results):
+            if isinstance(result, Exception):
+                reporter.status(str(matched[src]["number"]), "Validazione non riuscita")
+                reporter.log(f"{provider}: {src.name} — {result}")
+                continue
             if isinstance(result, BaseException):
                 raise result
-            validated.append(result)
+            validated[matched[src]["number"]] = result
+            reporter.status(str(matched[src]["number"]), "Validata")
             reporter.log(f"{provider}: {src.name} — E-AC-3 JOC verificato")
     reporter.log(f"Validazione e finalizzazione Atmos: {len(validated)} tracce in {perf_counter() - started:.2f} s")
     return validated
+
+
+def _match_atmos_successes(
+    report: Any, attempt: Path, tracks: list[dict], pending: set[int], kind: str, reporter: Any,
+) -> dict[Path, dict]:
+    root = attempt.resolve()
+    tracks_by_number = {track["number"]: track for track in tracks}
+    by_number: dict[int, list[Path]] = {}
+    seen_paths: set[Path] = set()
+    for result in report.succeeded:
+        if not result.file_path or getattr(result, "skipped", False):
+            continue
+        try:
+            src = Path(result.file_path).resolve(strict=True)
+            if src in seen_paths:
+                continue
+            seen_paths.add(src)
+            if not src.is_relative_to(root) or not src.is_file():
+                raise ValueError("File non valido nella directory del tentativo")
+            track = (
+                match_edition_tracks([src], tracks, strict_identity=True)[src]
+                if kind == "album" else tracks[0]
+            )
+        except (ValueError, OSError) as exc:
+            reporter.log(f"Risultato Atmos ignorato: {exc}")
+            continue
+        if track["number"] in pending:
+            by_number.setdefault(track["number"], []).append(src)
+
+    matched = {}
+    for number, paths in by_number.items():
+        if len(paths) == 1:
+            matched[paths[0]] = tracks_by_number[number]
+        else:
+            reporter.log(f"Risultati Atmos ambigui per la traccia {number}")
+    return matched
+
+
+def _atmos_track_reference(url: str) -> str:
+    ref = intelligence.reference(url, "track")
+    if ref:
+        return ref
+    song = re.fullmatch(r"https://music\.apple\.com/[a-z]{2}/song/(?:[^/?#]+/)?(\d+)/?(?:[?#].*)?", url)
+    return f"apple:track:{song[1]}" if song else ""
+
+
+def atmos_individual_sources(tracks: list[dict]) -> dict[int, str]:
+    sources = {}
+    counts: dict[str, int] = {}
+    for track in tracks:
+        url = str(track.get("external_url") or track.get("url") or "").strip()
+        ref = _atmos_track_reference(url)
+        if ref:
+            sources[track["number"]] = (url, ref)
+            counts[ref] = counts.get(ref, 0) + 1
+    return {number: url for number, (url, ref) in sources.items() if counts[ref] == 1}
 
 
 def _publish_atmos_files(
@@ -1863,7 +1925,10 @@ async def _run_mornye_download_request(
         check_cancelled()
     begin_attempt = getattr(reporter, "begin_mornye_attempt", None)
     if begin_attempt is not None:
-        begin_attempt()
+        if quality == "DOLBY_ATMOS":
+            begin_attempt([track["number"] for track in selected_tracks])
+        else:
+            begin_attempt()
     client = await _open_mornye(
         output_dir=str(tmp_path),
         services=services,
@@ -1941,6 +2006,8 @@ async def download_mornye(
     destination: Path,
     audio_format: str,
     reporter: Any,
+    *,
+    individual_only: bool = False,
 ) -> list[str]:
     """Download selected tracks via AsyncMornye.download_request and move to /music/Artists/<Artist>/<Album>/."""
     _ensure_valid_registry_settings()
@@ -1980,10 +2047,16 @@ async def download_mornye(
     ).strip()
     download_all_album = (
         kind == "album"
+        and not individual_only
         and len(selected_tracks) == len(preview["tracks"])
         and bool(album_url)
     )
-    if download_all_album:
+    if individual_only:
+        individual_sources = atmos_individual_sources(preview["tracks"])
+        if any(tr["number"] not in individual_sources for tr in selected_tracks):
+            raise RuntimeError("Servono riferimenti individuali univoci per i brani mancanti.")
+        urls = [individual_sources[tr["number"]] for tr in selected_tracks]
+    elif download_all_album:
         urls = [album_url]
     else:
         urls = [
@@ -2003,6 +2076,13 @@ async def download_mornye(
     with tempfile.TemporaryDirectory(prefix="mornye_") as tmp_dir:
         tmp_path = Path(tmp_dir)
         if fmt == "atmos":
+            album_tracks = [
+                {**tr, **edition["tracks"].get(tr["number"], {})} if edition else tr
+                for tr in preview["tracks"]
+            ]
+            pending = {tr["number"] for tr in selected_tracks}
+            validated: dict[int, Path] = {}
+            track_sources = atmos_individual_sources(album_tracks)
             failures = []
             suspended_scopes = set()
             paused_providers = []
@@ -2018,32 +2098,50 @@ async def download_mornye(
                 attempt = tmp_path / provider.removeprefix("ext:")
                 attempt.mkdir()
                 try:
+                    attempt_tracks = selected_tracks
                     sources = list(urls)
+                    use_album_source = download_all_album and not validated
+                    if validated:
+                        attempt_tracks = [
+                            tr for tr in selected_tracks
+                            if tr["number"] in pending and tr["number"] in track_sources
+                        ]
+                        if not attempt_tracks:
+                            raise ValueError("Nessun riferimento individuale univoco per le tracce mancanti")
+                        sources = [track_sources[tr["number"]] for tr in attempt_tracks]
                     if provider == "ext:apple-music":
-                        for i, url in enumerate(urls):
+                        for i, url in enumerate(sources):
                             if not _is_apple_music_source(url):
-                                meta = preview if download_all_album else selected_tracks[i]
-                                sources[i] = await _resolve_apple_music_url(
+                                meta = preview if use_album_source else attempt_tracks[i]
+                                resolved = await _resolve_apple_music_url(
                                     meta.get("title", ""), meta.get("artist") or preview.get("artist", ""),
-                                    "album" if download_all_album else "track",
+                                    "album" if use_album_source else "track",
                                     album=preview.get("album", ""), isrc=meta.get("isrc", ""),
-                                ) or url
-                    report, downloaded = await _run_mornye_download_request(
+                                )
+                                if resolved and (not (validated or individual_only) or _atmos_track_reference(resolved)):
+                                    sources[i] = resolved
+                    if validated or individual_only:
+                        refs = [_atmos_track_reference(url) for url in sources]
+                        if len(set(refs)) != len(refs):
+                            sources = [track_sources[tr["number"]] for tr in attempt_tracks]
+                    report, _ = await _run_mornye_download_request(
                         urls=sources, tmp_path=attempt, services=[provider], quality=quality,
-                        allow_fallback=False, transcode_to=None, selected_tracks=selected_tracks,
+                        allow_fallback=False, transcode_to=None, selected_tracks=attempt_tracks,
                         reporter=reporter, log_label=f"{provider}: richiesta {label}",
                     )
-                    if report.failed or not report.succeeded:
-                        raise ValueError(_format_mornye_failures(report, "nessun download riuscito"))
-                    if len(downloaded) != len(selected_tracks):
-                        raise ValueError(f"{len(downloaded)} file per {len(selected_tracks)} tracce richieste")
-                    for tr in selected_tracks:
+                    matched = _match_atmos_successes(
+                        report, attempt, album_tracks,
+                        {tr["number"] for tr in attempt_tracks} & pending, kind, reporter,
+                    )
+                    for tr in matched.values():
                         reporter.status(str(tr["number"]), "Finalizzazione e validazione")
-                    if any(not src.resolve().is_relative_to(attempt.resolve()) for src in downloaded):
-                        raise ValueError("File esterno alla directory del tentativo")
-                    matched = match_edition_tracks(downloaded, edition_tracks) if edition else {}
-                    downloaded = await _finalize_atmos_files(downloaded, edition, matched, provider, reporter)
-                    break
+                    validated.update(await _finalize_atmos_files(edition, matched, provider, reporter))
+                    pending.difference_update(validated)
+                    if not pending:
+                        break
+                    raise ValueError(_format_mornye_failures(
+                        report, f"Tracce senza file Atmos convalidato: {', '.join(map(str, sorted(pending)))}"
+                    ))
                 except Exception as exc:
                     check_cancelled = getattr(reporter, "check_cancelled", None)
                     if check_cancelled is not None:
@@ -2061,13 +2159,18 @@ async def download_mornye(
                         next_provider = ATMOS_SERVICES[index + 1]
                         if _signed_session_scope(next_provider) not in suspended_scopes:
                             reporter.log(f"Fallback su {next_provider}")
-            else:
+            if not validated:
                 failure_reasons = "; ".join(failures)
                 if paused_providers:
                     raise VerificationPaused(failure_reasons, paused_providers)
                 for tr in selected_tracks:
                     reporter.finish(str(tr["number"]), False, failure_reasons)
                 raise RuntimeError(failure_reasons)
+            downloaded = [validated[tr["number"]] for tr in selected_tracks if tr["number"] in validated]
+            if pending and paused_providers:
+                note_suspension = getattr(reporter, "note_mornye_suspension", None)
+                if note_suspension is not None:
+                    note_suspension(paused_providers)
 
         else:
             report, downloaded = await _run_mornye_download_request(
@@ -2099,7 +2202,7 @@ async def download_mornye(
                     reporter.finish(str(tr["number"]), False, failure_reasons)
                 raise RuntimeError(failure_reasons)
 
-        completed_numbers = {tr["number"] for tr in selected_tracks}
+        completed_numbers = set(validated) if fmt == "atmos" else {tr["number"] for tr in selected_tracks}
         if fmt == "flac":
             for tr in selected_tracks:
                 reporter.status(str(tr["number"]), "Finalizzazione e validazione")
@@ -2160,5 +2263,5 @@ async def download_mornye(
                 reporter.finish(key, False, f"File non pubblicato: {tr['title']}")
 
     if fmt == "atmos":
-        reporter.log(f"{provider} ({label}): {len(saved_files)} M4A, Dolby Atmos E-AC-3 JOC verificato")
+            reporter.log(f"{len(saved_files)} M4A, Dolby Atmos E-AC-3 JOC verificato")
     return saved_files

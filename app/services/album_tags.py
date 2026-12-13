@@ -69,7 +69,9 @@ def _track_key(value: str) -> str:
     return " ".join(re.sub(r"[^\w]+", " ", unicodedata.normalize("NFKC", value).casefold()).split())
 
 
-def match_edition_tracks(paths: list[Path], tracks: list[dict]) -> dict[Path, dict]:
+def match_edition_tracks(
+    paths: list[Path], tracks: list[dict], *, strict_identity: bool = False
+) -> dict[Path, dict]:
     """Match files without trusting track/disc numbers from independent enrichment."""
     matched = {}
     used = set()
@@ -82,7 +84,18 @@ def match_edition_tracks(paths: list[Path], tracks: list[dict]) -> dict[Path, di
         title = _text(tags.get("©nam") or tags.get("title"))
         isrc = _key(_text(tags.get("----:com.apple.iTunes:ISRC") or tags.get("isrc")))
         candidates = [t for t in tracks if isrc and _key(t.get("isrc") or "") == isrc]
-        if len(candidates) != 1:
+        if strict_identity and len(candidates) != 1:
+            artist = _track_key(_text(tags.get("©ART") or tags.get("artist")))
+            same_isrc = bool(candidates)
+            candidates = [
+                t for t in (candidates or tracks)
+                if title and _track_key(title) == _track_key(t["title"])
+                and (same_isrc or (
+                    artist and artist == _track_key(t["artist"])
+                    and not (isrc and _key(t.get("isrc") or ""))
+                ))
+            ]
+        if not strict_identity and len(candidates) != 1:
             name = re.sub(r"^\d+(?:-\d+)?[. _-]+", "", path.stem)
             for label in (title, name):
                 if not label:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import sqlite3
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -331,30 +332,163 @@ def test_install_extensions_sync_updates_stale_and_skips_current(
     assert set(installed_calls) == {"utilities", "qobuz-web", "amazon", "deezer"}
 
 
-def test_album_rejects_partial_amazon_and_keeps_only_validated_sidecars(monkeypatch, tmp_path):
+@pytest.mark.parametrize("recover", [True, False])
+def test_album_validates_each_success_and_only_retries_missing(monkeypatch, tmp_path, recover):
     candidate = _sample_candidate()
     candidate["kind"] = "album"
-    candidate["preview"]["tracks"].append(dict(candidate["preview"]["tracks"][0], number=2))
+    candidate["item"]["album_url"] = "https://music.apple.com/it/album/test/123"
+    tracks = candidate["preview"]["tracks"] = [
+        {"number": n, "title": f"Brano {n}", "artist": "Artista",
+         "url": f"https://music.apple.com/it/song/brano-{n}/{100 + n}", "isrc": f"ITABC24000{n:02}"}
+        for n in range(1, 5)
+    ]
+    candidate["album_edition"] = {
+        "tags": {"ALBUM": "Test Album"},
+        "tracks": {t["number"]: {"track_number": t["number"], "disc_number": 2} for t in tracks},
+    }
+    calls = []
+    checked = []
+
+    def fake_audio(path):
+        track = tracks[int(path.stem[0]) - 1]
+        return SimpleNamespace(tags={
+            "©nam": [track["title"]], "©ART": [track["artist"]],
+            "----:com.apple.iTunes:ISRC": [track["isrc"].encode()],
+        })
+
+    def finalize(path, tags, track):
+        assert tags["ALBUM"] == "Test Album"
+        assert track["disc_number"] == 2
+        assert track["track_number"] == int(path.stem[0])
+        checked.append(path.name)
+        if path.name == "2-invalid.m4a":
+            raise ValueError("JOC assente")
+        return path
+
+    async def download(**kwargs):
+        provider = kwargs["services"][0]
+        calls.append((provider, kwargs["urls"], [t["number"] for t in kwargs["selected_tracks"]]))
+        root = kwargs["tmp_path"]
+        amazon = provider == "ext:amazon"
+        names = ["1.m4a", "2-invalid.m4a", "3.m4a"] if amazon else ["2.m4a", "4.mp4"] if recover else []
+        files = [root / name for name in names]
+        unreported = [root / "4-incomplete.m4a"] if amazon else []
+        for path in files + unreported:
+            path.write_bytes(provider.encode())
+            path.with_suffix(".lrc").write_text(provider)
+        failures = [SimpleNamespace(provider=provider, reason="HTTP 503")] if amazon or not recover else []
+        return SimpleNamespace(failed=failures, succeeded=[SimpleNamespace(file_path=p) for p in files]), files + unreported
+
+    monkeypatch.setattr("app.services.album_tags.mutagen.File", fake_audio)
+    monkeypatch.setattr(ms, "_finalize_atmos_track", finalize)
+    monkeypatch.setattr(ms, "_run_mornye_download_request", download)
+    run = ms.download_mornye(candidate, [1, 2, 3, 4], tmp_path, "atmos", _DummyReporter())
+    if recover:
+        saved = list(map(Path, asyncio.run(run)))
+        assert [p.name for p in saved] == ["1.m4a", "2.m4a", "3.m4a", "4.m4a"]
+        assert [p.read_text() for p in saved] == ["ext:amazon", "ext:apple-music"] * 2
+        assert all(p.with_suffix(".lrc").read_text() == p.read_text() for p in saved)
+    else:
+        saved = list(map(Path, asyncio.run(run)))
+        assert [p.name for p in saved] == ["1.m4a", "3.m4a"]
+        assert all(p.read_text() == "ext:amazon" for p in saved)
+
+    assert checked[:3] == ["1.m4a", "2-invalid.m4a", "3.m4a"]
+    assert "4-incomplete.m4a" not in checked
+    assert calls[0] == ("ext:amazon", [candidate["item"]["album_url"]], [1, 2, 3, 4])
+    assert len(calls) == (2 if recover else 3)
+    assert all(urls == [tracks[1]["url"], tracks[3]["url"]] and numbers == [2, 4]
+               for _, urls, numbers in calls[1:])
+
+
+@pytest.mark.parametrize("outcome,count", [
+    ("failure", 15), ("suspension", 15), ("complete", 16), ("empty", 0), ("cancel", 0),
+])
+def test_atmos_publication_after_fallbacks(monkeypatch, tmp_path, outcome, count):
+    candidate = _sample_candidate()
+    candidate["kind"] = "album"
+    candidate["item"]["album_url"] = "https://music.apple.com/it/album/test/123"
+    tracks = candidate["preview"]["tracks"] = [
+        {"number": n, "title": f"Brano {n}", "artist": "Test Artist",
+         "url": f"https://music.apple.com/it/song/brano-{n}/{100 + n}"}
+        for n in range(1, 17)
+    ]
+    monkeypatch.setattr("app.services.album_tags.mutagen.File", lambda p: SimpleNamespace(
+        tags={"©nam": [f"Brano {int(p.stem)}"], "©ART": ["Test Artist"]},
+    ))
     calls = []
 
     async def download(**kwargs):
         provider = kwargs["services"][0]
         calls.append(provider)
-        root = kwargs["tmp_path"]
-        names = ["01.m4a"] if provider == "ext:amazon" else ["01.m4a", "02.mp4"]
-        files = [root / name for name in names]
-        for path in files:
-            path.write_bytes(provider.encode())
-            path.with_suffix(".lrc").write_text(provider)
-        return SimpleNamespace(failed=[], succeeded=[object()]), files
+        if provider == "ext:amazon":
+            paths = [kwargs["tmp_path"] / f"{n:02}.m4a" for n in range(
+                1, 1 if outcome == "empty" else 17 if outcome == "complete" else 16
+            )]
+            for path in paths:
+                path.write_bytes(b"audio")
+                path.with_suffix(".lrc").write_text("[00:10.99]Parola")
+            # A repeated success record must not produce a second library file.
+            results = [SimpleNamespace(file_path=path) for path in paths + paths[:1]]
+            reasons = [] if outcome == "complete" else ["HTTP 503"]
+            return SimpleNamespace(
+                succeeded=results, failed=[SimpleNamespace(reason=r, provider=provider) for r in reasons],
+            ), paths
+        if outcome == "cancel":
+            reporter.check_cancelled = cancel
+        if outcome == "suspension":
+            raise RuntimeError("verification paused after a failed attempt")
+        raise ValueError("fallback fallito")
 
+    def cancel():
+        raise asyncio.CancelledError
+
+    reporter = _DummyReporter()
+    library = tmp_path / "music"
     monkeypatch.setattr(ms, "_run_mornye_download_request", download)
-    saved = asyncio.run(ms.download_mornye(candidate, [1, 2], tmp_path, "atmos", _DummyReporter()))
-    assert calls == ["ext:amazon", "ext:apple-music"]
-    assert [Path(f).name for f in saved] == ["01.m4a", "02.m4a"]
-    for file in map(Path, saved):
-        assert file.read_bytes() == b"ext:apple-music"
-        assert file.with_suffix(".lrc").read_text() == "ext:apple-music"
+    run = ms.download_mornye(candidate, [t["number"] for t in tracks], library, "atmos", reporter)
+    if outcome in {"empty", "cancel"}:
+        with pytest.raises(asyncio.CancelledError if outcome == "cancel" else RuntimeError):
+            asyncio.run(run)
+        assert not list(library.rglob("*"))
+        return
+
+    saved = asyncio.run(run)
+    assert len(saved) == len(set(saved)) == count
+    assert set(map(Path, saved)) == set(library.rglob("*.m4a"))
+    assert all(Path(path).with_suffix(".lrc").read_text().strip() == "[00:10.99]Parola" for path in saved)
+    assert [int(key) for key, ok, _ in reporter.finished if ok] == list(range(1, count + 1))
+    assert len(calls) == (1 if outcome == "complete" else 3)
+
+    index = ms.intelligence.LibraryIndex(
+        tmp_path / "library.sqlite", lambda: [library], lambda parts: ("", "", parts[-1]),
+        lambda path: ({"title": path.stem, "format": "atmos"}, "ok"),
+    )
+    index.reconcile(saved + saved[:1])
+    with sqlite3.connect(index.path) as db:
+        assert {r[0] for r in db.execute("SELECT path FROM files")} == set(saved)
+
+
+def test_atmos_rejects_ambiguous_and_conflicting_identity(monkeypatch, tmp_path):
+    tracks = [
+        {"number": 1, "title": "Brano", "artist": "Artista", "isrc": "ITABC2400001"},
+        {"number": 2, "title": "Parte 2", "artist": "Artista", "isrc": "ITABC2400002"},
+    ]
+    files = [tmp_path / f"{n}.m4a" for n in range(3)]
+    for path in files:
+        path.touch()
+
+    def fake_audio(path):
+        track = tracks[1 if path == files[2] else 0]
+        isrc = "ITABC2499999" if track["number"] == 2 else track["isrc"]
+        return SimpleNamespace(tags={
+            "©nam": [track["title"]], "©ART": [track["artist"]],
+            "----:com.apple.iTunes:ISRC": [isrc.encode()],
+        })
+
+    monkeypatch.setattr("app.services.album_tags.mutagen.File", fake_audio)
+    report = SimpleNamespace(succeeded=[SimpleNamespace(file_path=p) for p in files])
+    assert ms._match_atmos_successes(report, tmp_path, tracks, {1, 2}, "album", _DummyReporter()) == {}
 
 
 def test_invalid_amazon_audio_never_published(monkeypatch, tmp_path):
@@ -409,6 +543,8 @@ def test_atmos_publication_rolls_back_if_later_track_fails(monkeypatch, tmp_path
     source, library = tmp_path / "source", tmp_path / "library"
     source.mkdir()
     library.mkdir()
+    existing = library / "01.m4a"
+    existing.write_bytes(b"existing")
     paths = [source / "01.m4a", source / "02.m4a"]
     for path in paths:
         path.write_bytes(b"audio")
@@ -423,4 +559,5 @@ def test_atmos_publication_rolls_back_if_later_track_fails(monkeypatch, tmp_path
     monkeypatch.setattr(ms.os, "replace", fail_second)
     with pytest.raises(OSError, match="filesystem failure"):
         ms._publish_atmos_files(paths, library)
-    assert not list(library.iterdir())
+    assert list(library.iterdir()) == [existing]
+    assert existing.read_bytes() == b"existing"

@@ -2231,13 +2231,13 @@ function updateJob(job) {
     pausedJobs.delete(job.id);
   }
   renderJob(job);
-  if (!["complete", "error", "cancelled", "paused"].includes(job.status)) return;
+  if (!["complete", "partial", "error", "cancelled", "paused"].includes(job.status)) return;
   activeJobs.delete(job.id);
   updateBadge();
-  if (job.status === "complete") {
+  if (job.status === "complete" || job.status === "partial") {
     invalidateStore();
     void Promise.allSettled([loadRecent(), loadAccessStatus()]);
-    const partial = Object.values(job.tracks || {}).some((track) => track.phase === "error");
+    const partial = job.status === "partial" || Object.values(job.tracks || {}).some((track) => track.phase === "error");
     showToast(partial ? "Download parziale. Alcune tracce non sono state pubblicate."
       : job.format === "atmos" ? job.logs?.at(-1) || "Download completato." : "Download completato.");
   } else if (job.status === "error") {
@@ -2299,7 +2299,8 @@ async function actOnJob(button) {
       jobPolls.delete(id);
     } else {
       const result = await request(`/api/jobs/${id}/${action}`, { method: "POST" });
-      if (action === "retry") showNewDownload(result);
+      if (action === "retry" && result.job.status === "queued") showNewDownload(result);
+      else if (action === "retry") updateJob(result.job);
       else updateJob(result);
     }
   } catch (error) {
@@ -2307,7 +2308,7 @@ async function actOnJob(button) {
     if (action === "retry" && pausedJobs.has(id)) refreshPausedJob(id, pausedJobs.get(id));
   } finally {
     jobActions.delete(id);
-    button.disabled = false;
+    button.disabled = button.hasAttribute("data-partial-retry") && activeJobs.size > 0;
   }
 }
 
@@ -2317,14 +2318,15 @@ function currentJobTrack(job, previous) {
   const transferred = ids.filter(id => ["transferred", "complete"].includes(c[id]?.phase)
     || (c[id]?.phase !== "queued" && c[id]?.transferred));
   const downloading = ids.filter(id => c[id]?.phase === "downloading");
+  const validating = ids.find(id => c[id]?.phase === "finalizing");
   const key = downloading.includes(previous) ? previous : downloading[0]
+    || (job.format === "atmos" ? validating : undefined)
     || (previous && c[previous] && c[previous].phase !== "queued" ? previous : transferred.at(-1));
   const track = c[key];
-  const finalizing = ids.some(id => c[id]?.phase === "finalizing");
   const phase = {
     queued: "In coda", paused: "Sospeso", cancelling: "Annullamento…",
   }[job.status] || (job.publishing ? "Pubblicazione dei file"
-    : track?.phase === "downloading" ? "Download in corso" : finalizing ? "Finalizzazione e verifica"
+    : track?.phase === "downloading" ? "Download in corso" : validating ? "Finalizzazione e verifica"
     : track?.phase === "transferred" ? "Trasferita" : "In attesa");
   const transferring = job.status === "downloading" && !job.publishing && track?.phase === "downloading";
   return {
@@ -2332,7 +2334,7 @@ function currentJobTrack(job, previous) {
     title: track?.title || track?.label?.replace(/^\d+\.\s+/, "") || (job.kind !== "album" ? job.title : phase),
     total: ids.length,
     album: job.kind === "album" || ids.length > 1,
-    transferred: transferred.length,
+    transferred: job.summary?.transferred ?? transferred.length,
     phase,
     transferring,
     percent: transferring && Number.isFinite(track.progress) ? track.progress : null,
@@ -2457,35 +2459,43 @@ function renderJob(job, artwork) {
     list.prepend(row);
   }
   if (artwork) row.dataset.artwork = artwork;
-  if (!["complete", "error", "cancelled"].includes(job.status)) {
+  if (!["complete", "partial", "error", "cancelled"].includes(job.status)) {
     row.dataset.state = job.status;
     return renderActiveJob(row, job);
   }
   row.removeAttribute("data-active-card");
   const cover = row.querySelector(".artwork-frame");
   const allTracks = Object.values(job.tracks || {});
-  const completed = allTracks.filter((track) => track.phase === "complete").length;
+  const completed = job.summary?.published ?? allTracks.filter((track) => track.phase === "complete").length;
+  const missing = job.summary?.missing ?? allTracks.length - completed;
   const finalizing = allTracks.some((track) => track.phase === "finalizing");
-  const terminal = ["complete", "error", "cancelled"].includes(job.status);
+  const terminal = ["complete", "partial", "error", "cancelled"].includes(job.status);
   const paused = pausedJobs.get(job.id);
   row.toggleAttribute("data-finished", terminal);
   const status = ({
     queued: "In coda",
     downloading: finalizing ? "Finalizzazione" : "Download in corso",
-    complete: completed < allTracks.length ? "Parziale" : "Completato",
+    complete: missing ? "Parziale" : "Completato",
+    partial: "Album scaricato parzialmente",
     error: "Non riuscito",
     paused: "Sospeso",
     cancelling: "Annullamento…",
     cancelled: "Annullato",
   })[job.status] || job.status;
-  const albumProgress = allTracks.length > 1 ? ` · ${completed}/${allTracks.length} tracce` : "";
+  const albumProgress = allTracks.length > 1
+    ? job.summary && job.status !== "cancelled"
+      ? ` · ${completed} salvate · ${job.summary.missing} mancanti${job.summary.owned ? ` · ${job.summary.owned} già presenti` : ""}`
+      : ` · ${completed}/${allTracks.length} tracce`
+    : "";
   const previousTicks = new Set([...row.querySelectorAll("[data-complete]")].map(el => el.dataset.complete));
-  row.dataset.state = job.status === "complete" && completed < allTracks.length ? "partial" : job.status;
+  row.dataset.state = job.status === "complete" && missing ? "partial" : job.status;
   const tracks = allTracks.map((track, index) => {
     const percent = Number.isFinite(track.progress) ? Math.max(0, Math.min(100, track.progress)) : null;
-    const phase = terminal && job.status === "error" && track.phase !== "complete" ? "error" : track.phase;
+    const unpublished = ["error", "partial"].includes(job.status) && !["complete", "owned"].includes(track.phase);
+    const phase = unpublished ? "error" : track.phase;
     const label = ({
       error: "File non pubblicato", finalizing: "Finalizzazione", transferred: "Trasferito",
+      validated: "Validata", validation_failed: "Validazione non riuscita",
     })[phase] || track.status;
     const tick = phase === "complete"
       ? `<span data-complete="${index}" class="job-track-tick${previousTicks.has(String(index)) ? "" : " just-completed"}" aria-hidden="true">✓</span> ` : "";
@@ -2509,10 +2519,13 @@ function renderJob(job, artwork) {
     ${allTracks.length > 1 ? `<div class="download-meter album-meter"><span style="transform:scaleX(${completed / allTracks.length})"></span></div>` : ""}
     ${paused
       ? `<p class="job-warning">Verifica temporaneamente sospesa. <span data-job-pause>${escapeHtml(paused.can_retry ? "Puoi riprovare il download." : pauseText(paused))}</span></p>`
+      : job.status === "partial" && job.suspended_providers?.length
+        ? '<p class="job-warning">Verifica temporaneamente sospesa per alcune sorgenti.</p>'
       : verification ? `<p class="job-verification">${escapeHtml(verification)}</p>` : ""}
     ${tracks}
     ${job.status === "error" ? `<p class="job-error">${escapeHtml(jobErrorMessage(job))}</p>` : ""}
     <div class="job-actions">
+      ${job.status === "partial" ? `<button class="text-button" type="button" data-job-action="retry" data-partial-retry${activeJobs.size ? " disabled" : ""}>Riprova brani mancanti</button>` : ""}
       ${paused ? `<button class="text-button" type="button" data-job-action="retry"${paused.can_retry && !activeJobs.size ? "" : " disabled"}>Riprova download</button>` : ""}
       ${terminal
         ? '<button class="text-button" type="button" data-job-action="remove">Rimuovi</button>'
@@ -3216,6 +3229,9 @@ function updateBadge() {
   const badge = document.querySelector("#jobBadge");
   badge.hidden = !activeJobs.size;
   badge.textContent = String(activeJobs.size);
+  for (const button of document.querySelectorAll("[data-partial-retry]")) {
+    button.disabled = activeJobs.size > 0;
+  }
 }
 
 function bindDock() {

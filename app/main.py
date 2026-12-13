@@ -170,7 +170,7 @@ _job_tasks: dict[str, asyncio.Task] = {}
 _job_candidates: dict[str, dict[str, Any]] = {}
 _job_controls: dict[str, "DownloadControl"] = {}
 _ACTIVE_DOWNLOADS = {"queued", "downloading", "cancelling"}
-_FINISHED_DOWNLOADS = {"complete", "error", "cancelled"}
+_FINISHED_DOWNLOADS = {"complete", "partial", "error", "cancelled"}
 _jobs_lock = asyncio.Lock()
 _download_lock = asyncio.Lock()
 _access_lock = asyncio.Lock()
@@ -949,15 +949,17 @@ def _save_download(
     service: str,
     files: list[str],
     artwork_url: str,
+    download_id: str | None = None,
 ) -> None:
     """Store a completed download for the dashboard's recent-items list."""
     with sqlite3.connect(DATABASE_FILE) as connection:
         connection.execute(
             """INSERT INTO downloads
                     (id, title, artist, album, kind, service, files, artwork_url, created_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(id) DO UPDATE SET files = excluded.files""",
             (
-                str(uuid.uuid4()),
+                download_id or str(uuid.uuid4()),
                 title,
                 artist,
                 album,
@@ -975,6 +977,7 @@ class DownloadControl:
         self.cancelled = asyncio.Event()
         self.lock = threading.Lock()
         self.committing = False
+        self.retry_track_numbers: list[int] | None = None
 
     def request_cancel(self) -> bool:
         with self.lock:
@@ -1052,27 +1055,38 @@ class JobReporter:
         """Append a human-readable event to the job log."""
         self.job["logs"].append(str(message))
 
-    def begin_mornye_attempt(self) -> None:
+    def begin_mornye_attempt(self, track_numbers: list[int] | None = None) -> None:
         self.job.pop("manual_verification_requested", None)
         self.job.pop("verification_request_id", None)
         self.job.pop("verification_status", None)
         self.job.pop("browser_error", None)
         self.job.pop("verification_backoff", None)
         self.job.pop("browser_viewer_reason", None)
-        for track in self.job["tracks"].values():
-            track.update(status="In attesa", phase="queued", progress=None, transferred=False)
+        if track_numbers is None:
+            for track in self.job["tracks"].values():
+                track.update(status="In attesa", phase="queued", progress=None, transferred=False)
+        else:
+            for number in track_numbers:
+                track = self.job["tracks"].get(str(number))
+                if track is not None:
+                    track.update(status="In attesa", phase="queued", progress=None)
         if _mornye_browser_job is self.job and not _access_state["running"]:
             _access_state["cloudflare_required"] = False
 
     def mornye_verification_paused(self, namespace: str) -> bool:
         return self.job.get("verification_backoff") == namespace.lower()
 
+    def note_mornye_suspension(self, providers: list[str]) -> None:
+        self.job["suspended_providers"] = list(dict.fromkeys(providers))
+
     def start(self, key: str, label: str) -> None:
         """Record that a track has entered the download queue."""
-        title = self.job["tracks"].get(key, {}).get("title")
+        previous = self.job["tracks"].get(key, {})
         self.job["tracks"][key] = {
-            "label": label, "title": title, "status": "In attesa", "phase": "queued", "progress": None,
+            "label": label, "title": previous.get("title"), "status": "In attesa", "phase": "queued", "progress": None,
         }
+        if self.job.get("format") == "atmos" and previous.get("transferred"):
+            self.job["tracks"][key]["transferred"] = True
 
     def status(self, key: str, message: str) -> None:
         """Update the current provider status for a track."""
@@ -1082,12 +1096,15 @@ class JobReporter:
                 "Download in corso...": "downloading",
                 "Trasferimento completato": "transferred",
                 "Finalizzazione e validazione": "finalizing",
+                "Validata": "validated",
+                "Validazione non riuscita": "validation_failed",
             }.get(message)
             # Broadcaster snapshots can repeat a transfer after it has moved on.
             previous_phase = track["phase"]
-            if phase == "downloading" and previous_phase in {"transferred", "finalizing", "complete", "error"}:
+            settled = {"finalizing", "validated", "validation_failed", "complete", "error", "cancelled"}
+            if phase == "downloading" and (previous_phase == "transferred" or previous_phase in settled):
                 return
-            if phase == "transferred" and previous_phase in {"finalizing", "complete", "error"}:
+            if phase == "transferred" and previous_phase in settled:
                 track["transferred"] = True
                 return
             track["status"] = message
@@ -1095,8 +1112,10 @@ class JobReporter:
                 track["progress"] = None
             if phase:
                 track["phase"] = phase
-            if phase in {"downloading", "transferred"}:
-                track["transferred"] = phase == "transferred"
+            if phase == "transferred" or (phase == "finalizing" and self.job.get("format") == "atmos"):
+                track["transferred"] = True
+            elif phase == "downloading" and self.job.get("format") != "atmos":
+                track["transferred"] = False
 
     def _clear_recovered_verification(self) -> None:
         if _mornye_browser_job is self.job and self.job.get("verification_status") == "failed":
@@ -1107,11 +1126,13 @@ class JobReporter:
     def progress(self, key: str, downloaded: float, total: float | None) -> None:
         """Expose byte-level transfer progress when lucidadl provides it."""
         if key in self.job["tracks"]:
+            track = self.job["tracks"][key]
+            if self.job.get("format") == "atmos" and track["phase"] not in {"queued", "downloading"}:
+                return
             percent = min(100, max(0, int(downloaded * 100 / total))) if total else None
             previous = self.job["tracks"][key]["progress"]
             if percent and (previous is None or percent > previous):
                 self._clear_recovered_verification()
-            track = self.job["tracks"][key]
             track["progress"] = percent
             if downloaded > 0 and track["phase"] == "queued":
                 track["phase"] = "downloading"
@@ -2884,7 +2905,7 @@ def _mark_cancelled(job: dict[str, Any]) -> None:
     for field in ("manual_verification_requested", "verification_status", "browser_error", "browser_viewer_reason"):
         job.pop(field, None)
     for track in job["tracks"].values():
-        if track["phase"] != "complete":
+        if track["phase"] not in {"complete", "owned"}:
             track.update(status="Annullata", phase="cancelled", progress=None)
 
 
@@ -2900,13 +2921,17 @@ async def _run_download(job_id: str) -> None:
     except Exception as exc:
         if control.cancelled.is_set():
             _mark_cancelled(job)
+        elif job.get("format") == "atmos" and job["files"]:
+            job.update(status="partial", error=None)
+            job["logs"].append(str(exc))
         else:
             job.update(status="error", error=str(exc))
     finally:
         _job_tasks.pop(job_id, None)
         if job["status"] in _FINISHED_DOWNLOADS:
             _job_controls.pop(job_id, None)
-            _job_candidates.pop(job_id, None)
+            if job["status"] != "partial":
+                _job_candidates.pop(job_id, None)
 
 
 async def _run_download_serial(job, candidate, control: DownloadControl) -> None:
@@ -2918,12 +2943,13 @@ async def _run_download_serial(job, candidate, control: DownloadControl) -> None
 
     settings = _read_settings()
     service = candidate["service"]
-    destination = _music_directory(settings["music_folder"])
+    destination = candidate.get("_published_destination") or _music_directory(settings["music_folder"])
     job["status"] = "downloading"
-    selected_numbers = job["track_numbers"]
+    selected_numbers = control.retry_track_numbers or job["track_numbers"]
 
     if service == "proxi-mornye":
         _mornye_browser_job = job
+        is_atmos = job.get("format") == "atmos"
         try:
             new_files = await mornye_service.download_mornye(
                 candidate=candidate,
@@ -2931,7 +2957,15 @@ async def _run_download_serial(job, candidate, control: DownloadControl) -> None
                 destination=destination,
                 audio_format=job.get("format", "flac"),
                 reporter=JobReporter(job, control),
+                individual_only=control.retry_track_numbers is not None,
             )
+            files = new_files
+            status = "complete"
+            if is_atmos:
+                files = list(dict.fromkeys([*job["files"], *new_files]))
+                status = "partial" if _atmos_job_summary(job)["missing"] else "complete"
+                candidate["_published_destination"] = destination
+                job.update(status=status, files=files, error=None)
             preview = candidate["preview"]
             _invalidate_library_cache(new_files)
             _save_download(
@@ -2940,16 +2974,21 @@ async def _run_download_serial(job, candidate, control: DownloadControl) -> None
                 album=preview["album"],
                 kind=candidate["kind"],
                 service=service,
-                files=new_files,
+                files=files,
                 artwork_url=preview.get("artwork_url") or candidate["item"].get("artwork_url", ""),
+                download_id=job["id"] if is_atmos else None,
             )
             for field in ("verification_status", "browser_error", "browser_viewer_reason"):
                 job.pop(field, None)
-            job.update(status="complete", files=new_files, error=None)
+            job.update(status=status, files=files, error=None)
         except mornye_service.VerificationPaused as exc:
             control.check()
             snapshot = mornye_service.suspended_sources(job["format"])
             providers = exc.providers or [entry["provider"] for entry in snapshot["sources"]]
+            if is_atmos and job["files"]:
+                job.update(status="partial", error=None, suspended_providers=providers)
+                job["logs"].append(str(exc))
+                return
             status = _read_job_pause(job, providers, snapshot)
             job.update(status="paused", error=None, verification_status="backoff",
                        pause_providers=providers, pause=status)
@@ -2957,6 +2996,13 @@ async def _run_download_serial(job, candidate, control: DownloadControl) -> None
         except Exception as exc:
             control.check()
             diagnostic = str(exc)
+            if is_atmos and job["files"]:
+                job.update(status="partial" if _atmos_job_summary(job)["missing"] else "complete", error=None)
+                if job.get("verification_status") in ("failed", "backoff"):
+                    snapshot = mornye_service.suspended_sources(job["format"])
+                    job["suspended_providers"] = [entry["provider"] for entry in snapshot["sources"]]
+                job["logs"].append(diagnostic)
+                return
             verification_failed = job.get("verification_status") in ("failed", "backoff")
             status = mornye_service.suspended_sources(job["format"]) if verification_failed else None
             if not control.committing and status and status["blocked"]:
@@ -3129,6 +3175,19 @@ async def confirm_download(
     return {"id": job_id, "job": job}
 
 
+def _atmos_job_summary(job):
+    tracks = job["tracks"].values()
+    published = sum(track["phase"] == "complete" for track in tracks)
+    owned = sum(track["phase"] == "owned" for track in tracks)
+    return {
+        "transferred": sum(track.get("transferred", False) or track["phase"] == "complete" for track in tracks),
+        "validated": sum(track["phase"] in {"validated", "complete"} for track in tracks),
+        "published": published,
+        "owned": owned,
+        "missing": len(tracks) - published - owned,
+    }
+
+
 def _job_status_payload(job):
     payload = {**job, **_browser_status()}
     control = _job_controls.get(job["id"])
@@ -3138,6 +3197,8 @@ def _job_status_payload(job):
     )
     if job["status"] == "paused":
         payload["pause"] = {**job["pause"], "server_time": time.time()}
+    if job.get("format") == "atmos":
+        payload["summary"] = _atmos_job_summary(job)
     return payload
 
 
@@ -3166,8 +3227,10 @@ async def job_pause(job_id: str) -> dict[str, Any]:
 async def retry_download(job_id: str) -> dict[str, Any]:
     async with _jobs_lock:
         job = _jobs.get(job_id)
-        if not job or job["status"] != "paused":
-            raise HTTPException(409, "Il download non è in pausa.")
+        if not job or job["status"] not in {"paused", "partial"}:
+            raise HTTPException(409, "Il download non è in pausa o parziale.")
+        if job["status"] == "partial":
+            return await _retry_partial_download(job)
         job["pause"] = _read_job_pause(job, job["pause_providers"])
         if not job["pause"]["can_retry"] or any(other["status"] in _ACTIVE_DOWNLOADS for other in _jobs.values()):
             raise HTTPException(409, "Riprova quando la pausa è terminata e la coda è libera.")
@@ -3179,6 +3242,50 @@ async def retry_download(job_id: str) -> dict[str, Any]:
         _job_controls[job_id] = DownloadControl()
         _job_tasks[job_id] = asyncio.create_task(_run_download(job_id))
         return {"id": job_id, "job": job}
+
+
+async def _retry_partial_download(job):
+    """Recheck the original edition while holding the job queue lock."""
+    job_id = job["id"]
+    candidate = _job_candidates.get(job_id)
+    if not candidate or job.get("format") != "atmos":
+        raise HTTPException(409, "Edizione originale non più disponibile.")
+    if any(other["status"] in _ACTIVE_DOWNLOADS for other in _jobs.values()):
+        raise HTTPException(409, "È già attivo un download.")
+    tracks = candidate["preview"]["tracks"]
+    missing = [
+        track for track in tracks
+        if str(track["number"]) in job["tracks"]
+        and job["tracks"][str(track["number"])]["phase"] != "complete"
+    ]
+    ownership = await asyncio.to_thread(_track_ownership, missing)
+    owned = {track["number"] for track in ownership if track["ownership"]["status"] == "present"}
+    sources = mornye_service.atmos_individual_sources(tracks)
+    pending = [track["number"] for track in missing if track["number"] not in owned]
+    requested = [number for number in pending if number in sources]
+    if pending and not requested:
+        raise HTTPException(409, "Nessun riferimento individuale univoco per i brani mancanti.")
+    if requested and mornye_service.suspended_sources("atmos")["blocked"]:
+        raise HTTPException(409, "Tutte le sorgenti Dolby Atmos sono temporaneamente sospese.")
+
+    for track in missing:
+        number = track["number"]
+        phase = "owned" if number in owned else "queued" if number in requested else "error"
+        status = {"owned": "Già presente in libreria", "queued": "In attesa", "error": "File non pubblicato"}
+        job["tracks"][str(number)].update(phase=phase, status=status[phase], progress=None)
+    for field in ("suspended_providers", "verification_status", "browser_error", "browser_viewer_reason"):
+        job.pop(field, None)
+    if requested:
+        control = DownloadControl()
+        control.retry_track_numbers = requested
+        job.update(status="queued", error=None)
+        _job_controls[job_id] = control
+        _job_tasks[job_id] = asyncio.create_task(_run_download(job_id))
+    else:
+        job.update(status="complete", error=None)
+        job["logs"].append("Tutti i brani mancanti sono già presenti in libreria.")
+        _job_candidates.pop(job_id, None)
+    return {"id": job_id, "job": _job_status_payload(job)}
 
 
 @app.post("/api/jobs/{job_id}/cancel", status_code=202)
@@ -3218,6 +3325,7 @@ async def remove_download(job_id: str) -> Response:
         if job["status"] not in _FINISHED_DOWNLOADS:
             raise HTTPException(409, "Annulla prima il download.")
         _jobs.pop(job_id)
+        _job_candidates.pop(job_id, None)
     return Response(status_code=204)
 
 
