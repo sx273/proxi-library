@@ -12,6 +12,8 @@ import logging
 import os
 import re
 import shutil
+import sys
+import threading
 import tempfile
 from datetime import datetime, timezone
 from time import perf_counter, time
@@ -1639,6 +1641,186 @@ def _log_mornye_report_details(
             )
 
 
+_AMAZON_TRACE_ENV = "PROXI_AMAZON_ATMOS_TRACE"
+_AMAZON_TRACE_PROVIDER = "mornye.extensions.provider"
+_AMAZON_TRACE_RUNTIME = "mornye.extensions.runtime"
+_AMAZON_TRACE_LOCK = threading.Lock()
+_TRACE_ASIN = r"B[A-Z0-9]{9}"
+_TRACE_CODEC = r"eac3|ec-3|ac4|flac|opus|aac|mp3|dolby_atmos"
+
+
+def _amazon_trace_frame(module: str, function: str) -> dict[str, Any]:
+    """Recover the provider/runtime identity omitted by Mornye log records."""
+    frame = sys._getframe(1)
+    while frame is not None:
+        if frame.f_globals.get("__name__") == module and frame.f_code.co_name == function:
+            return frame.f_locals
+        frame = frame.f_back
+    return {}
+
+
+class _AmazonAtmosTrace(logging.Filter):
+    def __init__(self, directory: Path, previous_levels: dict[str, int]):
+        super().__init__()
+        self.directory = directory.resolve()
+        self.previous_levels = previous_levels
+        self.provider = self.runtime = None
+        self.initial = self.effective = self.codec = None
+        self.last_phase = "risoluzione iniziale"
+        self.last_error = None
+        self.lock = threading.Lock()
+
+    def write(self, phase, *, replacement=None, http=None, category=None, message=None):
+        logger.info(
+            "Amazon Atmos trace fase=%s asin_iniziale=%s asin_effettivo=%s "
+            "sostituzione=%s codec=%s http=%s categoria=%s messaggio=%s",
+            phase, self.initial, self.effective, replacement, self.codec, http, category, message,
+        )
+
+    def failure(self, reason):
+        # Only known vocabulary and a three-digit HTTP status leave this filter.
+        text = str(reason or "")[:4096]
+        status = re.search(r"\bHTTP\s+([45]\d\d)\b", text, re.I)
+        http = int(status[1]) if status else None
+        phase = None
+        category = "errore non classificato"
+        message = "Mornye non ha fornito un dettaglio riconosciuto"
+        for pattern, known_phase in (
+            (r"failed to download file|endpoint transfer failed", "trasferimento file"),
+            (r"for /tickets\b|signed ticket|download ticket", "rilascio ticket"),
+            (r"for /dl/amazeamazeamaze\b|download API failed", "richiesta media"),
+            (r"checkAvailability|track not available", "risoluzione ASIN"),
+            (r"quality below requested|validation failed|wrong track|no usable audio", "controllo del risultato"),
+        ):
+            if re.search(pattern, text, re.I):
+                phase = known_phase
+                break
+        for pattern, code, label in (
+            (r"verification required|verify_required|captcha|cloudflare", "verifica", "Verifica richiesta dal provider"),
+            (r"session.*(?:missing|unavailable|expired|failed)|signed session|provider_auth_failed|\bHTTP\s+40[13]\b",
+             "accesso", "Errore di sessione o autorizzazione"),
+            (r"rate.limit|\bHTTP\s+429\b", "limite richieste", "Limite di richieste del provider"),
+            (r"timeout|timed out|deadline", "timeout", "Tempo di attesa esaurito"),
+            (r"cancelled|canceled", "annullato", "Tentativo annullato"),
+            (r"quality below requested|quality_unavailable|codec.*unavailable", "qualità", "Qualità richiesta non disponibile o non conforme"),
+            (r"not found|not available|no track_id", "riferimento", "Riferimento non risolto o indisponibile"),
+            (r"connection|network|ECONN|ENOTFOUND|socket", "rete", "Errore di rete"),
+        ):
+            if re.search(pattern, text, re.I):
+                category, message = code, label
+                if code == "verifica":
+                    phase = "autorizzazione"
+                break
+        else:
+            if http:
+                category, message = "HTTP", f"HTTP {http}"
+        if self.last_error and text.strip().lower() in {"download_failed", "download failed"}:
+            return
+        event = (phase or f"fallimento dopo {self.last_phase} (fase esatta ignota)", http, category, message)
+        if event != self.last_error:
+            self.last_error = event
+            self.write(event[0], http=http, category=category, message=message)
+
+    def filter(self, record):
+        try:
+            with self.lock:
+                if record.name == _AMAZON_TRACE_PROVIDER:
+                    self.capture_provider(record)
+                elif record.name == _AMAZON_TRACE_RUNTIME:
+                    self.capture_runtime(record)
+        except Exception:
+            # Inspection is best-effort, including on an unsupported Mornye build.
+            pass
+        return record.levelno >= self.previous_levels.get(record.name, logging.NOTSET)
+
+    def capture_provider(self, record):
+        args = record.args
+        if not isinstance(args, tuple) or not args or args[0] != "ext:amazon":
+            return
+        context = _amazon_trace_frame(record.name, "download_track_async")
+        provider = context.get("self")
+        if provider is None:
+            return
+        if "Download starting:" in record.msg and len(args) == 6:
+            target = context.get("output_path")
+            if not isinstance(target, Path) or not target.resolve().is_relative_to(self.directory):
+                return
+            if (self.provider is not None and provider is not self.provider) or not re.fullmatch(_TRACE_ASIN, str(args[4])):
+                return
+            self.provider = provider
+            self.initial = str(args[4])
+            self.last_phase = "ASIN iniziale"
+            self.write(self.last_phase)
+        elif provider is self.provider and "Download FAILED for" in record.msg:
+            self.failure(args[-1])
+
+    def capture_runtime(self, record):
+        if self.provider is None or record.msg != "[EXT stderr] %s" or not record.args:
+            return
+        # The stderr reader runs in another thread. Accept only the runtime
+        # owned by the provider that started inside this attempt's output path.
+        runtime = _amazon_trace_frame(record.name, "_drain_stderr").get("self")
+        if runtime is None or not any(runtime is rt for rt in getattr(self.provider, "_all_runtimes", ())):
+            return
+        if self.runtime is not None and runtime is not self.runtime:
+            return
+        match = re.fullmatch(r"\[EXT (?:INFO|WARN|ERROR)\] \[Amazon\] (.*)", str(record.args[0]))
+        if not match:
+            return
+        text = match[1]
+        call = re.fullmatch(
+            rf"(Downloading ASIN|Calling v2 signed download API for ASIN|Calling custom endpoint for ASIN): "
+            rf"({_TRACE_ASIN}) codec: ({_TRACE_CODEC})", text, re.I,
+        )
+        if call:
+            self.runtime = runtime
+            self.effective, self.codec = call[2].upper(), call[3].lower()
+            self.last_phase = {
+                "downloading asin": "preparazione media",
+                "calling custom endpoint for asin": "richiesta endpoint personalizzato",
+            }.get(call[1].lower(), "richiesta media")
+            self.write(self.last_phase)
+            return
+        if self.runtime is not runtime:
+            return
+        change = re.fullmatch(rf"Retrying resolved catalog ASIN after 404: ({_TRACE_ASIN}) -> ({_TRACE_ASIN})", text)
+        if change:
+            self.effective = change[1]
+            self.write("recupero canonico", replacement=change[2], http=404)
+        elif text.startswith("Catalog recovery stopped:"):
+            self.write("recupero canonico senza sostituzione", http=404)
+        elif re.fullmatch(rf"Download complete for ASIN: {_TRACE_ASIN}", text):
+            self.last_phase = "trasferimento completato"
+            self.write(self.last_phase)
+        elif text.startswith(("Non-retryable error:", "Custom endpoint failed,", "Custom endpoint transfer failed,")):
+            self.failure(text)
+
+
+@contextlib.contextmanager
+def _observe_amazon_atmos(directory: Path, enabled: bool):
+    if not enabled or os.environ.get(_AMAZON_TRACE_ENV) != "1" or not _AMAZON_TRACE_LOCK.acquire(blocking=False):
+        yield None
+        return
+    runtime = logging.getLogger(_AMAZON_TRACE_RUNTIME)
+    provider = logging.getLogger(_AMAZON_TRACE_PROVIDER)
+    levels = runtime.level, provider.level
+    trace = None
+    try:
+        trace = _AmazonAtmosTrace(directory, {log.name: log.getEffectiveLevel() for log in (runtime, provider)})
+        runtime.addFilter(trace)
+        provider.addFilter(trace)
+        runtime.setLevel(min(logging.DEBUG, runtime.getEffectiveLevel()))
+        provider.setLevel(min(logging.INFO, provider.getEffectiveLevel()))
+        yield trace
+    finally:
+        if trace is not None:
+            runtime.setLevel(levels[0])
+            provider.setLevel(levels[1])
+            runtime.removeFilter(trace)
+            provider.removeFilter(trace)
+        _AMAZON_TRACE_LOCK.release()
+
+
 async def _run_mornye_download_request(
     *,
     urls: list[str],
@@ -1692,7 +1874,13 @@ async def _run_mornye_download_request(
                     use_album_track_numbers=True, create_playlist_subfolders=False,
                 )
                 req = DownloadRequest(sources=urls, config=MornyeConfig.from_legacy_options(options))
-                report = await DownloadService.from_legacy_options(options).download(req)
+                with _observe_amazon_atmos(tmp_path, len(selected_tracks) == 1) as trace:
+                    report = await DownloadService.from_legacy_options(options).download(req)
+                    if trace:
+                        with contextlib.suppress(Exception):
+                            with trace.lock:
+                                for failure in report.failed:
+                                    trace.failure(failure.reason)
             else:
                 req = DownloadRequest(sources=urls, config=client.application_config())
                 report = await client.download_request(req)
