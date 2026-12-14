@@ -138,3 +138,40 @@ def test_native_apple_codec_checked_before_flac_conversion(tmp_path, codec, coll
         target.mkdir()
         [published] = ms._publish_audio_files([results[1]], target, suffix=".flac")
         assert Path(published).name == results[1].name
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="FFmpeg needed for FLAC fixture")
+@pytest.mark.parametrize("title,credits,isrc,source_ok,accepted", [
+    ("Bad Boy (feat. Shiva, Capo Plaza & AVA)", "AVA, Finesse, Capo Plaza, Shiva", "", True, True),
+    ("Bad Boy (feat. Shiva, Capo Plaza & AVA)", "AVA, Finesse, Capo Plaza, Shiva", "", False, False),
+    ("Bad Boy (Jam)", "Finesse", "ITM382400152", True, False),
+    ("Bad Boy feat. Shiva - Live", "Finesse", "ITM382400152", True, False),
+    ("Bad Boy (Remix)", "Finesse", "ITM382400152", True, False),
+    ("Another Song", "Finesse", "ITM382400152", True, False),
+    ("Bad Boy", "Different Artist", "", True, False),
+    ("Bad Boy", "Finesse", "ITM382400167", True, False),
+])
+def test_single_flac_matches_report_with_secondary_tag_differences(tmp_path, title, credits, isrc, source_ok, accepted):
+    source = "https://open.spotify.com/track/1mItEeAlTepKfWUOpu8h6b"
+    track = {"number": 1, "title": "Bad Boy (feat. Shiva, Capo Plaza)", "artist": "Finesse, Shiva, Capo Plaza, AVA",
+             "isrc": "ITM382400152"}
+    path = tmp_path / "output.flac"
+    subprocess.run(
+        ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "anullsrc", "-t", "0.1",
+         "-metadata", f"title={title}", "-metadata", f"artist={credits}", "-metadata", f"isrc={isrc}", str(path)],
+        check=True,
+    )
+    result = SimpleNamespace(success=True, file_path=str(path), source=source if source_ok else None)
+    direct = ms._flac_single_result_path(SimpleNamespace(succeeded=[result]), [source], [path], tmp_path)
+    assert bool(direct) is source_ok
+    assert ms._flac_single_result_path(SimpleNamespace(succeeded=[result, result]), [source], [path], tmp_path) is None
+    reporter = MagicMock()
+    finalized = ms._finalize_flac_results([path], tmp_path, [track], {1}, None, reporter, "LOSSLESS", direct)
+    assert bool(finalized) is accepted
+
+
+def test_single_report_does_not_accept_a_corrupt_file(tmp_path):
+    path = tmp_path / "corrupt.flac"
+    path.write_bytes(b"fLaC truncated")
+    track = {"number": 1, "title": "Bad Boy", "artist": "Finesse"}
+    assert ms._finalize_flac_results([path], tmp_path, [track], {1}, None, MagicMock(), "LOSSLESS", path) == {}

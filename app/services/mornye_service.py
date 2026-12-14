@@ -1379,7 +1379,67 @@ async def _await_flac_finalization(*args):
         raise
 
 
-def _finalize_flac_results(downloaded, root, tracks, selected_numbers, edition, reporter, tier):
+def _flac_single_result_path(report, sources, files, root):
+    """Trust only a unique successful report for the exact requested track."""
+    results = getattr(report, "succeeded", None) or []
+    if len(sources) != 1 or len(results) != 1 or len(files) != 1:
+        return None
+    result = results[0]
+    source = _atmos_track_reference(sources[0])
+    if (not source or getattr(result, "success", None) is not True
+            or getattr(result, "skipped", False)
+            or source != _atmos_track_reference(getattr(result, "source", None) or "")
+            or not getattr(result, "file_path", None)):
+        return None
+    path = Path(result.file_path).resolve()
+    return path if path == files[0].resolve() and path.is_relative_to(root.resolve()) else None
+
+
+def _check_flac_single_identity(path, track, stream):
+    """Reject clear contradictions while allowing tag variations on an identified file."""
+    import mutagen
+    from mutagen.mp4 import MP4
+
+    audio = mutagen.File(path)
+    tags = audio.tags if audio is not None and audio.tags is not None else {}
+    mp4 = isinstance(audio, MP4)
+
+    def tag_values(mp4_key, vorbis_key):
+        values = tags.get(mp4_key if mp4 else vorbis_key) or []
+        if not isinstance(values, (tuple, list)):
+            values = [values]
+        return [v.decode("utf-8", "replace") if isinstance(v, bytes) else str(v) for v in values]
+
+    title = next(iter(tag_values("©nam", "title")), "")
+    artist = ", ".join(tag_values("©ART", "artist"))
+    isrc = next(iter(tag_values("----:com.apple.iTunes:ISRC", "isrc")), "")
+    delivered = {"title": title, "artist": artist, "isrc": isrc}
+    requested = intelligence.describe(track)
+    found = intelligence.describe(delivered)
+    if requested["isrc"] and found["isrc"] and requested["isrc"] != found["isrc"]:
+        raise ValueError("ISRC del file diverso dalla traccia richiesta")
+    if title:
+        left, _, credits, _ = amazon_edition._track_identity(track, track["title"])
+        right, _, received, _ = amazon_edition._track_identity(delivered, title)
+        # Keep a version suffix even if it follows an unbracketed featuring credit.
+        def variants(text):
+            return {match for match in intelligence.VARIANT.findall(intelligence.normalized(text))
+                    if match != "explicit"} | set(re.findall(r"\bjam\b", intelligence.normalized(text)))
+
+        if ((left["title"], left["version"]) != (right["title"], right["version"])
+                or variants(track["title"]) != variants(title)):
+            raise ValueError("Titolo o versione diversa dalla traccia richiesta")
+    else:
+        credits, received = requested["credits"], found["credits"]
+    if artist and credits and received and set(credits).isdisjoint(received):
+        raise ValueError("Artisti del file incompatibili con la traccia richiesta")
+    length = stream.get("duration")
+    if requested["duration"] and length and length != "N/A":
+        if abs(float(length) * 1000 - requested["duration"]) > max(3000, requested["duration"] * .02):
+            raise ValueError("Durata incompatibile con la traccia richiesta")
+
+
+def _finalize_flac_results(downloaded, root, tracks, selected_numbers, edition, reporter, tier, direct_path=None):
     """Match and validate each FLAC independently before any library write."""
     from mutagen.flac import FLAC
 
@@ -1401,7 +1461,11 @@ def _finalize_flac_results(downloaded, root, tracks, selected_numbers, edition, 
             rate = int(stream.get("sample_rate") or 0)
             if tier == "HI_RES_LOSSLESS" and bits <= 16 and rate <= 48000:
                 raise ValueError("Sorgente Lossless senza risoluzione Hi-Res")
-            track = match_edition_tracks([path], tracks, strict_identity=True)[path]
+            if direct_path is not None and path.resolve() == direct_path and len(tracks) == 1:
+                track = tracks[0]
+                _check_flac_single_identity(path, track, stream)
+            else:
+                track = match_edition_tracks([path], tracks, strict_identity=True)[path]
             number = track["number"]
             if number not in selected_numbers or number in ambiguous:
                 continue
@@ -2864,7 +2928,9 @@ async def download_mornye(
                         recovered()
                     for tr in wanted:
                         reporter.status(str(tr["number"]), "Finalizzazione e validazione")
-                    verified = await _await_flac_finalization(files, attempt, all_tracks, pending, edition, reporter, tier)
+                    args = (files, attempt, all_tracks, pending, edition, reporter, tier)
+                    direct = _flac_single_result_path(report, sources, files, attempt) if kind == "track" else None
+                    verified = await _await_flac_finalization(*args, direct) if direct else await _await_flac_finalization(*args)
                     validated.update(verified)
                     pending.difference_update(verified)
                     for number in verified:
