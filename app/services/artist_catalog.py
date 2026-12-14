@@ -58,7 +58,9 @@ def person(row, artwork_ok, catalog="deezer"):
                     or links.get(catalog), "artist")
     if not ref and catalog and (native := identifier(row.get("id"), catalog)):
         ref = {"catalog": catalog, "id": native}
-    return {"name": name, **ref, "picture_url": _image(row, "picture_xl", "picture_big", artwork_ok=artwork_ok)}
+    albums = row.get("nb_album")
+    return {"name": name, **ref, "picture_url": _image(row, "picture_xl", "picture_big", artwork_ok=artwork_ok),
+            **({"album_count": albums} if type(albums) is int and albums > 0 else {})}
 
 
 def navigation(item, kind, artwork_ok):

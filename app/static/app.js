@@ -192,6 +192,7 @@ function syncSourceUI(service) {
 /** Clear active search results when switching provider. */
 function clearSearchResultsUI() {
   pendingSearch?.abort();
+  clearSearchedArtists();
   resultsSection.hidden = true;
   resultList.innerHTML = "";
   searchResultMap.clear();
@@ -1733,6 +1734,7 @@ async function searchMusic(query, { restoreScroll } = {}) {
   document.activeElement?.blur();
   navigate("search", true);
   catalogInput.value = query;
+  void searchArtists(query);
   searchResultMap.clear();
   document.querySelector("#resultsTitle").textContent = query;
   document.querySelector("#resultCount").textContent = "";

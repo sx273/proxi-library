@@ -69,6 +69,14 @@ def test_artist_navigation_and_edge_to_edge_panels():
                                "tracks": [{**TRACK, "number": 1, "available": True}]}
                 elif path == "/api/search":
                     payload = {"results": [{"id": "62", **TRACK}], "query": "Brano"}
+                elif path == "/api/artists/resolve":
+                    name = query.get("name", [""])[0]
+                    if name == "Artista Uno":
+                        payload = {"artists": [{**ARTIST, "album_count": 3}]}
+                    elif name == "Omonimo":
+                        payload = {"artists": [{**item, "name": name} for item in (ARTIST, OTHER)]}
+                    else:
+                        payload = {"artists": []}
                 elif path.startswith("/api/artists/deezer/"):
                     suffix = path.split("/")[-1]
                     if suffix == "releases":
@@ -134,7 +142,7 @@ def test_artist_navigation_and_edge_to_edge_panels():
             assert not media_requests
             await page.locator('[data-artist-section="top"] [data-artist-play]').click()
             await page.locator("#miniPlayer").wait_for()
-            await page.wait_for_function("() => !document.querySelector('#previewAudio').paused")
+            await page.wait_for_function("() => { const audio = document.querySelector('#previewAudio'); return !audio.paused && audio.readyState >= 2; }")
             assert media_requests[-1]["deezer_id"] == ["62"]
             source = await page.locator("#previewAudio").get_attribute("src")
             await page.locator('.dock a[href="#search"]').click()
@@ -152,6 +160,25 @@ def test_artist_navigation_and_edge_to_edge_panels():
             await dialog.locator("#formatSheetOverlay").wait_for()
             overlay = await dialog.locator("#formatSheetOverlay").bounding_box()
             assert (overlay["x"], overlay["y"], overlay["width"], overlay["height"]) == (0, 0, 402, 874)
+            await page.emulate_media(reduced_motion="no-preference")
+            await page.goto("https://proxi.test/")
+            await page.evaluate("() => searchMusic('Artista Uno')")
+            hit = page.locator("#artistSearchResults").get_by_role("button", name="Artista Uno 3 album nel catalogo")
+            await hit.wait_for()
+            await page.locator("#resultList .result-row").wait_for()
+            active_animations = await hit.evaluate("(node) => { node.click(); return artistEntrance.length; }")
+            assert active_animations == 3
+            await page.locator("#artist-page h1").get_by_text("Artista Uno").wait_for()
+            await page.locator("[data-artist-back]").click()
+            await hit.wait_for()
+            await page.evaluate("() => openMusicArtist({ name: 'Omonimo' })")
+            picker = page.get_by_role("dialog", name="Scegli un artista")
+            await picker.wait_for()
+            assert await picker.locator("[data-picker-artist]").count() == 2
+            assert await page.locator("#artist-page h1").text_content() == "Omonimo"
+            await picker.locator("[data-picker-artist]").nth(1).click()
+            await picker.wait_for(state="hidden")
+            await page.locator("#artist-page h1").get_by_text("Artista Due").wait_for()
             assert not failures
             await browser.close()
 

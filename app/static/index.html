@@ -19,7 +19,7 @@
     />
     <link rel="preload" href="/static/note_home.png" as="image" media="(prefers-reduced-motion: no-preference)">
     <link rel="stylesheet" href="/static/styles.css?v=28" />
-    <link rel="stylesheet" href="/static/artist.css?v=1" />
+    <link rel="stylesheet" href="/static/artist.css?v=2" />
   </head>
   <body data-screen="home">
     <div id="splashOverlay" class="splash-overlay" aria-hidden="true" inert>
@@ -274,6 +274,10 @@
             <button class="glass-pill small-pill" id="clearSearchBtn" type="button">Chiudi</button>
           </div>
         </div>
+        <section id="artistSearchResults" class="artist-search-results" aria-labelledby="artistSearchHeading" hidden>
+          <h3 id="artistSearchHeading">Artisti</h3>
+          <div class="artist-search-list"></div>
+        </section>
         <div class="result-list" id="resultList"></div>
       </section>
 
@@ -402,7 +406,7 @@
     </dialog>
 
     <div class="toast" id="toast" role="status" aria-live="polite"></div>
-    <script src="/static/artist.js?v=1" defer></script>
-    <script src="/static/app.js?v=38" defer></script>
+    <script src="/static/artist.js?v=2" defer></script>
+    <script src="/static/app.js?v=39" defer></script>
   </body>
 </html>

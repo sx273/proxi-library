@@ -13,7 +13,9 @@ let artistState;
 let artistRequest;
 let artistObserver;
 let artistPageObserver;
-let artistEntrance;
+let artistEntrance = [];
+let artistSearchRequest;
+let searchedArtists = [];
 let artistExit;
 let artistFrame;
 let artistOwnershipVisible = [];
@@ -51,6 +53,44 @@ function readMusicAttribute(element, key) {
   try { return JSON.parse(element.dataset[key]); } catch { return null; }
 }
 
+function artistIdentityCopy(artist) {
+  const count = artist.album_count;
+  return `<span class="artist-identity-copy"><strong>${escapeHtml(artist.name)}</strong>${
+    Number.isInteger(count) && count > 0 ? `<small>${count} album nel catalogo</small>` : ""
+  }</span>`;
+}
+
+function renderSearchedArtists(artists) {
+  searchedArtists = artists;
+  const section = document.querySelector("#artistSearchResults");
+  section.hidden = !artists.length;
+  section.querySelector(".artist-search-list").innerHTML = artists.map(artist =>
+    `<button type="button" class="artist-search-hit" data-music-artist="${musicData(artist)}">
+      ${artistItemArt({ artwork_url: artist.picture_url })}${artistIdentityCopy(artist)}</button>`).join("");
+}
+
+function clearSearchedArtists() {
+  artistSearchRequest?.abort();
+  renderSearchedArtists([]);
+}
+
+async function searchArtists(query) {
+  clearSearchedArtists();
+  if (query.length < 2 || query.length > 160) return;
+  const controller = new AbortController();
+  artistSearchRequest = controller;
+  try {
+    const { artists } = await request(`/api/artists/resolve?name=${encodeURIComponent(query)}`, { signal: controller.signal });
+    if (!controller.signal.aborted && artistSearchRequest === controller && screen === "search") {
+      renderSearchedArtists(artists || []);
+    }
+  } catch {
+    // Artist discovery is independent of album and track search.
+  } finally {
+    if (artistSearchRequest === controller) artistSearchRequest = null;
+  }
+}
+
 function captureMusicRoute() {
   if (!activeMusicRoute) return;
   const scrollers = screen === "home" ? document.querySelectorAll("#home [id]") : [];
@@ -77,6 +117,8 @@ function captureMusicRoute() {
         .map(rail => [rail.dataset.artistRail, rail.scrollLeft])),
     } : null,
     results: screen === "search" ? [...searchResultMap.values()] : null,
+    artists: screen === "search" ? searchedArtists : null,
+    artistSearchPending: screen === "search" && Boolean(artistSearchRequest),
     searchShown: screen === "search" && !resultsSection.hidden,
     preview: route.panel && confirmDialog.open ? (confirmSheetItem || old?.preview) : null,
     panelScroll: confirmDialog.open ? confirmDialog.querySelector(".sheet-scroll")?.scrollTop : 0,
@@ -157,6 +199,7 @@ function restoreMusicRoute(destination) {
   const route = cached?.route || destination;
   activeMusicRoute = route;
   pendingSearch?.abort();
+  artistSearchRequest?.abort();
   albumPreviewRequest?.abort();
   const sameView = screen === route.screen && (route.screen !== "artist-page" ||
     (artistKey(artistState?.requested) === artistKey(route.artist) &&
@@ -183,6 +226,8 @@ function restoreMusicRoute(destination) {
     if (route.screen === "search" && correctProvider && route.query !== undefined) {
       catalogInput.value = route.query;
       if (cached?.searchShown) {
+        renderSearchedArtists(cached.artists || []);
+        if (cached.artistSearchPending) void searchArtists(route.query);
         searchResultMap.clear();
         for (const item of cached.results) searchResultMap.set(item.id, item);
         document.querySelector("#resultsTitle").textContent = route.query;
@@ -193,6 +238,7 @@ function restoreMusicRoute(destination) {
       } else if (route.query) {
         void searchMusic(route.query, { restoreScroll: route.scroll });
       } else {
+        renderSearchedArtists([]);
         resultsSection.hidden = true;
       }
     }
@@ -259,21 +305,81 @@ function bindMusicNavigation() {
   });
 }
 
+function artistTransition(entering) {
+  const groups = artistView.classList.contains("artist-compact")
+    ? [[".artist-compact-title", "translateY(4px) scale(.98)", 2, 0],
+       [".artist-sections", "translateY(8px)", 0, 22]]
+    : [[".artist-hero-art", "translateY(9px) scale(1.035)", 4, 0],
+       [".artist-heading, .artist-collection-title", "translateY(8px) scale(.98)", 3, 32],
+       [".artist-sections", "translateY(11px)", 0, 55]];
+  return groups.flatMap(([selector, transform, blur, delay]) => {
+    const element = artistView.querySelector(selector);
+    if (!element || element.getBoundingClientRect().top > innerHeight) return [];
+    const moving = { opacity: entering ? .15 : .1, transform, ...(blur && { filter: `blur(${blur}px)` }) };
+    const resting = { opacity: 1, transform: "none", ...(blur && { filter: "none" }) };
+    return [element.animate(entering ? [moving, resting] : [resting, moving], {
+      duration: entering ? 300 : 165, delay: entering ? delay : 0,
+      easing: entering ? "cubic-bezier(.22,.74,.24,1)" : "cubic-bezier(.45,0,.7,1)",
+      fill: entering ? "backwards" : "forwards",
+    })];
+  });
+}
+
 function returnFromArtist() {
   if (reducedMotion.matches) {
     history.back();
     return;
   }
   if (artistExit) return;
-  const route = activeMusicRoute;
-  const heading = artistView.querySelector(".artist-hero, .artist-collection-title");
-  const target = heading && heading.getBoundingClientRect().bottom > 0
-    ? heading : artistView.querySelector(".artist-page-bar");
-  artistExit = target.animate([{ opacity: 1, filter: "none" }, { opacity: .25, filter: "blur(4px)" }],
-    { duration: 150, easing: "ease-in", fill: "forwards" });
-  artistExit.finished.then(() => {
-    if (activeMusicRoute === route) history.back();
+  const routeKey = activeMusicRoute?.key;
+  artistEntrance.forEach(animation => animation.cancel());
+  artistExit = artistTransition(false);
+  Promise.all(artistExit.map(animation => animation.finished)).then(() => {
+    if (activeMusicRoute?.key === routeKey) history.back();
   }).catch(() => {});
+}
+
+function showArtistPicker(artists) {
+  const state = artistState;
+  const dialog = artistView.querySelector(".artist-picker");
+  dialog.innerHTML = `
+    <div class="artist-picker-surface">
+      <header><div><h2 id="artistPickerTitle">Scegli un artista</h2><p>${escapeHtml(state.requested.name)}</p></div>
+        <button type="button" class="artist-back" data-picker-close aria-label="Chiudi selezione">
+          <svg viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></svg>
+        </button>
+      </header>
+      <div class="artist-picker-list">${artists.map(artist =>
+        `<button type="button" class="artist-choice" data-picker-artist="${musicData(artist)}">
+          ${artistItemArt({ artwork_url: artist.picture_url })}${artistIdentityCopy(artist)}
+          <span class="artist-picker-chevron" aria-hidden="true">›</span>
+        </button>`).join("")}</div>
+    </div>`;
+  dialog.showModal();
+  const surface = dialog.firstElementChild;
+  const close = async (artist) => {
+    if (dialog.classList.contains("is-closing")) return;
+    dialog.classList.add("is-closing");
+    if (!reducedMotion.matches) {
+      await surface.animate([
+        { opacity: 1, transform: "none" },
+        { opacity: 0, transform: "translateY(8px) scale(.98)", filter: "blur(4px)" },
+      ], { duration: 155, easing: "ease-in", fill: "forwards" }).finished.catch(() => {});
+    }
+    if (artistState !== state || !dialog.isConnected) return;
+    dialog.close();
+    if (artist) openMusicArtist(artist);
+    else returnFromArtist();
+  };
+  dialog.addEventListener("cancel", event => {
+    event.preventDefault();
+    void close();
+  });
+  dialog.addEventListener("click", event => {
+    const choice = event.target.closest("[data-picker-artist]");
+    if (choice) void close(readMusicAttribute(choice, "pickerArtist"));
+    else if (event.target === dialog || event.target.closest("[data-picker-close]")) void close();
+  });
 }
 
 function artistKey(artist) {
@@ -284,8 +390,10 @@ function stopArtistRequests() {
   artistRequest?.abort();
   artistObserver?.disconnect();
   artistPageObserver?.disconnect();
-  artistEntrance?.cancel();
-  artistExit?.cancel();
+  artistEntrance.forEach(animation => animation.cancel());
+  artistEntrance = [];
+  artistExit?.forEach(animation => animation.cancel());
+  artistView.querySelector(".artist-picker[open]")?.close();
   artistExit = null;
   artistOwnershipVisible = [];
   if (artistFrame !== undefined) cancelAnimationFrame(artistFrame);
@@ -328,6 +436,9 @@ function setArtistProfile(profile) {
     if (image) {
       whenLoaded(image, () => {
         if (owner !== artistState || !image.isConnected) return;
+        if (!reducedMotion.matches && artistEntrance.every(animation => animation.playState !== "running")) {
+          image.animate([{ opacity: .35 }, { opacity: 1 }], { duration: 240, easing: "ease-out" });
+        }
         const palette = sampleArtwork(image);
         if (palette) {
           artistView.style.setProperty("--artist-light", palette.accent || "#ee377d");
@@ -369,6 +480,7 @@ function mountArtistPage(artist, collection, snapshot, routeScroll = 0) {
         <div class="artist-heading"><h1></h1><p>Artista</p></div>
       </div>`}
     <div class="artist-message" aria-live="polite"></div>
+    <dialog class="artist-picker" aria-labelledby="artistPickerTitle"></dialog>
     <div class="artist-sections">
       ${parts.map(part => `<section class="artist-section" data-artist-section="${part}"></section>`).join("")}
     </div>`;
@@ -376,11 +488,7 @@ function mountArtistPage(artist, collection, snapshot, routeScroll = 0) {
   renderArtistSections();
   window.scrollTo(0, routeScroll || 0);
   artistScrollUpdate();
-  if (!reducedMotion.matches && !routeScroll) {
-    artistEntrance = artistView.querySelector(".artist-hero, .artist-collection-title").animate([
-      { opacity: .48, filter: "blur(5px)" }, { opacity: 1, filter: "none" },
-    ], { duration: 280, easing: "cubic-bezier(.22,.74,.24,1)" });
-  }
+  if (!reducedMotion.matches) artistEntrance = artistTransition(true);
   void prepareArtistPage(state, controller, routeScroll);
 }
 
@@ -394,12 +502,10 @@ async function prepareArtistPage(state, controller, routeScroll) {
       const { artists } = await request(`/api/artists/resolve?name=${encodeURIComponent(profile.name)}`, { signal });
       if (!valid()) return;
       if (artists.length !== 1 || (profile.id && profile.catalog !== "deezer")) {
-        message.innerHTML = artists.length
-          ? `<p>Scegli un artista</p><div class="artist-choices">${artists.map(artist =>
-            `<button type="button" class="artist-choice" data-music-artist="${musicData(artist)}">${artworkMarkup(artist.picture_url)}${escapeHtml(artist.name)}</button>`).join("")}</div>`
-          : `<p>Artista non trovato nel catalogo.</p><button class="text-button" type="button" data-music-search="${escapeHtml(profile.name)}">Cerca nel catalogo</button>`;
         state.unresolved = true;
         renderArtistSections();
+        if (artists.length) showArtistPicker(artists);
+        else message.innerHTML = `<p>Artista non trovato nel catalogo.</p><button class="text-button" type="button" data-music-search="${escapeHtml(profile.name)}">Cerca nel catalogo</button>`;
         return;
       }
       profile = artists[0];
