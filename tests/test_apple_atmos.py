@@ -1,0 +1,196 @@
+from unittest.mock import MagicMock
+
+import pytest
+
+from app.services import mornye_service as ms
+
+
+TRACK = {
+    "id": "1756487772", "name": "Bad Boy (feat. Shiva, Capo Plaza & AVA)",
+    "artists": "Finesse, Shiva, Capo Plaza, AVA", "isrc": "ITM382400152",
+    "album_name": "Bad Boy (feat. Shiva, Capo Plaza & AVA) - Single", "duration_ms": 160591, "audio_modes": "DOLBY_ATMOS",
+    "external_urls": "https://music.apple.com/it/album/bad-boy/1756487771?i=1756487772",
+}
+
+
+def pick(*rows):
+    return ms._pick_apple_music_url(
+        rows, "Bad Boy (feat. Shiva, Capo Plaza)", "Finesse, Shiva, Capo Plaza, AVA",
+        "track", album="Bad Boy (feat. Shiva, Capo Plaza)", isrc=TRACK["isrc"], duration_ms=160591,
+    )
+
+
+def test_apple_native_url_requires_matching_id_and_slug():
+    assert pick(TRACK) == TRACK["external_urls"]
+    assert pick({**TRACK, "external_urls": "https://music.apple.com/us/song/1756487772"}) == ""
+    assert pick({**TRACK, "external_urls": TRACK["external_urls"].replace("?i=1756487772", "")}) == ""
+    assert not pick({**TRACK, "external_urls": TRACK["external_urls"].replace("1756487772", "1756487773")})
+
+
+def test_apple_rejects_unrelated_or_ambiguous_candidates():
+    assert pick({**TRACK, "isrc": "USAAA0000001"}, TRACK) == TRACK["external_urls"]
+    assert not pick({**TRACK, "album_name": "Compilation"})
+    assert not pick({**TRACK, "name": "Bad Boy (Live)"})
+    alternate = {**TRACK, "id": "1756487773", "external_urls": TRACK["external_urls"].replace("1756487772", "1756487773")}
+    assert not pick(TRACK, alternate)
+    assert pick({**alternate, "audio_modes": ""}, TRACK) == TRACK["external_urls"]
+    assert pick({**TRACK, "audio_modes": ""}) == TRACK["external_urls"]
+
+
+def test_prepared_track_keeps_original_metadata(monkeypatch):
+    from mornye.extensions import provider
+
+    fake = MagicMock()
+    fake.check_availability.return_value = {"available": True, "track_id": TRACK["id"],
+                                           "prepared_context": {"track": TRACK}}
+    monkeypatch.setattr(provider, "JSExtensionProvider", lambda *args, **kwargs: fake)
+    args = dict(title=TRACK["name"], artist=TRACK["artists"], isrc=TRACK["isrc"], album="Bad Boy", duration_ms=160591)
+    assert ms._search_apple_music_extension_sync("Bad Boy Finesse", "track", **args) == [TRACK]
+    fake.get_track.assert_not_called()
+    fake.custom_search.assert_not_called()
+    fake.close.assert_called_once()
+
+
+@pytest.mark.parametrize("reason,category", [
+    ("HTTP 403 SUPPORTER_REQUIRED secret", "SUPPORTER_REQUIRED"),
+    ("APPLE_CODEC_UNAVAILABLE secret", "APPLE_CODEC_UNAVAILABLE"),
+    ("quality_unavailable secret", "quality_unavailable"),
+    ("download_failed secret", "unknown"),
+])
+def test_apple_trace_sanitizes_categories(reason, category):
+    result = ms._apple_trace_error(reason)
+    assert result["category"] == category
+    assert "secret" not in repr(result)
+
+
+@pytest.mark.parametrize("service,quality,expected", [
+    ("ext:apple-music", "DOLBY_ATMOS", "apple"),
+    ("ext:apple-music", "LOSSLESS", "apple"),
+    ("ext:tidal-web", "DOLBY_ATMOS", "ext:tidal-web"),
+])
+def test_download_request_uses_public_alias_for_apple(
+    monkeypatch, tmp_path, service, quality, expected,
+):
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from mornye import DownloadOptions, MornyeConfig
+
+    client = AsyncMock()
+    client.__aenter__.return_value = client
+    client.application_config = MagicMock(return_value=MornyeConfig.from_legacy_options(
+        DownloadOptions(output_dir=str(tmp_path), services=[expected], quality=quality),
+    ))
+    client.download_request.return_value = SimpleNamespace(succeeded=[], failed=[])
+    opener = AsyncMock(return_value=client)
+    monkeypatch.setattr(ms, "_open_mornye", opener)
+    monkeypatch.setattr(ms, "_relay_mornye_progress", AsyncMock())
+    reporter = MagicMock()
+    asyncio.run(ms._run_mornye_download_request(
+        urls=[TRACK["external_urls"]], tmp_path=tmp_path, services=[service],
+        quality=quality, allow_fallback=False, transcode_to=None,
+        selected_tracks=[{"number": 1}], reporter=reporter, log_label="test",
+    ))
+    assert opener.call_args.kwargs["services"] == [expected]
+    assert opener.call_args.kwargs["quality"] == quality
+    assert client.download_request.call_args.args[0].config.download.quality == quality
+
+
+def test_mornye_236_adapter_keeps_apple_alias(tmp_path):
+    from importlib.metadata import version
+
+    from mornye import DownloadOptions, DownloadRequest, MornyeConfig
+    from mornye.application.legacy_download_adapter import LegacyDownloadAdapter
+    from mornye.application.provider_resolver import ProviderResolver
+    from mornye.extensions.catalog import extension_id
+
+    if version("mornye") != "2.3.6":
+        pytest.skip("Regression specific to the Mornye 2.3.6 adapter")
+    for service, expected in (("ext:apple-music", "apple-web"), ("apple", "apple-music"),
+                              ("ext:amazon", "amazon")):
+        options = DownloadOptions(output_dir=str(tmp_path), services=[service], quality="DOLBY_ATMOS")
+        request = DownloadRequest(sources=[TRACK["external_urls"]],
+                                  config=MornyeConfig.from_legacy_options(options))
+        provider, = ProviderResolver().resolve(request)
+        adapter = LegacyDownloadAdapter(None, options=options)
+        assert extension_id(adapter._service_name(provider)) == expected
+        assert request.config.download.quality == "DOLBY_ATMOS"
+
+
+@pytest.mark.parametrize("reason,category", [
+    ("Bridge timeout for session.signedFetch", "bridge_timeout"),
+    ("Apple Music is still preparing this song (timeout)", "still_preparing"),
+    ("Apple Music download timed out", "provider_timeout"),
+    ("download timeout", "transfer_timeout"),
+    ("Timeout (180s) calling download", "runtime_timeout"),
+    ("ReadTimeout", "gateway_timeout"),
+])
+def test_apple_timeout_sources(reason, category):
+    assert ms._apple_trace_error(reason)["category"] == category
+
+
+def test_apple_gateway_trace_is_correlated_and_sanitized(monkeypatch, tmp_path, caplog):
+    import logging
+
+    monkeypatch.setattr(ms.logger, "propagate", True)
+    provider = logging.getLogger(ms._AMAZON_TRACE_PROVIDER)
+    signed = logging.getLogger("mornye.core.signed_session_mobile")
+    original_levels = (provider.level, signed.level)
+    owner = object()
+    contexts = {
+        "_do_download_async": {"output_path": tmp_path / "output.m4a", "self": owner},
+        "_session_signed_fetch_handler": {"path": "/dl/app/status/private-id", "self": owner},
+    }
+    monkeypatch.setenv("PROXI_APPLE_ATMOS_TRACE", "1")
+    monkeypatch.setattr(ms, "_amazon_trace_frame", lambda _, name: contexts[name])
+    with caplog.at_level(logging.INFO), ms._observe_apple_atmos(tmp_path, [TRACK["external_urls"]], True):
+        provider.info("[%s] Download starting: '%s' — %s · quality=%s · track_id=%s → %s",
+                      "ext:apple-music", "title", "artist", "DOLBY_ATMOS", TRACK["id"], "name")
+        signed.info("[signed_session:zarz-v2] Audio source responded HTTP 200 in 0.1s")
+        contexts["_session_signed_fetch_handler"]["self"] = object()
+        signed.warning("[signed_session:zarz-v2] Turnstile automatico fallito private")
+    events = [r.getMessage() for r in caplog.records if r.getMessage().startswith("Apple Atmos trace")]
+    assert any("stage=media_preparation" in line and "200" in line for line in events)
+    assert all("private" not in line and "outcome='failed'" not in line for line in events)
+    assert not any("stage=authentication" in line for line in events)
+    assert (provider.level, signed.level) == original_levels
+
+
+def test_tidal_trace_correlates_native_id_and_sanitizes_gateway_errors(monkeypatch, tmp_path, caplog):
+    import logging
+
+    monkeypatch.setattr(ms.logger, "propagate", True)
+    provider = logging.getLogger(ms._AMAZON_TRACE_PROVIDER)
+    signed = logging.getLogger("mornye.core.signed_session_mobile")
+    original_levels = (provider.level, signed.level)
+    owner = object()
+    contexts = {
+        "_do_download_async": {
+            "output_path": tmp_path / "output.m4a", "self": owner,
+            "avail": {"quality": {"max_quality": "LOSSLESS", "has_atmos": True}},
+        },
+        "_session_signed_fetch_handler": {
+            "path": "https://example.test/v1/dl/alternate?token=private", "self": owner,
+            "body": {"endpoint": "manifests", "formats": ["EAC3_JOC"]},
+        },
+    }
+    monkeypatch.setenv(ms._TIDAL_TRACE_ENV, "1")
+    monkeypatch.setattr(ms, "_amazon_trace_frame", lambda _, name: contexts[name])
+    with caplog.at_level(logging.INFO), ms._observe_apple_atmos(
+        tmp_path, ["https://tidal.com/browse/track/192569889?token=private"], True, tidal=True,
+    ):
+        provider.info("[%s] Download starting: '%s' — %s · quality=%s · track_id=%s → %s",
+                      "ext:tidal-web", "title", "artist", "DOLBY_ATMOS", "192569889", "name")
+        signed.info("[signed_session:zarz-v2] Audio source responded HTTP 502 in 0.1s")
+        provider.warning("[%s] Download FAILED for '%s': %s", "ext:tidal-web", "title",
+                         "HTTP 502 at https://example.test/?token=private")
+        contexts["_session_signed_fetch_handler"]["self"] = object()
+        signed.info("[signed_session:zarz-v2] Audio source responded HTTP 429 in 0.1s")
+    events = [r.getMessage() for r in caplog.records if r.getMessage().startswith("TIDAL Atmos trace")]
+    assert any("tidal:track:192569889" in line for line in events)
+    assert any("'effective_id': '192569889'" in line and "'atmos_marker': True" in line for line in events)
+    assert any("stage=media_preparation" in line and "502" in line for line in events)
+    assert any("bad_gateway" in line for line in events)
+    assert all("private" not in line and "429" not in line for line in events)
+    assert (provider.level, signed.level) == original_levels

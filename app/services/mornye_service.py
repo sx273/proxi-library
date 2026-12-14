@@ -19,11 +19,12 @@ from datetime import datetime, timezone
 from time import perf_counter, time
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from app.services import amazon_edition, library_intelligence as intelligence
 from app.services.album_tags import apply_album_tags, edition_fields, match_edition_tracks
 from app.services.atmos_container import audio_packet_hash, finalize_container
-from app.services.atmos_validation import validate_atmos_file
+from app.services.atmos_validation import _run as _run_audio_tool, validate_atmos_file
 
 MORNYE_REGISTRY_URL = (
     "https://raw.githubusercontent.com/mornyeapp/Mornye-Extension/main/registry-unified.json"
@@ -360,6 +361,7 @@ def _normalize_item(raw: Any, kind: str) -> dict[str, Any]:
         "dolby_atmos": _has_atmos_marker(raw),
         "tracks": list(raw_tracks) if isinstance(raw_tracks, (list, tuple)) else [],
         "raw": raw_dict,
+        "atmos_search_evidence": _catalog_evidence(raw, kind),
         "ownership_metadata": _ownership_track_metadata(raw) if kind == "track" else {},
     }
 
@@ -611,15 +613,20 @@ def _catalog_evidence(raw: Any, kind: str) -> dict[str, Any]:
         "provider": ("source_extension", "provider_id", "source_ext", "extension", "provider", "source"),
         "title": ("title", "name"), "release_date": ("release_date", "releaseDate", "date"),
         "version": ("version", "edition"), "album_type": ("album_type", "albumType"),
-        "explicit": ("explicit", "is_explicit"), "upc": ("upc",),
+        "upc": ("upc",),
     }.items():
-        if key == "explicit" and not set(names).intersection(getattr(raw, "model_fields_set", names)):
-            continue
         value = _extract_attr(raw, *names, default=None)
         if value is None or value == "":
             value = _extract_attr(extra, *names, default=None)
         if isinstance(value, (str, int)) and value != "" and "://" not in str(value):
             data[key] = value
+    # Mornye may materialize is_explicit=False when a provider omits it.
+    # A raw boolean or a positive model flag can carry the advisory.
+    for entry in (raw, extra):
+        explicit = _extract_attr(entry, "explicit", "is_explicit", default=None)
+        if explicit is True or (isinstance(entry, dict) and explicit is False):
+            data["explicit"] = explicit
+            break
     artists = _format_artists(_extract_attr(raw, "artists", "artist", "artist_name"))
     if artists:
         data["artist"] = artists
@@ -931,7 +938,7 @@ async def preview_mornye(item: dict[str, Any], kind: str) -> dict[str, Any]:
     observations = []
     evidence = {
         "source": _catalog_evidence(item, kind),
-        "search": _catalog_evidence(item.get("raw") or {}, kind),
+        "search": item.get("atmos_search_evidence", _catalog_evidence(item.get("raw") or {}, kind)),
         "resolved": _catalog_evidence(resolved_info if kind == "album" else resolved_track_meta, kind),
         "tracks": {},
         "observations": observations,
@@ -1346,13 +1353,104 @@ def atmos_individual_sources(tracks: list[dict]) -> dict[int, str]:
     return {number: url for number, (url, ref) in sources.items() if counts[ref] == 1}
 
 
+async def _await_flac_finalization(*args):
+    task = asyncio.create_task(asyncio.to_thread(_finalize_flac_results, *args))
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        await asyncio.gather(task, return_exceptions=True)
+        raise
+
+
+def _finalize_flac_results(downloaded, root, tracks, selected_numbers, edition, reporter, tier):
+    """Match and validate each FLAC independently before any library write."""
+    from mutagen.flac import FLAC
+
+    matched = {}
+    ambiguous = set()
+    for path in downloaded:
+        try:
+            if not path.resolve().is_relative_to(root.resolve()):
+                raise ValueError("Percorso esterno alla directory del tentativo")
+            probe = json.loads(_run_audio_tool(
+                "ffprobe", "-v", "error", "-protocol_whitelist", "file",
+                "-select_streams", "a", "-show_streams", "-of", "json", str(path),
+            ))["streams"]
+            if len(probe) != 1 or probe[0]["codec_name"] not in ("flac", "alac"):
+                raise ValueError("Sorgente senza un flusso FLAC o ALAC")
+            stream = probe[0]
+            codec = stream["codec_name"]
+            bits = int(stream.get("bits_per_raw_sample") or 0)
+            rate = int(stream.get("sample_rate") or 0)
+            if tier == "HI_RES_LOSSLESS" and bits <= 16 and rate <= 48000:
+                raise ValueError("Sorgente Lossless senza risoluzione Hi-Res")
+            track = match_edition_tracks([path], tracks, strict_identity=True)[path]
+            number = track["number"]
+            if number not in selected_numbers or number in ambiguous:
+                continue
+            _run_audio_tool("ffmpeg", "-nostdin", "-v", "error", "-xerror", "-err_detect",
+                            "explode", "-protocol_whitelist", "file", "-i", str(path),
+                            "-map", "0:a:0", "-f", "null", "-")
+            if codec == "alac":
+                converted = path.with_suffix(".flac")
+                if converted.exists():
+                    converted = _unique_destination(path.parent, converted.name, reserve_lrc=True)
+                _run_audio_tool("ffmpeg", "-nostdin", "-v", "error", "-xerror", "-n",
+                                "-protocol_whitelist", "file", "-i", str(path), "-map", "0:a:0",
+                                "-map_metadata", "0", "-c:a", "flac", str(converted))
+                output_info = FLAC(converted).info
+                if output_info.sample_rate != rate or output_info.bits_per_sample < bits:
+                    raise ValueError("Conversione ALAC con perdita di risoluzione")
+                lrc = path.with_suffix(".lrc")
+                if lrc.is_file() and lrc != converted.with_suffix(".lrc"):
+                    shutil.copyfile(lrc, converted.with_suffix(".lrc"))
+                path = converted
+            elif path.suffix.lower() != ".flac":
+                raise ValueError("Estensione FLAC non valida")
+            if FLAC(path).info.length <= 0:
+                raise ValueError("Durata FLAC non valida")
+            previous = matched.get(number)
+            if previous is not None:
+                if audio_packet_hash(previous) != audio_packet_hash(path):
+                    matched.pop(number)
+                    ambiguous.add(number)
+                    reporter.log(f"Risultati FLAC ambigui per la traccia {number}")
+                continue
+            _clean_audio_file_lyrics(path, strict=True,
+                                     album_tags=edition["tags"] if edition else None, track=track)
+            matched[number] = path
+            if os.environ.get("PROXI_FLAC_TRACE") == "1":
+                logger.info("FLAC trace stage=validated codec=%s bits=%s rate=%s", codec, bits, rate)
+        except Exception as exc:
+            reporter.log(f"Risultato FLAC ignorato ({path.name}): {exc or type(exc).__name__}")
+    return matched
+
+
+def flac_individual_sources(tracks: list[dict]) -> dict[int, str]:
+    sources = {}
+    counts: dict[str, int] = {}
+    for track in tracks:
+        url = str(track.get("external_url") or track.get("url") or "").strip()
+        if url:
+            ref = _atmos_track_reference(url) or url
+            sources[track["number"]] = (url, ref)
+            counts[ref] = counts.get(ref, 0) + 1
+    return {number: url for number, (url, ref) in sources.items() if counts[ref] == 1}
+
+
 def _publish_atmos_files(
     downloaded: list[Path], target_dir: Path, begin_commit=None, check_cancelled=None
+) -> list[str]:
+    return _publish_audio_files(downloaded, target_dir, begin_commit, check_cancelled, suffix=".m4a")
+
+
+def _publish_audio_files(
+    downloaded: list[Path], target_dir: Path, begin_commit=None, check_cancelled=None, *, suffix: str
 ) -> list[str]:
     """Stage complete files on the library filesystem and roll back failed publication."""
     saved: list[str] = []
     published: list[Path] = []
-    with tempfile.TemporaryDirectory(prefix=".proxi-atmos-", dir=target_dir) as directory:
+    with tempfile.TemporaryDirectory(prefix=".proxi-audio-", dir=target_dir) as directory:
         staged = []
         for index, src in enumerate(downloaded):
             if check_cancelled is not None:
@@ -1370,17 +1468,18 @@ def _publish_atmos_files(
                 lyrics = audio.with_suffix(".lrc")
                 shutil.copyfile(lrc, lyrics)
                 _clean_lrc_file(lyrics)
-            staged.append((audio, lyrics, _safe_filename(src.stem, "Track") + ".m4a"))
+            staged.append((audio, lyrics, _safe_filename(src.stem, "Track") + suffix))
         if begin_commit is not None:
             begin_commit()
         try:
+            publish = os.link if suffix == ".flac" else os.replace
             for audio, lyrics, name in staged:
                 destination = _unique_destination(target_dir, name, reserve_lrc=True)
                 if lyrics is not None:
                     sidecar = destination.with_suffix(".lrc")
-                    os.replace(lyrics, sidecar)
+                    publish(lyrics, sidecar)
                     published.append(sidecar)
-                os.replace(audio, destination)
+                publish(audio, destination)
                 published.append(destination)
                 saved.append(str(destination))
         except OSError:
@@ -1465,141 +1564,97 @@ def _extract_numeric_apple_id(raw_id: Any) -> str:
     return val if val.isdigit() else ""
 
 
-def _pick_apple_music_url(
-    candidates: list[Any],
-    title: str,
-    artist: str,
-    kind: str,
-) -> str:
-    """Select the best matching Apple Music URL from search/availability candidates."""
-    target_title = title.casefold().strip()
-    target_artist = artist.casefold().strip()
-    fallback_url = ""
-    seg = "album" if kind == "album" else "song"
+def _apple_native_url(row: dict, kind: str) -> str:
+    from mornye.core.apple_music_metadata import parse_apple_music_url
 
-    for cand in candidates:
-        if isinstance(cand, dict):
-            raw_ext_url = _extract_url_value(
-                cand.get("external_urls")
-                or cand.get("external_url")
-                or cand.get("album_url" if kind == "album" else "url")
-                or cand.get("url")
-            )
-            if _is_apple_music_source(raw_ext_url):
-                cand_url = raw_ext_url
-            else:
-                cand_url = ""
-            if not cand_url:
-                raw_id = _extract_numeric_apple_id(
-                    cand.get("album_id" if kind == "album" else "track_id")
-                    or cand.get("id")
-                )
-                if raw_id:
-                    cand_url = f"https://music.apple.com/us/{seg}/{raw_id}"
-            norm = _normalize_item(cand, kind) if "source_ext" not in cand else cand
-        else:
-            norm = _normalize_item(cand, kind)
-            cand_url = str(
-                norm.get("album_url" if kind == "album" else "external_url")
-                or norm.get("url")
-                or norm.get("external_url")
-                or ""
-            ).strip()
-            if not _is_apple_music_source(cand_url):
-                raw_id = _extract_numeric_apple_id(norm.get("id"))
-                cand_url = f"https://music.apple.com/us/{seg}/{raw_id}" if raw_id else ""
-
-        if not cand_url:
+    identifier = _extract_numeric_apple_id(row.get("id") or row.get(f"{kind}_id"))
+    for value in (row.get("external_urls"), row.get("external_url"),
+                  row.get("album_url") if kind == "album" else None, row.get("url")):
+        if isinstance(value, dict):
+            value = value.get("apple-music") or value.get("apple")
+        if not isinstance(value, str):
             continue
-        if not fallback_url:
-            fallback_url = cand_url
-        cand_title = str(norm.get("title") or "").casefold().strip()
-        cand_artist = str(norm.get("artist") or "").casefold().strip()
-        title_match = bool(target_title and (target_title in cand_title or cand_title in target_title))
-        artist_match = not target_artist or (target_artist in cand_artist or cand_artist in target_artist)
-        if title_match and artist_match:
-            return cand_url
-    return fallback_url
+        try:
+            parsed = urlsplit(value)
+            if parsed.scheme != "https" or parsed.netloc != "music.apple.com":
+                continue
+            entity = parse_apple_music_url(value)
+        except Exception:
+            continue
+        if entity["type"] == kind and identifier and entity["id"] == identifier:
+            return value
+    return ""
+
+
+def _apple_release_title(value: str) -> str:
+    title = re.sub(r"\s+-\s+(?:Single|EP)$", "", value or "", flags=re.I)
+    return amazon_edition._title(amazon_edition._FEATURE.sub(" ", title))
+
+
+def _pick_apple_music_url(candidates, title, artist, kind, *, album="", isrc="", duration_ms=0, metadata=None):
+    """Select a uniquely supported Apple recording or release."""
+    source = {**(metadata or {}), "title": title, "artist": artist, "isrc": isrc, "duration_ms": duration_ms}
+    ranked = {}
+    for raw in candidates:
+        row = raw if isinstance(raw, dict) else getattr(raw, "model_dump", lambda: {})()
+        url = _apple_native_url(row, kind)
+        if not url:
+            continue
+        native = intelligence.describe(row, kind)
+        if kind == "track":
+            if album and _apple_release_title(row.get("album_name") or row.get("album") or "") != _apple_release_title(album):
+                continue
+            # A position is relative to an edition, which is not established by its title.
+            if not amazon_edition._compatible_track(source, row):
+                continue
+            same_isrc = bool(isrc and intelligence.describe(source)["isrc"] == native["isrc"])
+            if not same_isrc and not (album and duration_ms and native["duration"]):
+                continue
+        else:
+            if (_apple_release_title(row.get("name") or row.get("title") or "") != _apple_release_title(title)
+                    or native["artist"] != intelligence.describe(source, "album")["artist"]):
+                continue
+            same_isrc = False
+        key = _extract_numeric_apple_id(row.get("id") or row.get(f"{kind}_id"))
+        rank = (same_isrc, _has_atmos_marker(row) if kind == "track" else False)
+        if key not in ranked or rank > ranked[key][0]:
+            ranked[key] = rank, url
+    if not ranked:
+        return ""
+    best = max(rank for rank, _ in ranked.values())
+    urls = [url for rank, url in ranked.values() if rank == best]
+    return urls[0] if len(urls) == 1 else ""
 
 
 def _search_apple_music_extension_sync(
-    query: str,
-    kind: str,
-    *,
-    title: str = "",
-    artist: str = "",
-    isrc: str = "",
+    query: str, kind: str, *, title="", artist="", isrc="", album="", duration_ms=0, metadata=None,
 ) -> list[Any]:
-    """Query ext:apple-music synchronously using signed_requests=True (checkAvailability / searchTracks / customSearch)."""
     from mornye.extensions.provider import JSExtensionProvider
 
-    provider = JSExtensionProvider("apple-music", timeout_s=15, signed_requests=True)
+    provider = JSExtensionProvider("apple-music", timeout_s=15, signed_requests=False)
     try:
         if kind == "track" and (isrc or title):
-            with contextlib.suppress(Exception):
-                avail = provider.check_availability(
-                    isrc=isrc,
-                    track_name=title or query,
-                    artist_name=artist,
-                    options={
-                        "quality": "DOLBY_ATMOS",
-                        "requestedQuality": "DOLBY_ATMOS",
-                        "allowFallback": False,
-                    },
-                )
-                if isinstance(avail, dict) and avail.get("available"):
-                    ext_url = _extract_url_value(
-                        avail.get("external_urls")
-                        or avail.get("external_url")
-                        or avail.get("url")
-                    )
-                    track_id = _extract_numeric_apple_id(
-                        avail.get("track_id") or avail.get("id")
-                    )
-                    if _is_apple_music_source(ext_url) or track_id:
-                        return [
-                            {
-                                "id": track_id or avail.get("track_id") or avail.get("id") or "",
-                                "track_id": track_id,
-                                "title": title or query,
-                                "artist": artist,
-                                "external_url": ext_url
-                                if _is_apple_music_source(ext_url)
-                                else f"https://music.apple.com/us/song/{track_id}",
-                            }
-                        ]
-
-        if kind == "track":
-            with contextlib.suppress(Exception):
-                res = provider._call("searchTracks", query, 5)
-                items = (
-                    list(res.get("tracks") or res.get("items") or [])
-                    if isinstance(res, dict)
-                    else (list(res) if isinstance(res, list) else [])
-                )
-                if items:
-                    return items
-
-        filters = ("albums",) if kind == "album" else ("tracks", "songs")
-        for filt in filters:
-            with contextlib.suppress(Exception):
-                res = provider._call("customSearch", query, {"filter": filt, "limit": 5})
-                if isinstance(res, dict):
-                    items = list(
-                        res.get("albums" if kind == "album" else "tracks")
-                        or res.get("items")
-                        or []
-                    )
-                elif isinstance(res, list):
-                    items = res
-                else:
-                    items = []
-                if items:
-                    return items
-        return []
+            avail = provider.check_availability(
+                isrc, title or query, artist,
+                options={"album_name": album, "duration_ms": duration_ms},
+            )
+            if isinstance(avail, dict) and avail.get("available"):
+                prepared = avail.get("prepared_context") or {}
+                track = prepared.get("track") or {}
+                identifier = _extract_numeric_apple_id(avail.get("track_id") or avail.get("id"))
+                if identifier and (not _apple_native_url(track, "track") or not track.get("isrc")):
+                    track = provider.get_track(identifier) or {}
+                if identifier and str(track.get("id")) == identifier and _pick_apple_music_url(
+                    [track], title or query, artist, kind, album=album, isrc=isrc,
+                    duration_ms=duration_ms, metadata=metadata,
+                ):
+                    return [track]
+        response = provider.custom_search(query, {"filter": "albums" if kind == "album" else "tracks", "limit": 5})
+        if isinstance(response, dict):
+            return list(response.get("albums" if kind == "album" else "tracks") or response.get("items") or [])
+        return response if isinstance(response, list) else []
     finally:
-        with contextlib.suppress(Exception):
-            provider.close()
+        provider.close()
 
 
 async def _resolve_apple_music_url(
@@ -1608,8 +1663,10 @@ async def _resolve_apple_music_url(
     kind: str,
     album: str = "",
     isrc: str = "",
+    duration_ms: int = 0,
+    metadata: dict | None = None,
 ) -> str:
-    """Resolve an Apple Music URL via ext:apple-music (signed_requests=True) or Apple Music metadata."""
+    """Resolve a verified Apple catalogue URL for the Atmos fallback."""
     query = " ".join(part for part in (title, artist) if part).strip()
     if not query and album:
         query = " ".join(part for part in (album, artist) if part).strip()
@@ -1624,15 +1681,16 @@ async def _resolve_apple_music_url(
                 kind,
                 title=title or album,
                 artist=artist,
-                isrc=isrc,
+                isrc=isrc, album=album, duration_ms=duration_ms, metadata=metadata,
             ),
             timeout=18.0,
         )
-        matched = _pick_apple_music_url(items, title or album, artist, kind)
+        matched = _pick_apple_music_url(items, title or album, artist, kind, album=album, isrc=isrc,
+                                            duration_ms=duration_ms, metadata=metadata)
         if matched:
             return matched
     except Exception as exc:
-        logger.debug("Apple Music extension resolve skipped (%s): %s", query, exc)
+        logger.debug("Apple Music extension resolve skipped (%s)", type(exc).__name__)
 
     try:
         from mornye.api_mixins.search import search_metadata_async
@@ -1643,11 +1701,12 @@ async def _resolve_apple_music_url(
         )
         if isinstance(res, dict):
             items = list(res.get("albums" if kind == "album" else "tracks") or [])
-            matched = _pick_apple_music_url(items, title or album, artist, kind)
+            matched = _pick_apple_music_url(items, title or album, artist, kind, album=album, isrc=isrc,
+                                            duration_ms=duration_ms, metadata=metadata)
             if matched:
                 return matched
     except Exception as exc:
-        logger.debug("Apple Music metadata resolve skipped (%s): %s", query, exc)
+        logger.debug("Apple Music metadata resolve skipped (%s)", type(exc).__name__)
 
     return ""
 
@@ -1673,9 +1732,24 @@ def _signed_session_scope(provider: str) -> tuple[str, str] | None:
     return None
 
 
-def suspended_sources(audio_format: str) -> dict[str, Any]:
+def flac_provider_order(preferred=None) -> list[str]:
+    aliases = {"qobuz": "ext:qobuz-web", "apple": "ext:apple-music",
+               "apple-music": "ext:apple-music", "deezer": "ext:deezer",
+               "tidal": "ext:tidal-web"}
+    ordered = []
+    for name in preferred if isinstance(preferred, list) else []:
+        if not isinstance(name, str):
+            continue
+        provider = aliases.get(name.removeprefix("ext:"), name)
+        if provider in FLAC_SERVICES and provider not in ordered:
+            ordered.append(provider)
+    return ordered + [provider for provider in FLAC_SERVICES if provider not in ordered]
+
+
+
+def suspended_sources(audio_format: str, flac_providers=None) -> dict[str, Any]:
     """Read the same local diagnostic used by --signed-sessions."""
-    providers = ATMOS_SERVICES if audio_format == "atmos" else FLAC_SERVICES
+    providers = ATMOS_SERVICES if audio_format == "atmos" else flac_provider_order(flac_providers)
     now = datetime.now(timezone.utc)
     root = Path(os.environ.get("MORNYE_DATA_DIR", "/data/mornye"))
     try:
@@ -1703,6 +1777,8 @@ def suspended_sources(audio_format: str) -> dict[str, Any]:
             # backoff can exist before a particular extension has a session.
             scope = _signed_session_scope(provider)
             if not scope:
+                if audio_format == "flac":
+                    available.append(provider)
                 continue
             namespace, gateway = scope
             if not re.fullmatch(r"[a-zA-Z0-9._-]+", namespace):
@@ -1712,6 +1788,8 @@ def suspended_sources(audio_format: str) -> dict[str, Any]:
                 path = root / "signed_sessions" / f".{namespace}-{digest}.auth-backoff.json"
                 until = float(json.loads(path.read_text())["not_before"])
             except (OSError, ValueError, KeyError, TypeError):
+                if audio_format == "flac":
+                    available.append(provider)
                 continue
         if math.isfinite(until):
             if until > now.timestamp():
@@ -2001,6 +2079,190 @@ def _observe_amazon_atmos(directory: Path, enabled: bool):
             _AMAZON_TRACE_LOCK.release()
 
 
+def _apple_trace_error(reason) -> dict:
+    message = str(reason or "")[:4096]
+    for pattern, category, stage in (
+        (r"SUPPORTER_REQUIRED|supporter.only|supporter.*required", "SUPPORTER_REQUIRED", "authorization"),
+        (r"APPLE_CODEC_UNAVAILABLE|codec.*unavailable", "APPLE_CODEC_UNAVAILABLE", "media_preparation"),
+        (r"quality_unavailable|quality below requested", "quality_unavailable", "media_preparation"),
+        (r"verification_required|verification required|cloudflare", "verification_required", "authentication"),
+        (r"verification paused|backoff", "suspended", "authentication"),
+        (r"invalid.url|url not recognized", "invalid_url", "metadata"),
+        (r"no (valid )?(providers|extensions) found|extension .*not installed",
+         "provider_initialization_failed", "initialization"),
+        (r"no session_handler configured|signed requests? (are )?unavailable",
+         "session_unavailable", "authentication"),
+        (r"checkAvailability returned no track_id|track not available",
+         "catalog_check_failed", "availability"),
+        (r"rate.limit|HTTP\s+429", "rate_limit", "unknown"),
+        (r"provider_unavailable|HTTP\s+503", "provider_unavailable", "unknown"),
+        (r"Bridge timeout for session\.signedFetch", "bridge_timeout", "signed_request"),
+        (r"Turnstile automatico fallito", "authentication_failed", "authentication"),
+        (r"APPLE_STILL_PREPARING|still preparing this song", "still_preparing", "media_preparation"),
+        (r"APPLE_PROVIDER_TIMEOUT|Apple Music download timed out", "provider_timeout", "media_preparation"),
+        (r"download timeout|segment timeout", "transfer_timeout", "transfer"),
+        (r"Timeout \(\d+(?:\.\d+)?s\) calling download", "runtime_timeout", "extension_download"),
+        (r"RESOLUTION_TIMEOUT|ReadTimeout|ConnectTimeout|PoolTimeout|WriteTimeout",
+         "gateway_timeout", "signed_request"),
+        (r"timeout|timed out", "timeout", "unknown"),
+        (r"transfer failed|expired stream", "transfer_failed", "transfer"),
+    ):
+        if re.search(pattern, message, re.I):
+            break
+    else:
+        category, stage = "unknown", "unknown"
+    http = re.search(r"\bHTTP\s+([45]\d{2})\b", message, re.I)
+    return {"category": category, "stage": stage, "http": int(http[1]) if http else None}
+
+
+_TIDAL_TRACE_ENV = "PROXI_TIDAL_ATMOS_TRACE"
+
+
+def _tidal_trace_error(reason) -> dict:
+    result = _apple_trace_error(reason)
+    message = str(reason or "")[:4096]
+    if result["http"] == 502:
+        result["category"] = "bad_gateway"
+    elif result["http"] in (401, 403):
+        result["category"] = "access_denied"
+    elif re.search(r"ATMOS_UNAVAILABLE|did not report EAC3_JOC|returned lower tier", message, re.I):
+        result.update(category="quality_unavailable", stage="media_preparation")
+    elif re.search(r"Atmos manifest (payload|URI)", message, re.I):
+        result.update(category="invalid_manifest", stage="media_preparation")
+    return result
+
+
+@contextlib.contextmanager
+def _observe_apple_atmos(directory, urls, enabled, *, flac_quality=None, tidal=False):
+    flag = _TIDAL_TRACE_ENV if tidal else "PROXI_FLAC_TRACE" if flac_quality else "PROXI_APPLE_ATMOS_TRACE"
+    label = "TIDAL Atmos trace" if tidal else "FLAC trace" if flac_quality else "Apple Atmos trace"
+    tracked_services = (("ext:tidal-web",) if tidal else
+                        ("ext:qobuz-web", "ext:apple-music") if flac_quality else ("ext:apple-music",))
+    if not enabled or os.environ.get(flag) != "1":
+        yield None
+        return
+    if not _AMAZON_TRACE_LOCK.acquire(blocking=False):
+        logger.info("%s stage=observer outcome=busy", label)
+        yield None
+        return
+    target = directory.resolve()
+    provider = logging.getLogger(_AMAZON_TRACE_PROVIDER)
+    factory = logging.getLogger("mornye.application.provider_factory")
+
+    signed = logging.getLogger("mornye.core.signed_session_mobile")
+    levels = {log: (log.level, log.getEffectiveLevel()) for log in (signed, provider, factory)}
+    started = perf_counter()
+    owners = set()
+
+    def emit(stage, **fields):
+        logger.info("%s stage=%s elapsed_s=%.3f %s", label, stage, perf_counter() - started, fields)
+
+    def capture_signed(record):
+        try:
+            ctx = _amazon_trace_frame(_AMAZON_TRACE_PROVIDER, "_session_signed_fetch_handler")
+            if ctx.get("self") not in owners:
+                return record.levelno >= levels[signed][1]
+            path = urlsplit(ctx.get("path", "")).path
+            body = ctx.get("body")
+            tidal_manifest = tidal and isinstance(body, dict) and body.get("endpoint") == "manifests"
+            phase = ("authorization" if path == "/tickets" else
+                     "media_preparation" if path.startswith("/dl/app/status/") else
+                     "enqueue" if path == "/dl/app/download" else
+                     "media_preparation" if tidal_manifest else
+                     "signed_request")
+            msg = record.getMessage()
+            if "Turnstile automatico fallito" in msg:
+                emit("authentication", outcome="failed")
+            elif "verification paused" in msg:
+                emit("authentication", outcome="suspended")
+            elif msg.startswith("[signed_session] verification required:"):
+                emit("authentication", outcome="manual_required")
+            elif "Ticket requested" in msg or "Fetching audio" in msg:
+                emit(phase, outcome="request", session="authenticated")
+            elif "Ticket returned" in msg:
+                emit("authorization", outcome="granted")
+            elif match := re.search(r"(?:responded|NOT returned —) HTTP (\d{3})", msg):
+                emit(phase, outcome="response", http=int(match[1]))
+            elif "audio timeout" in msg:
+                emit(phase, outcome="gateway_timeout")
+        except Exception:
+            pass
+        return record.levelno >= levels[signed][1]
+
+    def capture_initialization(record):
+        try:
+            ctx = _amazon_trace_frame(record.name, "build_providers_for_name")
+            options = ctx.get("options")
+            if (getattr(options, "output_dir", None)
+                    and Path(options.output_dir).resolve() == target):
+                if (record.msg == "Added JS provider (primary): %s" and isinstance(record.args, tuple)
+                        and len(record.args) == 1 and f"ext:{record.args[0]}" in tracked_services):
+                    emit("extension_initialized", provider=record.args[0])
+                elif record.msg.startswith(("JS extension not available", "Failed to resolve providers")):
+                    emit("initialization", outcome="provider_setup_error")
+        except Exception:
+            pass
+        return record.levelno >= levels[factory][1]
+
+    def capture(record):
+        try:
+            args = record.args
+            if isinstance(args, tuple) and args and args[0] in tracked_services:
+                ctx = _amazon_trace_frame(record.name, "_do_download_async")
+                output = ctx.get("output_path")
+                if isinstance(output, Path) and output.resolve().is_relative_to(target):
+                    if "Download starting:" in record.msg and len(args) == 6:
+                        if tidal:
+                            listing = ctx.get("avail", {}).get("quality", {})
+                            marker = listing.get("has_atmos")
+                            emit("availability", outcome="matched",
+                                 effective_id=str(args[4]) if re.fullmatch(r"[0-9]+", str(args[4])) else None,
+                                 requested_quality="DOLBY_ATMOS",
+                                 catalog_stereo_quality=listing.get("max_quality") if listing.get("max_quality") in
+                                 ("DOLBY_ATMOS", "HI_RES_LOSSLESS", "LOSSLESS", "HIGH", "LOW") else None,
+                                 atmos_marker=marker if isinstance(marker, bool) else None)
+                        elif not flac_quality:
+                            logger.info("Apple Atmos trace stage=availability outcome=matched id=%s",
+                                        _extract_numeric_apple_id(args[4]))
+                        owners.add(ctx["self"])
+                        emit("extension_download", provider=args[0])
+                    elif "Download FAILED for" in record.msg:
+                        failure = _tidal_trace_error(args[-1]) if tidal else _apple_trace_error(args[-1])
+                        emit("extension_download", provider=args[0], failure=failure)
+                    elif tidal and isinstance(ctx.get("dl_result"), dict) and ctx["dl_result"].get("success"):
+                        codec = str(ctx["dl_result"].get("audio_codec", "")).lower()
+                        if "Download" in record.msg and re.fullmatch(_TRACE_CODEC, codec):
+                            emit("transfer", outcome="extension_returned_file", codec=codec)
+        except Exception:
+            pass
+        return record.levelno >= levels[provider][1]
+
+    references = _trace_catalog_refs(urls)
+    storefronts = [match[1] for url in urls if
+                   (match := re.match(r"https://music\.apple\.com/([a-z]{2})/", url))]
+    if tidal:
+        emit("request", quality="DOLBY_ATMOS", references=references)
+    elif flac_quality:
+        emit("request", quality=flac_quality)
+    else:
+        logger.info("Apple Atmos trace stage=request quality=DOLBY_ATMOS references=%s storefronts=%s",
+                    references, storefronts)
+    provider.addFilter(capture)
+    factory.addFilter(capture_initialization)
+    signed.addFilter(capture_signed)
+    try:
+        for log, level in ((signed, logging.DEBUG), (provider, logging.INFO), (factory, logging.DEBUG)):
+            log.setLevel(min(level, levels[log][1]))
+        yield True
+    finally:
+        for log, (level, _) in levels.items():
+            log.setLevel(level)
+        signed.removeFilter(capture_signed)
+        factory.removeFilter(capture_initialization)
+        provider.removeFilter(capture)
+        _AMAZON_TRACE_LOCK.release()
+
+
 async def _run_mornye_download_request(
     *,
     urls: list[str],
@@ -2021,56 +2283,77 @@ async def _run_mornye_download_request(
         check_cancelled()
     begin_attempt = getattr(reporter, "begin_mornye_attempt", None)
     if begin_attempt is not None:
-        if quality == "DOLBY_ATMOS":
+        if quality in ("DOLBY_ATMOS", "HI_RES_LOSSLESS", "LOSSLESS"):
             begin_attempt([track["number"] for track in selected_tracks])
         else:
             begin_attempt()
-    client = await _open_mornye(
-        output_dir=str(tmp_path),
-        services=services,
-        quality=quality,
-        allow_fallback=allow_fallback,
-        transcode_to=transcode_to,
-        use_track_numbers=True,
-        use_album_track_numbers=True,
-        filename_format="{title}",
-        dolby_to_ac3=False,
+    apple_atmos = services == ["ext:apple-music"] and quality == "DOLBY_ATMOS"
+    flac = quality in ("HI_RES_LOSSLESS", "LOSSLESS")
+    client_services = (
+        ["apple" if service == "ext:apple-music" else service for service in services]
+        if flac or apple_atmos else services
     )
+    tidal = services == ["ext:tidal-web"] and quality == "DOLBY_ATMOS"
+    label = "TIDAL Atmos trace" if tidal else "FLAC trace" if flac else "Apple Atmos trace"
+    trace_error = _tidal_trace_error if tidal else _apple_trace_error
+    with _observe_apple_atmos(tmp_path, urls, apple_atmos or flac or tidal,
+                             flac_quality=quality if flac else None, tidal=tidal) as trace:
+        try:
+            client = await _open_mornye(
+                output_dir=str(tmp_path),
+                services=client_services,
+                quality=quality,
+                allow_fallback=allow_fallback,
+                transcode_to=transcode_to,
+                use_track_numbers=True,
+                use_album_track_numbers=True,
+                filename_format="{title}",
+                dolby_to_ac3=False,
+            )
+        except Exception as exc:
+            if trace:
+                logger.info("%s stage=client_initialization failure=%s", label, trace_error(exc))
+            raise
+        if trace:
+            logger.info("%s stage=client_initialized services=%s", label, client_services)
 
-    stop_progress = asyncio.Event()
-    progress_task = asyncio.create_task(
-        _relay_mornye_progress(reporter, selected_tracks, stop_progress)
-    )
-    report = None
-    try:
-        async with client:
-            reporter.log(log_label)
-            if services == ["ext:amazon"] and quality == "DOLBY_ATMOS":
-                from mornye import DownloadOptions, MornyeConfig
-                from mornye.application import DownloadService
+        stop_progress = asyncio.Event()
+        progress_task = asyncio.create_task(
+            _relay_mornye_progress(reporter, selected_tracks, stop_progress)
+        )
+        report = None
+        try:
+            async with client:
+                reporter.log(log_label)
+                if services == ["ext:amazon"] and quality == "DOLBY_ATMOS":
+                    from mornye import DownloadOptions, MornyeConfig
+                    from mornye.application import DownloadService
 
-                options = DownloadOptions(
-                    output_dir=str(tmp_path), services=services, quality=quality,
-                    extension_quality={"amazon": "eac3"}, allow_fallback=False,
-                    fallback_services=False, dolby_to_ac3=False, transcode_to=None,
-                    filename_format="{title}", use_track_numbers=True,
-                    use_album_track_numbers=True, create_playlist_subfolders=False,
-                )
-                req = DownloadRequest(sources=urls, config=MornyeConfig.from_legacy_options(options))
-                with _observe_amazon_atmos(tmp_path, len(selected_tracks) == 1) as trace:
-                    report = await DownloadService.from_legacy_options(options).download(req)
+                    options = DownloadOptions(
+                        output_dir=str(tmp_path), services=services, quality=quality,
+                        extension_quality={"amazon": "eac3"}, allow_fallback=False,
+                        fallback_services=False, dolby_to_ac3=False, transcode_to=None,
+                        filename_format="{title}", use_track_numbers=True,
+                        use_album_track_numbers=True, create_playlist_subfolders=False,
+                    )
+                    req = DownloadRequest(sources=urls, config=MornyeConfig.from_legacy_options(options))
+                    with _observe_amazon_atmos(tmp_path, len(selected_tracks) == 1) as trace:
+                        report = await DownloadService.from_legacy_options(options).download(req)
+                        if trace:
+                            with contextlib.suppress(Exception):
+                                with trace.lock:
+                                    for failure in report.failed:
+                                        trace.failure(failure.reason)
+                else:
+                    req = DownloadRequest(sources=urls, config=client.application_config())
+                    report = await client.download_request(req)
                     if trace:
-                        with contextlib.suppress(Exception):
-                            with trace.lock:
-                                for failure in report.failed:
-                                    trace.failure(failure.reason)
-            else:
-                req = DownloadRequest(sources=urls, config=client.application_config())
-                report = await client.download_request(req)
-    finally:
-        stop_progress.set()
-        with contextlib.suppress(Exception):
-            await progress_task
+                        logger.info("%s stage=report transferred=%s failures=%s", label,
+                                    len(report.succeeded), [trace_error(f.reason) for f in report.failed])
+        finally:
+            stop_progress.set()
+            with contextlib.suppress(Exception):
+                await progress_task
 
     if check_cancelled is not None:
         check_cancelled()
@@ -2096,35 +2379,74 @@ async def _run_mornye_download_request(
     return report, downloaded
 
 
+def _trace_catalog_refs(urls):
+    return [
+        _atmos_track_reference(url) or intelligence.reference(url, "album") or "unrecognized"
+        for url in urls
+    ]
+
+
 async def _amazon_atmos_sources(candidate, tracks, original, use_album_source):
-    evidence = candidate.get("atmos_evidence")
-    if not evidence or all(str(url).startswith("https://music.amazon.") for url in original):
-        return original
-    if candidate["kind"] == "album" and not candidate.get("complete_tracklist"):
-        return original
-    cached = candidate.get("_amazon_edition")
-    if cached and time() - cached[0] < 600:
-        edition = cached[1]
-    else:
-        stopped = threading.Event()
-        try:
-            snapshot = suspended_sources("atmos")
-            if snapshot["blocked"] or any(s["provider"] == "ext:amazon" for s in snapshot["sources"]):
+    trace = {} if os.environ.get(_AMAZON_TRACE_ENV) == "1" else None
+    started = perf_counter()
+    selected = original
+    stopped = threading.Event()
+    try:
+        evidence = candidate.get("atmos_evidence")
+        if not evidence or all(str(url).startswith("https://music.amazon.") for url in original):
+            if trace is not None:
+                trace.update(reason="missing_identity" if not evidence else "already_native")
+            return original
+        if candidate["kind"] == "album" and not candidate.get("complete_tracklist"):
+            if trace is not None:
+                trace.update(reason="track_mismatch", detail="source_tracklist_incomplete")
+            return original
+        cached = candidate.get("_amazon_edition")
+        if cached and time() - cached[0] < 600:
+            edition = cached[1]
+            if trace is not None:
+                trace.update(origin="cache", reason="verified" if edition["complete"] else "track_mismatch",
+                             matched=len(edition["tracks"]))
+        else:
+            try:
+                snapshot = suspended_sources("atmos")
+                if snapshot["blocked"] or any(s["provider"] == "ext:amazon" for s in snapshot["sources"]):
+                    if trace is not None:
+                        trace.update(reason="provider_suspended")
+                    return original
+                edition = await asyncio.wait_for(
+                    asyncio.to_thread(amazon_edition.resolve, candidate, stopped, trace), timeout=12,
+                )
+            except Exception as exc:
+                if trace is not None:
+                    # Freeze diagnostics if a timed-out worker is still running.
+                    trace = {**trace, "reason": "timeout" if isinstance(exc, TimeoutError) else "provider_error",
+                             "error_type": type(exc).__name__}
+                logger.debug("Amazon: verifica edizione non riuscita (%s)", type(exc).__name__)
                 return original
-            edition = await asyncio.wait_for(
-                asyncio.to_thread(amazon_edition.resolve, candidate, stopped), timeout=12,
-            )
-        except Exception as exc:
-            logger.debug("Amazon: verifica edizione non riuscita (%s)", type(exc).__name__)
-            return original
-        finally:
-            stopped.set()
-        if not edition:
-            return original
-        candidate["_amazon_edition"] = (time(), edition)
-    if use_album_source:
-        return [edition["album"]]
-    return [edition["tracks"][track["number"]] for track in tracks]
+            finally:
+                stopped.set()
+            if not edition:
+                return original
+            candidate["_amazon_edition"] = (time(), edition)
+        if trace is not None:
+            trace["asin"] = intelligence.reference(edition["album"], "album").rsplit(":", 1)[-1]
+        if use_album_source and edition["complete"]:
+            selected = [edition["album"]]
+        elif not use_album_source and len(original) == len(tracks):
+            selected = [edition["tracks"].get(track["number"], url) for track, url in zip(tracks, original)]
+        return selected
+    except asyncio.CancelledError:
+        if trace is not None:
+            trace = {**trace, "reason": "cancelled"}
+        raise
+    finally:
+        if trace is not None:
+            logger.info("Amazon Atmos trace resolver %s", json.dumps({
+                **trace, "source": _trace_catalog_refs(original),
+                "selected": _trace_catalog_refs(selected), "requested": len(tracks),
+                "elapsed_ms": round((perf_counter() - started) * 1000),
+            }, sort_keys=True))
 
 
 async def download_mornye(
@@ -2135,6 +2457,7 @@ async def download_mornye(
     reporter: Any,
     *,
     individual_only: bool = False,
+    flac_providers: list[str] | None = None,
 ) -> list[str]:
     """Download selected tracks via AsyncMornye.download_request and move to /music/Artists/<Artist>/<Album>/."""
     _ensure_valid_registry_settings()
@@ -2149,8 +2472,8 @@ async def download_mornye(
         transcode_to = None
     else:
         quality = "HI_RES_LOSSLESS"
-        allow_fallback = True
-        transcode_to = "flac"
+        allow_fallback = False
+        transcode_to = None
 
     selected_set = set(selected_numbers)
     selected_tracks = [
@@ -2160,10 +2483,6 @@ async def download_mornye(
         raise RuntimeError("Nessuna traccia selezionata per il download.")
 
     edition = candidate.get("album_edition") if kind == "album" else None
-    edition_tracks = [
-        {**tr, **edition["tracks"][tr["number"]]} for tr in selected_tracks
-    ] if edition else []
-
     for tr in selected_tracks:
         key = str(tr["number"])
         reporter.start(key, f"{tr['number']:02d}. {tr['title']}")
@@ -2179,7 +2498,8 @@ async def download_mornye(
         and bool(album_url)
     )
     if individual_only:
-        individual_sources = atmos_individual_sources(preview["tracks"])
+        individual_sources = (atmos_individual_sources(preview["tracks"]) if fmt == "atmos"
+                              else flac_individual_sources(preview["tracks"]))
         if any(tr["number"] not in individual_sources for tr in selected_tracks):
             raise RuntimeError("Servono riferimenti individuali univoci per i brani mancanti.")
         urls = [individual_sources[tr["number"]] for tr in selected_tracks]
@@ -2190,8 +2510,8 @@ async def download_mornye(
             str(tr.get("external_url") or tr.get("url") or item.get("external_url") or item.get("url") or "").strip()
             for tr in selected_tracks
         ]
-        if fmt == "atmos" and (not all(urls) or len(set(urls)) != len(selected_tracks)):
-            raise RuntimeError("Servono URL distinti per tutte le tracce Atmos selezionate.")
+        if (fmt == "atmos" or individual_only) and (not all(urls) or len(set(urls)) != len(selected_tracks)):
+            raise RuntimeError("Servono URL distinti per tutte le tracce selezionate.")
         urls = [url for url in urls if url]
 
     if not urls:
@@ -2228,8 +2548,6 @@ async def download_mornye(
                     attempt_tracks = selected_tracks
                     sources = list(urls)
                     use_album_source = download_all_album and not validated
-                    if provider == "ext:amazon":
-                        sources = await _amazon_atmos_sources(candidate, attempt_tracks, sources, use_album_source)
                     if validated:
                         attempt_tracks = [
                             tr for tr in selected_tracks
@@ -2238,14 +2556,21 @@ async def download_mornye(
                         if not attempt_tracks:
                             raise ValueError("Nessun riferimento individuale univoco per le tracce mancanti")
                         sources = [track_sources[tr["number"]] for tr in attempt_tracks]
+                    if provider == "ext:amazon":
+                        sources = await _amazon_atmos_sources(candidate, attempt_tracks, sources, use_album_source)
                     if provider == "ext:apple-music":
                         for i, url in enumerate(sources):
-                            if not _is_apple_music_source(url):
+                            entity_kind = "album" if use_album_source else "track"
+                            if not _apple_native_url({"id": _extract_numeric_apple_id(
+                                    _atmos_track_reference(url) if entity_kind == "track" else intelligence.reference(url, "album")),
+                                    "url": url}, entity_kind):
                                 meta = preview if use_album_source else attempt_tracks[i]
                                 resolved = await _resolve_apple_music_url(
                                     meta.get("title", ""), meta.get("artist") or preview.get("artist", ""),
-                                    "album" if use_album_source else "track",
+                                    entity_kind,
                                     album=preview.get("album", ""), isrc=meta.get("isrc", ""),
+                                    duration_ms=meta.get("duration_ms") or 0,
+                                    metadata={key: meta[key] for key in ("explicit", "version") if key in meta},
                                 )
                                 if resolved and (not (validated or individual_only) or _atmos_track_reference(resolved)):
                                     sources[i] = resolved
@@ -2264,7 +2589,14 @@ async def download_mornye(
                     )
                     for tr in matched.values():
                         reporter.status(str(tr["number"]), "Finalizzazione e validazione")
-                    validated.update(await _finalize_atmos_files(edition, matched, provider, reporter))
+                    verified = await _finalize_atmos_files(edition, matched, provider, reporter)
+                    if provider == "ext:apple-music" and os.environ.get("PROXI_APPLE_ATMOS_TRACE") == "1":
+                        logger.info("Apple Atmos trace stage=validation matched=%s joc_validated=%s",
+                                    len(matched), len(verified))
+                    if provider == "ext:tidal-web" and os.environ.get(_TIDAL_TRACE_ENV) == "1":
+                        logger.info("TIDAL Atmos trace stage=validation matched=%s joc_validated=%s",
+                                    len(matched), len(verified))
+                    validated.update(verified)
                     pending.difference_update(validated)
                     if not pending:
                         break
@@ -2302,46 +2634,71 @@ async def download_mornye(
                     note_suspension(paused_providers)
 
         else:
-            report, downloaded = await _run_mornye_download_request(
-                urls=urls,
-                tmp_path=tmp_path,
-                services=FLAC_SERVICES,
-                quality=quality,
-                allow_fallback=allow_fallback,
-                transcode_to=transcode_to,
-                selected_tracks=selected_tracks,
-                reporter=reporter,
-                log_label=f"Avvio download Mornye (FLAC): {preview['title']}",
-            )
-            if not downloaded:
-                failure_reasons = _format_mornye_failures(
-                    report, "Mornye non ha prodotto alcun file audio."
-                )
-                if "verification paused after a failed attempt" in failure_reasons.lower():
-                    paused = suspended_sources("flac")["sources"]
-                    reported = [
-                        p for p in FLAC_SERVICES if any(
-                            str(getattr(failure, "provider", "")).removeprefix("ext:") == p.removeprefix("ext:")
-                            and "verification paused" in str(getattr(failure, "reason", "")).lower()
-                            for failure in report.failed
-                        )
-                    ]
-                    raise VerificationPaused(failure_reasons, [s["provider"] for s in paused] or reported)
+            ordered = flac_provider_order(flac_providers)
+            validated = {}
+            pending = set(selected_set)
+            diagnostics = []
+            all_tracks = [
+                {**tr, **edition["tracks"].get(tr["number"], {})} if edition else tr for tr in preview["tracks"]
+            ]
+            references = flac_individual_sources(preview["tracks"])
+            saw_files = False
+            for tier in ("HI_RES_LOSSLESS", "LOSSLESS"):
+                suspended = {row["provider"] for row in suspended_sources("flac", ordered)["sources"]}
+                services = [provider for provider in ordered if provider not in suspended]
+                if not services:
+                    break
+                wanted = [tr for tr in selected_tracks if tr["number"] in pending]
+                sources = urls
+                if pending != selected_set:
+                    wanted = [tr for tr in wanted if tr["number"] in references]
+                    sources = [references[tr["number"]] for tr in wanted]
+                if not sources:
+                    break
+                attempt = tmp_path / tier
+                attempt.mkdir()
+                try:
+                    report, files = await _run_mornye_download_request(
+                        urls=sources, tmp_path=attempt, services=services, quality=tier,
+                        allow_fallback=False, transcode_to=None, selected_tracks=wanted,
+                        reporter=reporter, log_label=f"Download FLAC {tier}: {preview['title']}",
+                    )
+                except Exception as exc:
+                    check = getattr(reporter, "check_cancelled", None)
+                    if check is not None:
+                        check()
+                    diagnostics.append(str(exc))
+                    continue
+                diagnostics.append(_format_mornye_failures(report, ""))
+                if files:
+                    saw_files = True
+                    recovered = getattr(reporter, "mornye_transfer_recovered", None)
+                    if recovered is not None:
+                        recovered()
+                    for tr in wanted:
+                        reporter.status(str(tr["number"]), "Finalizzazione e validazione")
+                    verified = await _await_flac_finalization(files, attempt, all_tracks, pending, edition, reporter, tier)
+                    validated.update(verified)
+                    pending.difference_update(verified)
+                    for number in verified:
+                        reporter.status(str(number), "Validata")
+                if not pending:
+                    break
+            suspended = {row["provider"] for row in suspended_sources("flac", ordered)["sources"]}
+            paused = [provider for provider in ordered if provider in suspended]
+            if not validated:
+                details = "; ".join(filter(None, diagnostics))
+                if paused and not saw_files:
+                    raise VerificationPaused(details or "Sorgenti FLAC sospese.", paused)
+                reason = "Nessun file FLAC valido associato." if saw_files else details or "Nessun file Lossless disponibile."
                 for tr in selected_tracks:
-                    reporter.finish(str(tr["number"]), False, failure_reasons)
-                raise RuntimeError(failure_reasons)
-
-        completed_numbers = set(validated) if fmt == "atmos" else {tr["number"] for tr in selected_tracks}
-        if fmt == "flac":
-            for tr in selected_tracks:
-                reporter.status(str(tr["number"]), "Finalizzazione e validazione")
-        if fmt == "flac" and edition:
-            if any(not src.resolve().is_relative_to(tmp_path.resolve()) for src in downloaded):
-                raise ValueError("File esterno alla directory del tentativo")
-            matched = match_edition_tracks(downloaded, edition_tracks)
-            completed_numbers = {track["number"] for track in matched.values()}
-            for src in downloaded:
-                _clean_audio_file_lyrics(src, strict=True, album_tags=edition["tags"], track=matched[src])
+                    reporter.finish(str(tr["number"]), False, reason)
+                raise ValueError(reason)
+            note_suspension = getattr(reporter, "note_mornye_suspension", None)
+            if pending and paused and note_suspension is not None:
+                note_suspension(paused)
+            downloaded = [validated[tr["number"]] for tr in selected_tracks if tr["number"] in validated]
+        completed_numbers = set(validated)
 
         artist_dir = _safe_filename(preview.get("artist") or "Unknown Artist", "Unknown Artist")
         album_dir = _safe_filename(
@@ -2365,24 +2722,15 @@ async def download_mornye(
                 raise
             reporter.log(f"Pubblicazione Atmos: {perf_counter() - started:.2f} s")
         else:
-            if begin_commit is not None:
-                begin_commit()
-            for src in downloaded:
-                if not edition:
-                    _clean_audio_file_lyrics(src)
-                clean_name = _safe_filename(src.stem, "Track") + src.suffix.lower()
-                dest_file = _unique_destination(target_dir, clean_name)
-                shutil.move(str(src), str(dest_file))
-                saved_files.append(str(dest_file))
-
-        remaining_lyrics = sorted(tmp_path.rglob("*.lrc")) if fmt == "flac" else []
-        for lrc_path in remaining_lyrics:
-            if not lrc_path.is_file():
-                continue
-            _clean_lrc_file(lrc_path)
-            clean_lrc_name = _safe_filename(lrc_path.stem, "Track") + ".lrc"
-            dest_lrc = _unique_destination(target_dir, clean_lrc_name)
-            shutil.move(str(lrc_path), str(dest_lrc))
+            publication = asyncio.create_task(asyncio.to_thread(
+                _publish_audio_files, downloaded, target_dir, begin_commit,
+                getattr(reporter, "check_cancelled", None), suffix=".flac",
+            ))
+            try:
+                saved_files = await asyncio.shield(publication)
+            except asyncio.CancelledError:
+                await asyncio.gather(publication, return_exceptions=True)
+                raise
 
         for tr in selected_tracks:
             key = str(tr["number"])

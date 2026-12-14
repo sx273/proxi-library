@@ -53,6 +53,13 @@ def test_watcher_clears_readiness_if_window_disappears_during_vnc_start(monkeypa
     monkeypatch.setattr(main, "_access_state", state)
     monkeypatch.setattr(main, "NOVNC_DIR", tmp_path)
     monkeypatch.setattr(main, "_display_vnc_proc", None)
+    monkeypatch.setattr(main, "_mornye_browser_job", {
+        "verification_status": "automatic", "verification_request_id": "request",
+        "_verification_profile": "/tmp/test-profile",
+    })
+    monkeypatch.setattr(main, "_display_vnc_target", None)
+    monkeypatch.setattr(main, "_start_vnc_server", AsyncMock(return_value=MagicMock(returncode=None)))
+    monkeypatch.setattr(main, "_stop_process", AsyncMock())
     monkeypatch.setattr(main.asyncio, "to_thread", AsyncMock(side_effect=["0x12", None]))
     monkeypatch.setattr(main.asyncio, "sleep", AsyncMock(side_effect=[None, asyncio.CancelledError]))
     monkeypatch.setattr(main, "_wait_for_port", AsyncMock(return_value=True))
@@ -74,6 +81,7 @@ def test_automation_failure_and_backoff_are_job_diagnostics(monkeypatch):
         ))
         assert not state["cloudflare_required"]
     assert job["browser_error"] == main._MORNYE_BROWSER_ERROR
+    assert job["verification_status"] == "backoff"
     assert "secret" not in job["browser_error"]
 
 
@@ -201,10 +209,12 @@ def test_manual_verification_alert_requires_window_and_rfb(
     monkeypatch.setattr(main, "_access_state", state)
     monkeypatch.setattr(main, "_mornye_browser_job", job)
     monkeypatch.setattr(main, "NOVNC_DIR", tmp_path)
-    monkeypatch.setattr(main, "_display_vnc_display", ":99")
+    monkeypatch.setattr(main, "_display_vnc_target", None)
     monkeypatch.setenv("DISPLAY", ":99")
     proc = MagicMock(pid=321, returncode=None)
-    monkeypatch.setattr(main, "_display_vnc_proc", proc)
+    monkeypatch.setattr(main, "_display_vnc_proc", None)
+    start = AsyncMock(return_value=proc if rfb_ready else None)
+    monkeypatch.setattr(main, "_start_vnc_server", start)
     stop = AsyncMock()
     monkeypatch.setattr(main, "_stop_process", stop)
     monkeypatch.setattr(main.asyncio, "to_thread", AsyncMock(return_value="0x1" if window_ready else None))
@@ -214,7 +224,13 @@ def test_manual_verification_alert_requires_window_and_rfb(
         "mornye.core.signed_session_mobile", logging.WARNING, "", 0,
         "[signed_session] Verification required: https://example.test/verify?token=private", (), None,
     )
+    main._cloudflare_log_handler.emit(logging.LogRecord(
+        "solver", logging.INFO, "", 0,
+        "[solver] Chromium launch options prepared: profile_dir=/tmp/test-profile hidden=True", (), None,
+    ))
+    automatic_id = job["verification_request_id"]
     main._cloudflare_log_handler.emit(record)
+    assert job["verification_request_id"] == automatic_id
     assert job["manual_verification_requested"] is True
     assert job["verification_request_id"]
     assert "private" not in repr(job)
@@ -222,8 +238,11 @@ def test_manual_verification_alert_requires_window_and_rfb(
     async def after_tick(_seconds):
         assert state["vnc_ready"] is available
         assert state["cloudflare_required"] is available
-        assert ("browser_viewer_reason" in job) is not available
-        assert stop.await_count == (0 if window_ready else 1)
+        if window_ready:
+            start.assert_awaited_once_with(":99", window_id="0x1", view_only=False)
+        else:
+            start.assert_not_awaited()
+        assert main._browser_status()["vnc_ready"] is available
         raise asyncio.CancelledError
 
     ticks = iter((False, True))
@@ -237,3 +256,28 @@ def test_manual_verification_alert_requires_window_and_rfb(
         asyncio.run(main._watch_display_browsers())
     assert not state["vnc_ready"]
     assert not state["cloudflare_required"]
+
+
+def test_automatic_viewer_closes_and_error_clears_after_success(monkeypatch):
+    state = {"running": False, "vnc_ready": True, "cloudflare_required": False}
+    job = {"id": "test", "status": "downloading"}
+    monkeypatch.setattr(main, "_access_state", state)
+    monkeypatch.setattr(main, "_mornye_browser_job", job)
+    monkeypatch.setattr(main, "_display_vnc_proc", MagicMock(returncode=None))
+
+    def event(message):
+        main._cloudflare_log_handler.emit(logging.LogRecord(
+            "mornye.core.signed_session_mobile", logging.INFO, "", 0, message, (), None,
+        ))
+
+    event("[solver] Chromium launch options prepared: profile_dir=/tmp/profile hidden=True")
+    request_id = job["verification_request_id"]
+    monkeypatch.setattr(main, "_display_vnc_target", (":99", "0x12", request_id))
+    assert main._browser_status()["vnc_ready"]
+    assert f"verification={request_id}" in parse_qs(urlsplit(main._browser_status()["remote_browser_url"]).query)["path"][0]
+    event("Turnstile automatico fallito")
+    assert not main._browser_status()["vnc_ready"]
+    event("[signed_session:test] Ticket requested by the extension")
+    assert job["verification_status"] == "complete"
+    assert "browser_error" not in job
+    assert not main._browser_status()["verification_request_id"]

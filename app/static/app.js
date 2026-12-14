@@ -71,6 +71,9 @@ const providerNames = {
   "ext:tidal-web": "TIDAL", "ext:qobuz-web": "Qobuz", "ext:deezer": "Deezer",
 };
 let suspensionTimer = null;
+let suspensionResumeTimer = null;
+let suspensionLastResume = -Infinity;
+let suspensionGeneration = 0;
 let downloadSubmitting = false;
 
 const searchResultMap = new Map();
@@ -275,6 +278,7 @@ function applyAccessState(status) {
       browser_snapshot: lastAccessStatus.browser_snapshot,
       vnc_ready: lastAccessStatus.vnc_ready,
       cloudflare_required: lastAccessStatus.cloudflare_required,
+      verification_status: lastAccessStatus.verification_status,
       verification_request_id: lastAccessStatus.verification_request_id,
       verification_job_id: lastAccessStatus.verification_job_id,
       remote_browser_url: lastAccessStatus.remote_browser_url,
@@ -295,7 +299,10 @@ function applyAccessState(status) {
   const cloudflareRequired = Boolean(status.cloudflare_required && status.vnc_ready);
   const remoteUrl =
     status.remote_browser_url || "/vnc/vnc.html?autoconnect=true&resize=scale&path=vnc/websockify";
-  syncRemoteBrowserLinks(cloudflareRequired ? remoteUrl : "");
+  const verificationBrowserReady = Boolean(status.vnc_ready && (
+    cloudflareRequired || (status.verification_request_id && status.verification_status === "automatic")
+  ));
+  syncRemoteBrowserLinks(verificationBrowserReady ? remoteUrl : "");
 
   const cloudflareModal = document.querySelector("#cloudflare-modal");
   const cloudflareModalLink = document.querySelector("#cloudflareModalLink");
@@ -304,7 +311,7 @@ function applyAccessState(status) {
     cloudflareModalDismissed = false;
     previousVerificationRequest = verificationRequest;
   }
-  if (cloudflareRequired && cloudflareModalLink) {
+  if (verificationBrowserReady && cloudflareModalLink) {
     cloudflareModalLink.setAttribute("href", remoteUrl);
   }
   if (cloudflareModal) {
@@ -313,7 +320,14 @@ function applyAccessState(status) {
     if (cancelDownload) cancelDownload.hidden = !verificationJob;
     if (verificationJob) cloudflareModal.dataset.job = verificationJob;
     else delete cloudflareModal.dataset.job;
-    const visible = cloudflareRequired && !cloudflareModalDismissed;
+    const heading = cloudflareModal.querySelector("#cloudflareModalTitle");
+    const description = cloudflareModal.querySelector(".cloudflare-modal-text");
+    if (heading) heading.textContent = cloudflareRequired
+      ? "Verifica Cloudflare richiesta" : "Verifica Cloudflare in corso";
+    if (description) description.textContent = cloudflareRequired
+      ? "Apri il browser remoto e completa il controllo Cloudflare."
+      : "Il browser remoto è pronto. Se Cloudflare mostra un controllo, puoi completarlo personalmente.";
+    const visible = verificationBrowserReady && !cloudflareModalDismissed;
     if (visible && !cloudflareModal.open) {
       cloudflareModal.hidden = false;
       cloudflareModal.showModal?.();
@@ -323,7 +337,7 @@ function applyAccessState(status) {
     }
   }
 
-  if (cloudflareRequired) {
+  if (verificationBrowserReady) {
     indicator.classList.remove("ready", "error");
     indicator.classList.add("pending");
     label.textContent = "Verifica Cloudflare";
@@ -331,9 +345,11 @@ function applyAccessState(status) {
     topbarRemoteLink.hidden = false;
 
     banner.hidden = false;
-    if (bannerTitle) bannerTitle.textContent = "Verifica Cloudflare richiesta";
-    bannerText.textContent =
-      "Per poter continuare è necessaria la verifica Cloudflare tramite il browser remoto.";
+    if (bannerTitle) bannerTitle.textContent = cloudflareRequired
+      ? "Verifica Cloudflare richiesta" : "Verifica Cloudflare in corso";
+    bannerText.textContent = cloudflareRequired
+      ? "Completa la verifica Cloudflare nel browser remoto per continuare."
+      : "Puoi aprire il browser remoto e intervenire se Cloudflare mostra un controllo.";
     bannerPrepareBtn.hidden = isMornye;
     bannerPrepareBtn.disabled = Boolean(status.running);
     bannerPrepareBtn.textContent = status.running ? "Attendi..." : "Prepara sessione";
@@ -2023,43 +2039,57 @@ function openConfirmation(row) {
 }
 
 function withLocalDeadlines(state) {
-  const now = Date.now();
   return {
     ...state,
-    sources: state.sources.map((entry) => ({
-      ...entry,
-      deadline: entry.until ? now + Math.max(0, entry.until - state.server_time) * 1000 : null,
-    })),
+    checked: performance.now(),
+    wallChecked: Date.now(),
   };
+}
+
+function suspensionRemaining(state, until) {
+  return Math.max(0, (until - state.server_time) * 1000 - (performance.now() - state.checked));
 }
 
 function pauseText(state) {
   if (!state?.sources.length) return "Tempo residuo non disponibile.";
-  return state.sources.map(({ provider, deadline }) => {
+  return state.sources.map(({ provider, until }) => {
     const name = providerNames[provider] || provider;
-    return deadline ? `${name} · ${formatSeconds(Math.ceil(Math.max(0, deadline - Date.now()) / 1000))}`
-      : `${name} · sospensione temporanea`;
+    if (!until) return `${name} · sospensione temporanea`;
+    const remaining = suspensionRemaining(state, until);
+    return `${name} · ${remaining ? formatSeconds(Math.ceil(remaining / 1000)) : "Verifica disponibilità…"}`;
   }).join(" · ");
+}
+
+async function refreshSuspension(entries, key, path) {
+  const previous = entries.get(key);
+  if (previous?.pending) return;
+  const controller = new AbortController();
+  const entry = { ...previous, pending: controller };
+  const generation = suspensionGeneration;
+  const started = performance.now();
+  const wallStarted = Date.now();
+  entries.set(key, entry);
+  try {
+    const state = await request(path, { signal: controller.signal, cache: "no-store" });
+    if (entries.get(key) === entry && generation === suspensionGeneration
+        && performance.now() - started < 10000
+        && Math.abs(Date.now() - wallStarted - (performance.now() - started)) < 2000) {
+      entries.set(key, withLocalDeadlines(state));
+    }
+  } catch {
+    // A later poll or the next foreground event will refresh the last confirmed state.
+  } finally {
+    if (entries.get(key) === entry) {
+      entries.set(key, { ...previous, pending: null, nextCheck: performance.now() + 30000 });
+    }
+  }
 }
 
 async function refreshMenuSuspension(format) {
   if (!confirmDialog.open || currentSettings.service !== "proxi-mornye") return;
-  const previous = menuSuspensions.get(format);
-  if (previous?.pending) return;
-  const entry = { ...previous, pending: true };
-  menuSuspensions.set(format, entry);
-  try {
-    const state = withLocalDeadlines(await request(`/api/download/suspensions?format=${format}`));
-    if (menuSuspensions.get(format) === entry) {
-      menuSuspensions.set(format, { ...state, checked: Date.now() });
-      renderMenuSuspensions();
-      scheduleSuspensionTick();
-    }
-  } catch {
-    if (menuSuspensions.get(format) === entry) {
-      menuSuspensions.set(format, { ...previous, pending: false, checked: Date.now() });
-    }
-  }
+  await refreshSuspension(menuSuspensions, format, `/api/download/suspensions?format=${format}`);
+  renderMenuSuspensions();
+  scheduleSuspensionTick();
 }
 
 function renderMenuSuspensions() {
@@ -2088,51 +2118,88 @@ function renderMenuSuspensions() {
   }
 }
 
+function updateSuspensionDisplay() {
+  renderMenuSuspensions();
+  for (const [id, state] of pausedJobs) {
+    const row = document.querySelector(`[data-job="${id}"]`);
+    const counter = row?.querySelector("[data-job-pause]");
+    if (counter) counter.textContent = state.can_retry ? "Puoi riprovare il download." : pauseText(state);
+    const retry = row?.querySelector('[data-job-action="retry"]');
+    if (retry) retry.disabled = !state.can_retry || activeJobs.size > 0 || jobActions.has(id);
+  }
+}
+
 function scheduleSuspensionTick() {
-  if (suspensionTimer !== null) return;
+  if (suspensionTimer !== null || document.hidden) return;
   const menuHasPauses = [...menuSuspensions.values()].some((state) => state.sources?.length);
   if (!pausedJobs.size && !(confirmDialog.open && menuHasPauses)) return;
   suspensionTimer = setTimeout(() => {
     suspensionTimer = null;
-    const now = Date.now();
-    const due = (state) => {
-      const deadlines = state.sources?.map((entry) => entry.deadline).filter(Boolean) || [];
-      return deadlines.some((deadline) => deadline > state.checked && deadline <= now)
-        || (!deadlines.some((deadline) => deadline > now) && now - state.checked >= 30000);
-    };
+    if (document.hidden) return;
+    const now = performance.now();
+    const due = (state) => now >= (state.nextCheck || 0) && !state.pending && (
+      Math.abs(Date.now() - state.wallChecked - (now - state.checked)) > 2000
+      || state.sources?.some((entry) => entry.until > state.server_time && !suspensionRemaining(state, entry.until))
+      || now - state.checked >= 30000
+    );
     if (confirmDialog.open) {
       for (const [format, state] of menuSuspensions) {
-        if (!state.pending && state.sources?.length && due(state) && now - state.checked > 1500) {
-          refreshMenuSuspension(format);
-        }
+        if (state.sources?.length && due(state)) refreshMenuSuspension(format);
       }
-      renderMenuSuspensions();
     }
     for (const [id, state] of pausedJobs) {
-      const row = document.querySelector(`[data-job="${id}"]`);
-      const counter = row?.querySelector("[data-job-pause]");
-      if (counter) counter.textContent = state.can_retry ? "Puoi riprovare il download." : pauseText(state);
-      const retry = row?.querySelector('[data-job-action="retry"]');
-      if (retry) retry.disabled = !state.can_retry || activeJobs.size > 0 || jobActions.has(id);
-      if (!state.pending && !state.can_retry && !jobActions.has(id) && due(state) && now - state.checked > 1500) {
-        refreshPausedJob(id, state);
-      }
+      if (!jobActions.has(id) && due(state)) refreshPausedJob(id);
     }
+    updateSuspensionDisplay();
     scheduleSuspensionTick();
   }, 1000);
 }
 
-async function refreshPausedJob(id, state) {
-  state.pending = true;
-  try {
-    const updated = withLocalDeadlines(await request(`/api/jobs/${id}/pause`));
-    if (pausedJobs.get(id) === state) Object.assign(state, updated);
-  } catch {
-    // Keep the last confirmed state and allow a later local refresh.
-  } finally {
-    state.pending = false;
-    state.checked = Date.now();
+async function refreshPausedJob(id) {
+  if (!pausedJobs.has(id)) return;
+  await refreshSuspension(pausedJobs, id, `/api/jobs/${id}/pause`);
+  updateSuspensionDisplay();
+}
+
+function resyncSuspensions() {
+  if (document.hidden) {
+    suspensionGeneration += 1;
+    suspensionLastResume = -Infinity;
+    clearTimeout(suspensionTimer);
+    clearTimeout(suspensionResumeTimer);
+    suspensionTimer = suspensionResumeTimer = null;
+    for (const entries of [pausedJobs, menuSuspensions]) {
+      for (const state of entries.values()) state.pending?.abort();
+    }
+    return;
   }
+  if (suspensionResumeTimer !== null || performance.now() - suspensionLastResume < 300) return;
+  suspensionResumeTimer = setTimeout(() => {
+    suspensionResumeTimer = null;
+    if (document.hidden) return;
+    suspensionLastResume = performance.now();
+    suspensionGeneration += 1;
+    for (const entries of [pausedJobs, menuSuspensions]) {
+      for (const [key, state] of entries) {
+        state.pending?.abort();
+        entries.set(key, { ...state, pending: null, can_retry: false });
+      }
+    }
+    for (const id of pausedJobs.keys()) {
+      if (!jobActions.has(id)) refreshPausedJob(id);
+    }
+    if (confirmDialog.open) {
+      refreshMenuSuspension("flac");
+      if (confirmDialog.dataset.dolbyAtmos === "true") refreshMenuSuspension("atmos");
+    }
+    updateSuspensionDisplay();
+    scheduleSuspensionTick();
+  }, 80);
+}
+
+document.addEventListener("visibilitychange", resyncSuspensions);
+for (const event of ["pageshow", "focus", "online"]) {
+  window.addEventListener(event, resyncSuspensions);
 }
 
 function openFormatPickerOverlay(format) {
@@ -2214,6 +2281,7 @@ function applyJobBrowserStatus(job) {
       ...lastAccessStatus,
       browser_snapshot: job.browser_snapshot,
       cloudflare_required: Boolean(job.cloudflare_required),
+      verification_status: job.verification_browser_status,
       verification_request_id: job.verification_request_id,
       verification_job_id: job.verification_job_id,
       vnc_ready: Boolean(job.vnc_ready),
@@ -2225,7 +2293,7 @@ function applyJobBrowserStatus(job) {
 function updateJob(job) {
   applyJobBrowserStatus(job);
   if (job.status === "paused") {
-    pausedJobs.set(job.id, { ...withLocalDeadlines(job.pause), checked: Date.now() });
+    pausedJobs.set(job.id, withLocalDeadlines(job.pause));
     scheduleSuspensionTick();
   } else {
     pausedJobs.delete(job.id);
@@ -2251,13 +2319,22 @@ const jobPolls = new Map();
 async function pollJob(jobId) {
   if (!activeJobs.has(jobId)) return;
   const revision = jobRevisions.get(jobId);
+  const suspensionRevision = suspensionGeneration;
   const poll = {};
   jobPolls.set(jobId, poll);
   const isCurrent = () => jobPolls.get(jobId) === poll && activeJobs.has(jobId)
     && revision === jobRevisions.get(jobId);
   try {
     const job = await request(`/api/jobs/${jobId}`);
-    if (isCurrent() && !jobActions.has(jobId)) updateJob(job);
+    if (isCurrent() && !jobActions.has(jobId)) {
+      if (job.status === "paused" && suspensionRevision !== suspensionGeneration) {
+        job.pause = { ...job.pause, can_retry: false };
+        updateJob(job);
+        if (!document.hidden) refreshPausedJob(job.id);
+      } else {
+        updateJob(job);
+      }
+    }
   } catch (error) {
     if (isCurrent()) {
       showToast(error.message);
@@ -2305,7 +2382,7 @@ async function actOnJob(button) {
     }
   } catch (error) {
     showToast(error.message);
-    if (action === "retry" && pausedJobs.has(id)) refreshPausedJob(id, pausedJobs.get(id));
+    if (action === "retry" && pausedJobs.has(id)) refreshPausedJob(id);
   } finally {
     jobActions.delete(id);
     button.disabled = button.hasAttribute("data-partial-retry") && activeJobs.size > 0;
@@ -2432,7 +2509,8 @@ function renderActiveJob(row, job) {
 
 function jobVerificationMessage(job) {
   return {
-    automatic: "Verifica automatica in corso",
+    automatic: job.vnc_ready && job.verification_job_id === job.id
+      ? "Verifica in corso · Browser virtuale pronto" : "Verifica in corso…",
     manual: job.cloudflare_required && job.vnc_ready
       ? "Verifica manuale richiesta · Browser virtuale pronto" : "Verifica manuale richiesta · browser in attesa",
     complete: "Verifica completata",

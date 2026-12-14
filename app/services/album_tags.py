@@ -81,11 +81,12 @@ def match_edition_tracks(
         except mutagen.MutagenError:
             audio = None
         tags = audio.tags if audio is not None and audio.tags is not None else {}
-        title = _text(tags.get("©nam") or tags.get("title"))
-        isrc = _key(_text(tags.get("----:com.apple.iTunes:ISRC") or tags.get("isrc")))
+        mp4 = isinstance(audio, MP4)
+        title = _text((tags.get("©nam") if mp4 else None) or tags.get("title"))
+        artist = _track_key(_text((tags.get("©ART") if mp4 else None) or tags.get("artist")))
+        isrc = _key(_text((tags.get("----:com.apple.iTunes:ISRC") if mp4 else None) or tags.get("isrc")))
         candidates = [t for t in tracks if isrc and _key(t.get("isrc") or "") == isrc]
         if strict_identity and len(candidates) != 1:
-            artist = _track_key(_text(tags.get("©ART") or tags.get("artist")))
             same_isrc = bool(candidates)
             candidates = [
                 t for t in (candidates or tracks)
@@ -106,7 +107,6 @@ def match_edition_tracks(
                     if len(candidates) == 1:
                         break
         if len(candidates) > 1:
-            artist = _track_key(_text(tags.get("©ART") or tags.get("artist")))
             if artist:
                 candidates = [t for t in candidates if _track_key(t["artist"]) == artist]
         if len(candidates) != 1 or candidates[0]["number"] in used:
@@ -143,7 +143,7 @@ def apply_album_tags(audio, fields: dict, track: dict) -> bool:
                 _FIELDS[field][0] if field.startswith("MUSICBRAINZ") or field in
                 ("RELEASETYPE", "RELEASECOUNTRY", "RELEASESTATUS") else field
             ))
-        for key in list(tags):
+        for key in list(tags.keys()):
             if key == target or (not mp4 and key.casefold() == target.casefold()):
                 continue
             if (not mp4 or key.startswith("----:")) and _key(key.rsplit(":", 1)[-1]) in aliases:

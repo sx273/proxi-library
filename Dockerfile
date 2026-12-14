@@ -1,4 +1,6 @@
-FROM python:3.12-slim-bookworm
+FROM node:22-bookworm-slim AS local-node
+
+FROM python:3.12-slim-bookworm AS production
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -11,7 +13,12 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt ./requirements.txt
-RUN pip install --no-cache-dir -r requirements.txt
+ARG MORNYE_VERSION=""
+RUN if [ -n "$MORNYE_VERSION" ]; then \
+      pip install --no-cache-dir -r requirements.txt "mornye==$MORNYE_VERSION"; \
+    else \
+      pip install --no-cache-dir -r requirements.txt; \
+    fi
 
 RUN apt-get update \
  && python -m playwright install-deps chromium \
@@ -30,3 +37,8 @@ ENV LUCIDADL_HOME=/data/lucidadl \
 EXPOSE 6067
 
 CMD ["./entrypoint.sh"]
+
+FROM production AS local
+COPY --from=local-node /usr/local/bin/node /usr/local/bin/node
+
+FROM production AS default

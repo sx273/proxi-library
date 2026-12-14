@@ -1,0 +1,60 @@
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const vm = require("node:vm");
+const test = require("node:test");
+
+test("suspensions resync once on return and ignore stale replies and local clock changes", async () => {
+  let monotonic = 100;
+  let wall = 100000;
+  let nextTimer = 0;
+  const timers = new Map();
+  const handlers = {};
+  const requests = [];
+  const pausedJobs = new Map();
+  const document = { hidden: false, addEventListener(name, cb) { handlers[name] = cb; }, querySelector() { return null; } };
+  const ctx = vm.createContext({
+    AbortController, document, window: { addEventListener(name, cb) { handlers[name] = cb; } },
+    performance: { now: () => monotonic }, Date: { now: () => wall },
+    setTimeout(cb, delay) { timers.set(++nextTimer, { cb, delay }); return nextTimer; },
+    clearTimeout(id) { timers.delete(id); },
+    pausedJobs, menuSuspensions: new Map(), activeJobs: new Set(), jobActions: new Map(),
+    confirmDialog: { open: false }, providerNames: {}, formatSeconds: String,
+    suspensionTimer: null, suspensionResumeTimer: null, suspensionLastResume: -Infinity,
+    suspensionGeneration: 0,
+    request(url, options) { return new Promise(resolve => requests.push({ url, options, resolve })); },
+  });
+  const source = fs.readFileSync("app/static/app.js", "utf8");
+  vm.runInContext(source.slice(source.indexOf("function withLocalDeadlines("), source.indexOf("function openFormatPickerOverlay(")), ctx);
+  const pause = { sources: [{ provider: "qobuz", until: 400 }], server_time: 100, can_retry: false };
+  pausedJobs.set("job", ctx.withLocalDeadlines(pause));
+  monotonic += 180000;
+  wall += 3600000;
+  assert.equal(ctx.suspensionRemaining(pausedJobs.get("job"), 400), 120000);
+
+  const obsolete = ctx.refreshPausedJob("job");
+  document.hidden = true;
+  handlers.visibilitychange();
+  assert.equal(requests[0].options.signal.aborted, true);
+  wall += 8 * 60000; // performance.now may stall during sleep.
+  document.hidden = false;
+  for (const event of ["visibilitychange", "pageshow", "focus", "online"]) handlers[event]();
+  const foreground = [...timers.entries()].filter(([, timer]) => timer.delay === 80);
+  assert.equal(foreground.length, 1);
+  timers.delete(foreground[0][0]);
+  foreground[0][1].cb();
+  assert.equal(requests.length, 2);
+  assert.equal(pausedJobs.get("job").can_retry, false);
+  requests[1].resolve({ ...pause, server_time: 580, sources: [{ provider: "qobuz", until: 640 }] });
+  await new Promise(setImmediate);
+  requests[0].resolve({ server_time: 400, sources: [], can_retry: true });
+  await obsolete;
+  assert.equal(pausedJobs.get("job").can_retry, false);
+  assert.equal(ctx.suspensionRemaining(pausedJobs.get("job"), 640), 60000);
+
+  monotonic += 60000;
+  assert.match(ctx.pauseText(pausedJobs.get("job")), /Verifica disponibilità/);
+  const renewed = ctx.refreshPausedJob("job");
+  requests[2].resolve({ server_time: 641, sources: [], can_retry: true });
+  await renewed;
+  assert.equal(pausedJobs.get("job").can_retry, true);
+});

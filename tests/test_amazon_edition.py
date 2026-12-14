@@ -1,6 +1,8 @@
 """Synthetic catalogue responses. No provider or media traffic."""
 
 import asyncio
+import json
+import logging
 import sys
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -61,7 +63,9 @@ def test_bad_boy_ignores_unverified_compilation_hint(amazon):
     track = candidate["preview"]["tracks"][0]
     track.update(title="Bad Boy (feat. Shiva, Capo Plaza)", artist="Finesse, Shiva, Capo Plaza, AVA",
                  isrc="ITM382400152")
-    amazon.get_album.return_value["tracks"][0]["isrc"] = track["isrc"]
+    amazon.get_album.return_value["tracks"][0].update(
+        isrc=track["isrc"], artists="Finesse feat. Shiva, Capo Plaza & Ava",
+    )
     candidate["atmos_evidence"]["observations"] = [
         {"provider": "amazon", "kind": "track", "method": "checkAvailability", "result": {"track_id": "B0HC4F69R5"}}
     ]
@@ -138,6 +142,37 @@ def test_only_amazon_attempt_receives_native_url(amazon, monkeypatch, tmp_path):
     ]
 
 
+def test_edition_trace_reports_rejection_verification_and_cache(amazon, monkeypatch, caplog):
+    monkeypatch.setenv("PROXI_AMAZON_ATMOS_TRACE", "1")
+    candidate = fixture(amazon, "CERTE COSE (Jam)", "Lazza", "LOCURA (JAM)", 7)
+    original = candidate["item"]["album_url"] + "?token=private#fragment"
+    tracks = candidate["preview"]["tracks"]
+    native = amazon.get_album.return_value["tracks"][1]
+    with caplog.at_level(logging.INFO, logger=ms.logger.name):
+        asin = native["id"]
+        native["id"] = "B000000008"
+        assert asyncio.run(ms._amazon_atmos_sources(candidate, tracks, [original], True)) == [original]
+        native["id"] = asin
+        candidate.pop("_amazon_edition")
+        expected = [amazon.get_album.return_value["album_url"]]
+        assert asyncio.run(ms._amazon_atmos_sources(candidate, tracks, [original], True)) == expected
+        assert asyncio.run(ms._amazon_atmos_sources(candidate, tracks, [original], True)) == expected
+
+    marker = "Amazon Atmos trace resolver "
+    events = [json.loads(record.message.removeprefix(marker)) for record in caplog.records
+              if record.message.startswith(marker)]
+    rejected, verified, cached = events
+    assert rejected["reason"] == "invalid_reference"
+    assert rejected["asin"] == "B0FBKPVRR8"
+    assert (rejected["compared"], rejected["matched"]) == (7, 6)
+    assert rejected["source"] == rejected["selected"] == ["spotify:album:1xcWRxlgPGOEhzSeDUB0pS"]
+    assert verified["reason"] == "verified"
+    assert verified["matched"] == 7
+    assert verified["selected"] == ["amazon:album:B0FBKPVRR8"]
+    assert cached["origin"] == "cache"
+    assert "private" not in caplog.text
+
+
 @pytest.mark.parametrize("reason", ["ambiguous", "isrc", "version", "duration", "explicit", "url",
                                    "edition", "barcode", "timeout", "suspended", "incomplete"])
 def test_uncertain_identity_keeps_original(amazon, monkeypatch, reason):
@@ -173,3 +208,91 @@ def test_uncertain_identity_keeps_original(amazon, monkeypatch, reason):
         amazon.custom_search.assert_not_called()
     if reason in {"suspended", "ambiguous"}:
         amazon.get_album.assert_not_called()
+
+
+def test_amazon_normalizes_feature_without_losing_jam_qualifier():
+    from app.services.amazon_edition import _matches_track
+
+    source = {"title": "MEZZE VERITÀ feat. Kid Yugi (Jam)", "artist": "Lazza, Kid Yugi",
+              "track_number": 6, "duration_ms": 226424}
+    native = {"name": "MEZZE VERITÀ (Jam)", "artists": "Lazza & Kid Yugi",
+              "track_number": 6, "duration_ms": 226000, "explicit": True}
+    assert _matches_track(source, native, True)
+    assert not _matches_track(source, native, False)
+    for name in ("MEZZE VERITÀ", "MEZZE VERITÀ (Live)", "MEZZE VERITÀ (Remix)",
+                 "MEZZE VERITÀ (Jam + Opera)"):
+        assert not _matches_track(source, {**native, "name": name}, True)
+    assert not _matches_track(source, {**native, "artists": "Lazza & Other"}, True)
+    assert not _matches_track(source, {**native, "version": "alternate take"}, True)
+
+
+def test_amazon_preserves_explicit_provenance():
+    from app.services.amazon_edition import _matches_track
+
+    raw = SimpleNamespace(is_explicit=False, model_fields_set={"is_explicit"})
+    source = {"title": "Bad Boy (feat. Shiva, Capo Plaza)", "artist": "Finesse, Shiva, Capo Plaza, AVA",
+              "isrc": "ITM382400152"}
+    native = {"name": source["title"], "artists": "Finesse feat. Shiva, Capo Plaza & Ava",
+              "isrc": source["isrc"], "explicit": True}
+    assert "explicit" not in ms._catalog_evidence(raw, "track")
+    assert _matches_track({**source, **ms._catalog_evidence(raw, "track")}, native, False)
+    assert not _matches_track({**source, **ms._catalog_evidence({"explicit": False}, "track")}, native, False)
+    assert not _matches_track({**source, "title": source["title"] + " (Clean)"}, native, False)
+
+
+def test_single_track_recovers_missing_isrc_once(amazon):
+    candidate = fixture(amazon)
+    row = amazon.get_album.return_value["tracks"][0]
+    amazon.get_track.return_value = row.copy()
+    row["isrc"] = ""
+    assert resolve(candidate) == [row["external_urls"]]
+    assert resolve(candidate) == [row["external_urls"]]
+    amazon.get_track.assert_called_once_with(row["id"])
+
+
+@pytest.mark.parametrize("conflict", ["album_id", "id", "isrc", "explicit"])
+def test_track_detail_rejects_conflicting_identity(amazon, conflict):
+    candidate = fixture(amazon)
+    row = amazon.get_album.return_value["tracks"][0]
+    detail = row.copy()
+    detail[conflict] = True if conflict == "explicit" else "conflict"
+    candidate["atmos_evidence"]["resolved"]["explicit"] = False
+    amazon.get_track.return_value = detail
+    row["isrc"] = ""
+    assert resolve(candidate) == ["original"]
+
+
+def test_partial_edition_preserves_verified_tracks_and_source_order(amazon):
+    candidate = fixture(amazon, "CERTE COSE (Jam)", "Lazza", "LOCURA (JAM)", 7)
+    rows = amazon.get_album.return_value["tracks"]
+    rows[2]["name"] += " (Live)"
+    assert resolve(candidate, full=True) == ["original"]
+    tracks = candidate["preview"]["tracks"]
+    actual = asyncio.run(ms._amazon_atmos_sources(
+        candidate, [tracks[3], tracks[2], tracks[0]], ["four", "three", "one"], False,
+    ))
+    assert actual == [rows[3]["external_urls"], "three", rows[0]["external_urls"]]
+    amazon.get_track.assert_not_called()
+
+
+def test_album_without_isrc_requires_complete_context(amazon):
+    candidate = fixture(amazon, "CERTE COSE (Jam)", "Lazza", "LOCURA (JAM)", 7)
+    album = amazon.get_album.return_value
+    album["release_date"] = candidate["album_edition"]["tags"]["DATE"] = "2025-06-04"
+    for row in album["tracks"]:
+        row["isrc"] = ""
+    assert resolve(candidate, full=True) == [album["album_url"]]
+    candidate.pop("_amazon_edition")
+    album["tracks"][2]["name"] += " (Live)"
+    assert resolve(candidate, full=True) == ["original"]
+    amazon.get_track.assert_not_called()
+
+
+def test_search_model_default_does_not_reenter_amazon_as_explicit_false(amazon):
+    candidate = fixture(amazon)
+    model = SimpleNamespace(is_explicit=False, model_dump=lambda: {"is_explicit": False})
+    normalized = ms._normalize_item(model, "track")
+    assert normalized["raw"]["is_explicit"] is False
+    candidate["atmos_evidence"]["search"] = normalized["atmos_search_evidence"]
+    amazon.get_album.return_value["tracks"][0]["explicit"] = True
+    assert resolve(candidate) == ["https://music.amazon.it/tracks/B0D968D6LQ"]

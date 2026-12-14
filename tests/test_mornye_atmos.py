@@ -11,6 +11,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
+from mutagen.mp4 import MP4
 
 from app.services import mornye_service as ms
 
@@ -135,7 +136,7 @@ def _stub_postprocess_and_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -
 
     monkeypatch.setattr(ms.asyncio, "to_thread", inline)
     monkeypatch.setattr(ms.logger, "propagate", True)
-    monkeypatch.setattr(ms, "_clean_audio_file_lyrics", lambda _p: None)
+    monkeypatch.setattr(ms, "_clean_audio_file_lyrics", lambda _p, **_: None)
     monkeypatch.setattr(ms, "_finalize_atmos_track", lambda p: p)
     async def resolve(*args, **kwargs):
         return ""
@@ -205,7 +206,7 @@ def test_atmos_tidal_fallback_success(monkeypatch: pytest.MonkeyPatch, tmp_path:
     assert len(saved) == 1
     assert len(calls) == 3
     assert calls[0]["services"] == ["ext:amazon"]
-    assert calls[1]["services"] == ["ext:apple-music"]
+    assert calls[1]["services"] == ["apple"]
     assert calls[2]["services"] == ["ext:tidal-web"]
     assert calls[1]["quality"] == "DOLBY_ATMOS"
     assert calls[1]["allow_fallback"] is False
@@ -293,6 +294,8 @@ def test_atmos_both_providers_fail(monkeypatch: pytest.MonkeyPatch, tmp_path: Pa
 def test_flac_download_success(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     calls: list[dict] = []
     _install_fake_mornye(monkeypatch, calls, [{"create_file": "01 Atmos Track.flac"}])
+    # This test checks Mornye options. Real decoding is covered by test_flac_recovery.
+    monkeypatch.setattr(ms, "_finalize_flac_results", lambda files, *_: {1: files[0]})
     reporter = _DummyReporter()
 
     saved = asyncio.run(
@@ -300,10 +303,10 @@ def test_flac_download_success(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) 
     )
 
     assert len(saved) == 1
-    assert calls[0]["services"] == ms.FLAC_SERVICES
+    assert calls[0]["services"] == ["ext:qobuz-web", "apple", "ext:deezer", "ext:tidal-web"]
     assert calls[0]["quality"] == "HI_RES_LOSSLESS"
-    assert calls[0]["allow_fallback"] is True
-    assert calls[0]["transcode_to"] == "flac"
+    assert calls[0]["allow_fallback"] is False
+    assert calls[0]["transcode_to"] is None
 
 
 def test_install_extensions_sync_updates_stale_and_skips_current(
@@ -351,7 +354,7 @@ def test_album_validates_each_success_and_only_retries_missing(monkeypatch, tmp_
 
     def fake_audio(path):
         track = tracks[int(path.stem[0]) - 1]
-        return SimpleNamespace(tags={
+        return MagicMock(spec=MP4, tags={
             "©nam": [track["title"]], "©ART": [track["artist"]],
             "----:com.apple.iTunes:ISRC": [track["isrc"].encode()],
         })
@@ -413,7 +416,7 @@ def test_atmos_publication_after_fallbacks(monkeypatch, tmp_path, outcome, count
          "url": f"https://music.apple.com/it/song/brano-{n}/{100 + n}"}
         for n in range(1, 17)
     ]
-    monkeypatch.setattr("app.services.album_tags.mutagen.File", lambda p: SimpleNamespace(
+    monkeypatch.setattr("app.services.album_tags.mutagen.File", lambda p: MagicMock(spec=MP4,
         tags={"©nam": [f"Brano {int(p.stem)}"], "©ART": ["Test Artist"]},
     ))
     calls = []
@@ -481,7 +484,7 @@ def test_atmos_rejects_ambiguous_and_conflicting_identity(monkeypatch, tmp_path)
     def fake_audio(path):
         track = tracks[1 if path == files[2] else 0]
         isrc = "ITABC2499999" if track["number"] == 2 else track["isrc"]
-        return SimpleNamespace(tags={
+        return MagicMock(spec=MP4, tags={
             "©nam": [track["title"]], "©ART": [track["artist"]],
             "----:com.apple.iTunes:ISRC": [isrc.encode()],
         })
@@ -505,7 +508,7 @@ def test_invalid_amazon_audio_never_published(monkeypatch, tmp_path):
     monkeypatch.setattr(ms, "_finalize_atmos_track", validate)
     reporter = _DummyReporter()
     saved = asyncio.run(ms.download_mornye(_sample_candidate(), [1], tmp_path, "atmos", reporter))
-    assert [call["services"] for call in calls] == [["ext:amazon"], ["ext:apple-music"]]
+    assert [call["services"] for call in calls] == [["ext:amazon"], ["apple"]]
     assert [Path(file).name for file in saved] == ["verified.m4a"]
     assert any("AC-4 rilevato" in line for line in reporter.logs)
     assert not list(tmp_path.rglob("rejected.*"))

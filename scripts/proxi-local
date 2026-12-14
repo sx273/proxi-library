@@ -1,0 +1,29 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/.."
+
+compose() {
+    docker --host unix:///var/run/docker.sock compose -f compose.yaml -f compose.local.yaml "$@"
+}
+
+case "${1:-}" in
+    build) compose build ;;
+    up)
+        mkdir -p app-data/local music/local
+        compose up -d --no-build --pull never
+        ;;
+    down) compose down ;;
+    logs) shift; compose logs --tail=100 "$@" ;;
+    config) compose config ;;
+    test)
+        address="http://127.0.0.1:${LOCAL_PROXI_PORT:-16067}"
+        curl --fail --silent --show-error --retry 30 --retry-connrefused --retry-max-time 120 \
+            --max-time 5 "$address/api/settings" >/dev/null
+        curl --fail --silent --show-error "$address/" | awk '/<script[^>]*\/static\/app\.js/ {found=1} END {exit !found}'
+        curl --fail --silent --show-error "$address/static/app.js" >/dev/null
+        compose exec -T proxi-library-ui python -c \
+            'from importlib.metadata import version; from mornye.extensions import ExtensionManager; print("Mornye", version("mornye")); [print(e.name, e.version) for e in ExtensionManager(auto_install_downloads=False).list_installed()]'
+        printf 'Backend, HTML, and JavaScript reachable at %s\n' "$address"
+        ;;
+    *) printf 'Usage: %s {build|up|down|logs [-f]|config|test}\n' "$0" >&2; exit 2 ;;
+esac

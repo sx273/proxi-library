@@ -12,7 +12,7 @@ test("manual verification opens once, ignores stale replies and closes when fini
     document: {
       querySelector(selector) {
         if (!elements.has(selector)) elements.set(selector, {
-          hidden: true, classList: { add() {}, remove() {} }, setAttribute(key, value) { this[key] = value; },
+          hidden: true, dataset: {}, querySelector: (key) => context.document.querySelector(key), classList: { add() {}, remove() {} }, setAttribute(key, value) { this[key] = value; },
         });
         return elements.get(selector);
       },
@@ -28,15 +28,16 @@ test("manual verification opens once, ignores stale replies and closes when fini
     clearCloudflarePoll() {},
   });
   vm.runInContext(script.slice(start, end), context);
-  const update = (browser_snapshot, cloudflare_required, vnc_ready, verification_request_id = "request") =>
-    context.applyAccessState({ browser_snapshot, cloudflare_required, vnc_ready, verification_request_id });
+  const update = (browser_snapshot, cloudflare_required, vnc_ready, verification_request_id = "request", verification_status = "manual") =>
+    context.applyAccessState({ browser_snapshot, cloudflare_required, vnc_ready, verification_request_id, verification_status });
   const panel = () => elements.get("#cloudflare-modal");
 
   update(1, true, false);
   assert.equal(panel().hidden, true);
-  update(2, true, true);
+  update(2, false, true, "request", "automatic");
   assert.equal(panel().hidden, false);
   assert.match(elements.get("#cloudflareModalLink").href, /vnc\/websockify/);
+  assert.equal(elements.get("#cloudflareModalTitle").textContent, "Verifica Cloudflare in corso");
   context.cloudflareModalDismissed = true;
   panel().hidden = true;
   update(3, false, false);

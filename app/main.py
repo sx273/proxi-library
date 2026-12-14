@@ -184,7 +184,7 @@ _access_state: dict[str, Any] = {
 }
 _display_watcher_task: asyncio.Task[None] | None = None
 _display_vnc_proc: asyncio.subprocess.Process | None = None
-_display_vnc_display: str | None = None
+_display_vnc_target: tuple[str, str, str] | None = None
 _vnc_test_task: asyncio.Task[None] | None = None
 _vnc_test_token: str | None = None
 _vnc_test_ready = False
@@ -245,6 +245,7 @@ class SettingsRequest(BaseModel):
 
     service: str
     music_folder: str = Field(max_length=400)
+    flac_providers: list[str] | None = None
 
 
 class DownloadRequest(BaseModel):
@@ -279,7 +280,7 @@ def _ensure_storage() -> None:
             )
 
 
-def _read_settings() -> dict[str, str]:
+def _read_settings() -> dict[str, Any]:
     """Load settings, falling back to Amazon Music and the library root."""
     _ensure_storage()
     try:
@@ -292,7 +293,8 @@ def _read_settings() -> dict[str, str]:
     if service not in ALLOWED_SERVICES:
         service = "amazon"
     music_folder = str(value.get("music_folder", "")).strip()
-    return {"service": service, "music_folder": music_folder}
+    return {"service": service, "music_folder": music_folder,
+            "flac_providers": mornye_service.flac_provider_order(value.get("flac_providers"))}
 
 
 def _music_directory(music_folder: str) -> Path:
@@ -307,7 +309,7 @@ def _music_directory(music_folder: str) -> Path:
     return destination
 
 
-def _write_settings(settings: dict[str, str]) -> None:
+def _write_settings(settings: dict[str, Any]) -> None:
     """Atomically persist validated dashboard settings."""
     SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
     temporary = SETTINGS_FILE.with_suffix(".tmp")
@@ -1056,8 +1058,10 @@ class JobReporter:
         self.job["logs"].append(str(message))
 
     def begin_mornye_attempt(self, track_numbers: list[int] | None = None) -> None:
+        self.job.pop("_verification_closed", None)
         self.job.pop("manual_verification_requested", None)
         self.job.pop("verification_request_id", None)
+        self.job.pop("_verification_profile", None)
         self.job.pop("verification_status", None)
         self.job.pop("browser_error", None)
         self.job.pop("verification_backoff", None)
@@ -1072,6 +1076,12 @@ class JobReporter:
                     track.update(status="In attesa", phase="queued", progress=None)
         if _mornye_browser_job is self.job and not _access_state["running"]:
             _access_state["cloudflare_required"] = False
+
+    def mornye_transfer_recovered(self) -> None:
+        self.job["_verification_closed"] = True
+        for field in ("manual_verification_requested", "verification_request_id", "_verification_profile",
+                      "verification_status", "browser_error", "verification_backoff", "browser_viewer_reason"):
+            self.job.pop(field, None)
 
     def mornye_verification_paused(self, namespace: str) -> bool:
         return self.job.get("verification_backoff") == namespace.lower()
@@ -1156,7 +1166,7 @@ async def dashboard() -> FileResponse:
 
 
 @app.get("/api/settings")
-async def get_settings() -> dict[str, str]:
+async def get_settings() -> dict[str, Any]:
     """Return current provider and destination settings."""
     settings = _read_settings()
     destination = _music_directory(settings["music_folder"])
@@ -1168,7 +1178,7 @@ async def get_settings() -> dict[str, str]:
 
 
 @app.put("/api/settings")
-async def update_settings(body: SettingsRequest) -> dict[str, str]:
+async def update_settings(body: SettingsRequest) -> dict[str, Any]:
     """Validate and save a provider plus a destination under /music."""
     if body.service not in ALLOWED_SERVICES:
         raise HTTPException(status_code=422, detail="Sorgente non supportata da lucidadl.")
@@ -1184,7 +1194,9 @@ async def update_settings(body: SettingsRequest) -> dict[str, str]:
         probe.unlink()
     except OSError as exc:
         raise HTTPException(status_code=422, detail=f"Cartella non scrivibile: {exc}") from exc
-    settings = {"service": body.service, "music_folder": folder}
+    order = body.flac_providers if body.flac_providers is not None else _read_settings().get("flac_providers")
+    settings = {"service": body.service, "music_folder": folder,
+                "flac_providers": mornye_service.flac_provider_order(order)}
     _write_settings(settings)
     _store_cache.clear()
     _artist_releases_cache.clear()
@@ -1295,12 +1307,10 @@ class _CloudflareLogHandler(logging.Handler):
         except Exception:
             return
         job = _mornye_browser_job
-        if job is not None and job.get("status") != "cancelling":
+        if job is not None and job.get("status") != "cancelling" and not job.get("_verification_closed"):
             if "error in cloudflare bypass" in msg or "turnstile automatico fallito" in msg:
-                if job.get("browser_error") != _MORNYE_BROWSER_ERROR:
-                    job.setdefault("logs", []).append(_MORNYE_BROWSER_ERROR)
                 job["browser_error"] = _MORNYE_BROWSER_ERROR
-                if not job.get("manual_verification_requested"):
+                if job.get("verification_status") != "backoff":
                     job["verification_status"] = "failed"
             elif "verification paused" in msg:
                 job.pop("manual_verification_requested", None)
@@ -1313,18 +1323,21 @@ class _CloudflareLogHandler(logging.Handler):
                 and msg.startswith("[signed_session] verification required: https://")
             ):
                 job.pop("verification_backoff", None)
-                if not job.get("manual_verification_requested"):
+                if not job.get("verification_request_id"):
                     job["verification_request_id"] = uuid.uuid4().hex
                 job["manual_verification_requested"] = True
                 job["verification_status"] = "manual"
             elif msg.startswith("[solver] chromium launch options prepared") and not job.get("manual_verification_requested"):
                 job["verification_status"] = "automatic"
+                job["verification_request_id"] = uuid.uuid4().hex
+                profile = re.search(r" profile_dir=(.+?) hidden=", record.getMessage())
+                job["_verification_profile"] = profile[1] if profile else None
                 job.pop("browser_error", None)
             elif (
                 record.name == "mornye.core.signed_session_mobile"
                 and msg.startswith("[signed_session:")
                 and any(marker in msg for marker in ("] ticket requested by the extension", "] fetching audio"))
-                and job.get("verification_status") in ("manual", "automatic")
+                and job.get("verification_status") in ("manual", "automatic", "failed")
             ):
                 job["verification_status"] = "complete"
                 job.pop("manual_verification_requested", None)
@@ -1344,7 +1357,7 @@ def _install_cloudflare_log_handler() -> None:
 
 
 async def _start_vnc_server(
-    display: str | None = None, *, port: int = VNC_PORT, window_id: str | None = None
+    display: str | None = None, *, port: int = VNC_PORT, window_id: str | None = None, view_only: bool = True
 ) -> asyncio.subprocess.Process | None:
     """Start an on-demand local-only x11vnc server attached to Xvfb."""
     resolved_display = (display or os.environ.get("DISPLAY", ":99")).strip() or ":99"
@@ -1364,7 +1377,8 @@ async def _start_vnc_server(
         "-noxdamage",
         "-xkb",
         "-quiet",
-        *(("-id", window_id, "-viewonly", "-nosel", "-localhost") if window_id else ()),
+        *(("-id", window_id, "-nosel", "-localhost") if window_id else ()),
+        *(("-viewonly",) if window_id and view_only else ()),
         stdout=asyncio.subprocess.DEVNULL,
     )
     ready = False
@@ -1411,7 +1425,24 @@ def _x11_window_info(display: str, *args: str) -> str:
         return ""
 
 
-def _visible_chromium_window(display: str, test_title: str | None = None) -> str | None:
+def _window_uses_profile(display: str, window_id: str, profile: str) -> bool:
+    try:
+        prop = subprocess.check_output(
+            ["xprop", "-display", display, "-id", window_id, "_NET_WM_PID"],
+            text=True, stderr=subprocess.DEVNULL, timeout=1,
+        )
+        pid = re.fullmatch(r"_NET_WM_PID\(CARDINAL\) = ([1-9]\d*)\s*", prop)
+        if pid:
+            args = Path(f"/proc/{pid[1]}/cmdline").read_bytes().split(b"\0")
+            return os.fsencode(f"--user-data-dir={profile}") in args
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return False
+
+
+def _visible_chromium_window(
+    display: str, test_title: str | None = None, profile: str | None = None,
+) -> str | None:
     root = _x11_window_info(display, "-root", "-tree", "-stats")
     screen = _x11_geometry(root)
     if test_title is None and screen is None:
@@ -1438,7 +1469,8 @@ def _visible_chromium_window(display: str, test_title: str | None = None) -> str
         _, _, screen_width, screen_height = screen
         x, y, width, height = geometry
         if x < screen_width and y < screen_height and x + width > 0 and y + height > 0:
-            return window_id
+            if profile is None or _window_uses_profile(display, window_id, profile):
+                return window_id
     return None
 
 
@@ -1454,82 +1486,59 @@ def _x11_geometry(info: str) -> tuple[int, int, int, int] | None:
     return x, y, width, height
 
 
+def _active_verification(job) -> str | None:
+    if (job is not None and job is _mornye_browser_job and not _access_state["running"]
+            and job.get("status") not in {"cancelling", "cancelled", "complete", "partial", "paused", "error"}
+            and job.get("verification_status") in {"automatic", "manual"}):
+        return job.get("verification_request_id")
+    return None
+
+
 async def _watch_display_browsers() -> None:
-    """Monitor virtual DISPLAY for Chromium windows (e.g. Cloudflare) and expose VNC."""
-    global _display_vnc_proc, _display_vnc_display
-    while True:
-        try:
+    """Expose only the Chromium window belonging to the current verification."""
+    global _display_vnc_proc, _display_vnc_target
+    try:
+        while True:
             await asyncio.sleep(1.0)
             if _access_state["running"]:
                 continue
-            job = _mornye_browser_job
-            display = os.environ.get("DISPLAY", ":99").strip() or ":99"
-            has_novnc = False
-            browser_open = await asyncio.to_thread(_visible_chromium_window, display)
-            if _access_state["running"]:
-                continue
-            if browser_open:
-                if (
-                    _display_vnc_proc is not None
-                    and _display_vnc_proc.returncode is None
-                    and _display_vnc_display != display
-                ):
-                    _access_state.update(vnc_ready=False, cloudflare_required=False)
-                    logger.info("x11vnc service display changed [pid=%s]", _display_vnc_proc.pid)
-                    await _stop_process(_display_vnc_proc)
-                    _display_vnc_proc = None
-                    _display_vnc_display = None
-                if _display_vnc_proc is None or _display_vnc_proc.returncode is not None:
-                    port_open = await _wait_for_port(VNC_HOST, VNC_PORT, timeout=0.2)
-                    if not port_open:
-                        _display_vnc_proc = await _start_vnc_server(display)
-                        if _display_vnc_proc is not None:
-                            _display_vnc_display = display
-                has_novnc = NOVNC_DIR.is_dir() and await _wait_for_port(
-                    VNC_HOST, VNC_PORT, timeout=0.2
-                )
-                browser_open = await asyncio.to_thread(_visible_chromium_window, display)
+            try:
+                job = _mornye_browser_job
+                request_id = _active_verification(job)
+                profile = job.get("_verification_profile") if request_id else None
+                display = os.environ.get("DISPLAY", ":99").strip() or ":99"
+                window = await asyncio.to_thread(_visible_chromium_window, display, None, profile) if profile else None
+                target = (display, window, request_id) if window else None
                 if _access_state["running"]:
                     continue
-            if job is not _mornye_browser_job:
-                continue
-            manual = bool(job and job.get("status") != "cancelling" and job.get("manual_verification_requested"))
-            if browser_open and has_novnc:
-                _access_state.update(
-                    cloudflare_required=manual, vnc_ready=True, remote_browser_url=REMOTE_BROWSER_URL,
-                )
-                if job:
-                    job.pop("browser_viewer_reason", None)
-                continue
+                if target != _display_vnc_target or not request_id:
+                    _access_state.update(vnc_ready=False, cloudflare_required=False)
+                    if _display_vnc_proc is not None:
+                        await _stop_process(_display_vnc_proc)
+                    _display_vnc_proc = _display_vnc_target = None
+                if target and NOVNC_DIR.is_dir() and _active_verification(job) == request_id:
+                    if _display_vnc_proc is None or _display_vnc_proc.returncode is not None:
+                        _display_vnc_proc = await _start_vnc_server(display, window_id=window, view_only=False)
+                        if _display_vnc_proc is not None:
+                            _display_vnc_target = target
+                    if _display_vnc_proc is not None and _display_vnc_proc.returncode is None:
+                        ready = await asyncio.to_thread(_visible_chromium_window, display, None, profile) == window
+                        if _active_verification(job) == request_id and ready:
+                            _access_state.update(vnc_ready=True, cloudflare_required=job["verification_status"] == "manual")
+                            job.pop("browser_viewer_reason", None)
+                            continue
+                if not _access_state["running"]:
+                    _access_state.update(vnc_ready=False, cloudflare_required=False)
+            except Exception:
+                if not _access_state["running"]:
+                    _access_state.update(vnc_ready=False, cloudflare_required=False)
+                logger.debug("DISPLAY watcher tick failed", exc_info=True)
+    finally:
+        if not _access_state["running"]:
             _access_state.update(vnc_ready=False, cloudflare_required=False)
-            if job and (manual or job.get("browser_error") == _MORNYE_BROWSER_ERROR):
-                reason = (
-                    "Nessuna finestra Chromium utilizzabile sul display."
-                    if not browser_open else "Server VNC non pronto."
-                )
-                if job.get("browser_viewer_reason") != reason:
-                    job["browser_viewer_reason"] = reason
-                    logger.info("%s [display=%s]", reason, display)
-            if browser_open:
-                continue
-            if _display_vnc_proc is not None:
-                logger.info(
-                    "Stopping x11vnc: no visible Chromium window [pid=%s display=%s]",
-                    _display_vnc_proc.pid, display,
-                )
-                await _stop_process(_display_vnc_proc)
-                _display_vnc_proc = None
-                _display_vnc_display = None
-        except asyncio.CancelledError:
-            if not _access_state["running"]:
-                _access_state.update(vnc_ready=False, cloudflare_required=False)
-            if _display_vnc_proc is not None:
-                await _stop_process(_display_vnc_proc)
-                _display_vnc_proc = None
-                _display_vnc_display = None
-            raise
-        except Exception as exc:
-            logger.debug("DISPLAY watcher tick failed: %s", exc)
+        if _display_vnc_proc is not None:
+            await _stop_process(_display_vnc_proc)
+        _display_vnc_proc = _display_vnc_target = None
 
 
 def _ensure_display_watcher() -> None:
@@ -1590,23 +1599,29 @@ async def _run_access_prepare() -> None:
 def _browser_status() -> dict[str, Any]:
     job = _mornye_browser_job
     mornye_verification = job is not None and not _access_state["running"]
-    request_id = (
-        job.get("verification_request_id")
-        if mornye_verification and job.get("status") != "cancelling"
-        and job.get("manual_verification_requested") else None
-    )
+    request_id = _active_verification(job)
+    ready = bool(_access_state["vnc_ready"] and (
+        _access_state["running"] or (
+            request_id and _display_vnc_target and _display_vnc_target[2] == request_id
+            and _display_vnc_proc and _display_vnc_proc.returncode is None
+        )
+    ))
+    remote_url = _access_state.get("remote_browser_url", REMOTE_BROWSER_URL)
+    if request_id:
+        remote_url = "/vnc/vnc.html?" + urlencode({
+            "autoconnect": "true", "resize": "scale",
+            "path": f"vnc/websockify?verification={request_id}",
+        })
     return {
-        "vnc_ready": _access_state["vnc_ready"] and not (
-            mornye_verification and job.get("status") == "cancelling"
-        ),
-        "cloudflare_required": bool(
-            _access_state["cloudflare_required"] and (not mornye_verification or request_id)
-        ),
+        "vnc_ready": ready,
+        "cloudflare_required": ready and _access_state["cloudflare_required"],
+        "verification_status": job.get("verification_status") if mornye_verification else None,
         "verification_request_id": request_id,
         "verification_job_id": job.get("id") if request_id else None,
         "browser_snapshot": time.monotonic_ns() // 1000,
-        "remote_browser_url": _access_state.get("remote_browser_url", REMOTE_BROWSER_URL),
+        "remote_browser_url": remote_url,
     }
+
 
 
 async def _build_session_status() -> dict[str, Any]:
@@ -1792,11 +1807,16 @@ async def vnc_websockify(websocket: WebSocket) -> None:
             await websocket.close(code=1008)
             return
         port = VNC_TEST_PORT
-    elif not _access_state["running"]:
-        display = os.environ.get("DISPLAY", ":99").strip() or ":99"
-        window = _browser_status()["vnc_ready"] and await asyncio.to_thread(_visible_chromium_window, display)
-        if not window or not _browser_status()["vnc_ready"]:
-            logger.info("Remote browser connection rejected: Chromium window no longer available")
+    elif not _access_state["running"] or websocket.query_params.get("verification") is not None:
+        job = _mornye_browser_job
+        status = _browser_status()
+        request_id = websocket.query_params.get("verification")
+        if not request_id or request_id != status["verification_request_id"] or not status["vnc_ready"]:
+            await websocket.close(code=1013)
+            return
+        target = _display_vnc_target
+        window = await asyncio.to_thread(_visible_chromium_window, target[0], None, job["_verification_profile"])
+        if window != target[1] or target != _display_vnc_target or not _browser_status()["vnc_ready"]:
             await websocket.close(code=1013)
             return
     offered = [
@@ -2922,7 +2942,7 @@ async def _run_download(job_id: str) -> None:
     except Exception as exc:
         if control.cancelled.is_set():
             _mark_cancelled(job)
-        elif job.get("format") == "atmos" and job["files"]:
+        elif job["files"] and (job.get("format") == "atmos" or job.get("service") == "proxi-mornye"):
             job.update(status="partial", error=None)
             job["logs"].append(str(exc))
         else:
@@ -2950,8 +2970,8 @@ async def _run_download_serial(job, candidate, control: DownloadControl) -> None
 
     if service == "proxi-mornye":
         _mornye_browser_job = job
-        is_atmos = job.get("format") == "atmos"
         try:
+            preferences = {"flac_providers": settings["flac_providers"]} if settings.get("flac_providers") and job.get("format") == "flac" else {}
             new_files = await mornye_service.download_mornye(
                 candidate=candidate,
                 selected_numbers=selected_numbers,
@@ -2959,14 +2979,12 @@ async def _run_download_serial(job, candidate, control: DownloadControl) -> None
                 audio_format=job.get("format", "flac"),
                 reporter=JobReporter(job, control),
                 individual_only=control.retry_track_numbers is not None,
+                **preferences,
             )
-            files = new_files
-            status = "complete"
-            if is_atmos:
-                files = list(dict.fromkeys([*job["files"], *new_files]))
-                status = "partial" if _atmos_job_summary(job)["missing"] else "complete"
-                candidate["_published_destination"] = destination
-                job.update(status=status, files=files, error=None)
+            files = list(dict.fromkeys([*job["files"], *new_files]))
+            status = "partial" if _atmos_job_summary(job)["missing"] else "complete"
+            candidate["_published_destination"] = destination
+            job.update(status=status, files=files, error=None)
             preview = candidate["preview"]
             _invalidate_library_cache(new_files)
             _save_download(
@@ -2977,7 +2995,7 @@ async def _run_download_serial(job, candidate, control: DownloadControl) -> None
                 service=service,
                 files=files,
                 artwork_url=preview.get("artwork_url") or candidate["item"].get("artwork_url", ""),
-                download_id=job["id"] if is_atmos else None,
+                download_id=job["id"],
             )
             for field in ("verification_status", "browser_error", "browser_viewer_reason"):
                 job.pop(field, None)
@@ -2986,7 +3004,7 @@ async def _run_download_serial(job, candidate, control: DownloadControl) -> None
             control.check()
             snapshot = mornye_service.suspended_sources(job["format"])
             providers = exc.providers or [entry["provider"] for entry in snapshot["sources"]]
-            if is_atmos and job["files"]:
+            if job["files"]:
                 job.update(status="partial", error=None, suspended_providers=providers)
                 job["logs"].append(str(exc))
                 return
@@ -2997,7 +3015,7 @@ async def _run_download_serial(job, candidate, control: DownloadControl) -> None
         except Exception as exc:
             control.check()
             diagnostic = str(exc)
-            if is_atmos and job["files"]:
+            if job["files"]:
                 job.update(status="partial" if _atmos_job_summary(job)["missing"] else "complete", error=None)
                 if job.get("verification_status") in ("failed", "backoff"):
                     snapshot = mornye_service.suspended_sources(job["format"])
@@ -3148,6 +3166,7 @@ async def confirm_download(
         "id": job_id,
         "candidate_id": candidate_id,
         "kind": candidate["kind"],
+        "service": candidate["service"],
         "title": candidate["preview"]["title"],
         "artist": candidate["preview"]["artist"],
         "album": candidate["preview"]["album"],
@@ -3190,7 +3209,10 @@ def _atmos_job_summary(job):
 
 
 def _job_status_payload(job):
-    payload = {**job, **_browser_status()}
+    payload = {key: value for key, value in job.items() if not key.startswith("_")}
+    browser = _browser_status()
+    browser["verification_browser_status"] = browser.pop("verification_status", None)
+    payload.update(browser)
     control = _job_controls.get(job["id"])
     payload["publishing"] = bool(control and control.committing and job["status"] == "downloading")
     payload["can_cancel"] = bool(
@@ -3198,7 +3220,7 @@ def _job_status_payload(job):
     )
     if job["status"] == "paused":
         payload["pause"] = {**job["pause"], "server_time": time.time()}
-    if job.get("format") == "atmos":
+    if job.get("format") == "atmos" or job.get("service") == "proxi-mornye":
         payload["summary"] = _atmos_job_summary(job)
     return payload
 
@@ -3249,7 +3271,7 @@ async def _retry_partial_download(job):
     """Recheck the original edition while holding the job queue lock."""
     job_id = job["id"]
     candidate = _job_candidates.get(job_id)
-    if not candidate or job.get("format") != "atmos":
+    if not candidate or candidate["service"] != "proxi-mornye":
         raise HTTPException(409, "Edizione originale non più disponibile.")
     if any(other["status"] in _ACTIVE_DOWNLOADS for other in _jobs.values()):
         raise HTTPException(409, "È già attivo un download.")
@@ -3261,20 +3283,23 @@ async def _retry_partial_download(job):
     ]
     ownership = await asyncio.to_thread(_track_ownership, missing)
     owned = {track["number"] for track in ownership if track["ownership"]["status"] == "present"}
-    sources = mornye_service.atmos_individual_sources(tracks)
+    audio_format = job.get("format", "flac")
+    sources = (mornye_service.atmos_individual_sources(tracks) if audio_format == "atmos"
+               else mornye_service.flac_individual_sources(tracks))
     pending = [track["number"] for track in missing if track["number"] not in owned]
     requested = [number for number in pending if number in sources]
     if pending and not requested:
         raise HTTPException(409, "Nessun riferimento individuale univoco per i brani mancanti.")
-    if requested and mornye_service.suspended_sources("atmos")["blocked"]:
-        raise HTTPException(409, "Tutte le sorgenti Dolby Atmos sono temporaneamente sospese.")
+    if requested and mornye_service.suspended_sources(audio_format)["blocked"]:
+        raise HTTPException(409, "Tutte le sorgenti per questo formato sono temporaneamente sospese.")
 
     for track in missing:
         number = track["number"]
         phase = "owned" if number in owned else "queued" if number in requested else "error"
         status = {"owned": "Già presente in libreria", "queued": "In attesa", "error": "File non pubblicato"}
         job["tracks"][str(number)].update(phase=phase, status=status[phase], progress=None)
-    for field in ("suspended_providers", "verification_status", "browser_error", "browser_viewer_reason"):
+    for field in ("suspended_providers", "verification_status", "browser_error", "browser_viewer_reason",
+                  "verification_backoff", "manual_verification_requested", "verification_request_id", "_verification_profile"):
         job.pop(field, None)
     if requested:
         control = DownloadControl()

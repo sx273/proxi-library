@@ -1,0 +1,20 @@
+name: proxi-library-local
+services:
+  proxi-library-ui:
+    image: proxi-library-local:newengine-ui
+    container_name: proxi-library-local
+    restart: "no"
+    environment:
+      MORNYE_EXT_ALLOW_ANY_WRITE: "0"
+      PROXI_AMAZON_ATMOS_TRACE: "1"
+      PROXI_APPLE_ATMOS_TRACE: "1"
+      TS_DEBUG_VISIBLE: "1"
+    build:
+      target: local
+      args:
+        MORNYE_VERSION: "${LOCAL_MORNYE_VERSION:-2.3.6}"
+    ports: !override
+      - "127.0.0.1:${LOCAL_PROXI_PORT:-16067}:6067"
+    volumes: !override
+      - ./music/local:/music
+      - ./app-data/local:/data

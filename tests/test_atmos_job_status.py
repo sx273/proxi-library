@@ -90,9 +90,11 @@ def test_atmos_terminal_status_follows_publication(monkeypatch, tmp_path, outcom
         assert payload["suspended_providers"] == ["ext:amazon"]
 
 
+@pytest.mark.parametrize("audio_format", ["atmos", "flac"])
 @pytest.mark.parametrize("retry_outcome", ["published", "owned", "suspended", "cancelled"])
-def test_partial_retry_keeps_progress_edition_and_history(monkeypatch, tmp_path, retry_outcome):
+def test_partial_retry_keeps_progress_edition_and_history(monkeypatch, tmp_path, retry_outcome, audio_format):
     job = _job()
+    job.update(format=audio_format, service="proxi-mornye")
     candidate = {
         "service": "proxi-mornye", "kind": "album", "item": {},
         "preview": {"title": "Album", "artist": "Artista", "album": "Album",
@@ -178,3 +180,20 @@ def test_partial_retry_keeps_progress_edition_and_history(monkeypatch, tmp_path,
     with sqlite3.connect(db_path) as db:
         rows = db.execute("SELECT id, files FROM downloads").fetchall()
     assert [(key, json.loads(files)) for key, files in rows] == [(job["id"], expected)]
+
+
+def test_flac_recovery_clears_failed_verification_and_ignores_late_logs(monkeypatch):
+    import logging
+
+    job = _job()
+    job.update(format="flac", service="proxi-mornye")
+    monkeypatch.setattr(main, "_mornye_browser_job", job)
+    handler = main._CloudflareLogHandler()
+    record = logging.LogRecord("mornye.core.signed_session_mobile", logging.WARNING,
+                               "", 0, "Turnstile automatico fallito", (), None)
+    handler.emit(record)
+    assert job["verification_status"] == "failed"
+    main.JobReporter(job).mornye_transfer_recovered()
+    handler.emit(record)
+    assert "verification_status" not in job
+    assert "browser_error" not in job
