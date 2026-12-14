@@ -1439,12 +1439,17 @@ def _check_flac_single_identity(path, track, stream):
             raise ValueError("Durata incompatibile con la traccia richiesta")
 
 
-def _finalize_flac_results(downloaded, root, tracks, selected_numbers, edition, reporter, tier, direct_path=None):
+def _finalize_flac_results(downloaded, root, tracks, selected_numbers, edition, reporter, tier, direct_path=None, unassociated=None):
     """Match and validate each FLAC independently before any library write."""
     from mutagen.flac import FLAC
 
     matched = {}
     ambiguous = set()
+    def preserve(path, reason):
+        if unassociated is not None:
+            unassociated.append(path)
+        reporter.log(f"Associazione FLAC incerta ({path.name}): {reason}. Metadati del file conservati.")
+
     for path in downloaded:
         try:
             if not path.resolve().is_relative_to(root.resolve()):
@@ -1455,20 +1460,13 @@ def _finalize_flac_results(downloaded, root, tracks, selected_numbers, edition, 
             ))["streams"]
             if len(probe) != 1 or probe[0]["codec_name"] not in ("flac", "alac"):
                 raise ValueError("Sorgente senza un flusso FLAC o ALAC")
+            identity_path = path
             stream = probe[0]
             codec = stream["codec_name"]
             bits = int(stream.get("bits_per_raw_sample") or 0)
             rate = int(stream.get("sample_rate") or 0)
             if tier == "HI_RES_LOSSLESS" and bits <= 16 and rate <= 48000:
                 raise ValueError("Sorgente Lossless senza risoluzione Hi-Res")
-            if direct_path is not None and path.resolve() == direct_path and len(tracks) == 1:
-                track = tracks[0]
-                _check_flac_single_identity(path, track, stream)
-            else:
-                track = match_edition_tracks([path], tracks, strict_identity=True)[path]
-            number = track["number"]
-            if number not in selected_numbers or number in ambiguous:
-                continue
             _run_audio_tool("ffmpeg", "-nostdin", "-v", "error", "-xerror", "-err_detect",
                             "explode", "-protocol_whitelist", "file", "-i", str(path),
                             "-map", "0:a:0", "-f", "null", "-")
@@ -1490,21 +1488,42 @@ def _finalize_flac_results(downloaded, root, tracks, selected_numbers, edition, 
                 raise ValueError("Estensione FLAC non valida")
             if FLAC(path).info.length <= 0:
                 raise ValueError("Durata FLAC non valida")
-            previous = matched.get(number)
-            if previous is not None:
-                if audio_packet_hash(previous) != audio_packet_hash(path):
+            try:
+                if direct_path is not None and identity_path.resolve() == direct_path and len(tracks) == 1:
+                    track = tracks[0]
+                    _check_flac_single_identity(identity_path, track, stream)
+                else:
+                    track = match_edition_tracks([identity_path], tracks, strict_identity=True)[identity_path]
+            except ValueError as exc:
+                preserve(path, exc)
+                continue
+            number = track["number"]
+            if number not in selected_numbers:
+                continue
+            if number in ambiguous:
+                preserve(path, "più risultati per la stessa traccia")
+                continue
+            if previous := matched.get(number):
+                if audio_packet_hash(previous[0]) != audio_packet_hash(path):
                     matched.pop(number)
                     ambiguous.add(number)
-                    reporter.log(f"Risultati FLAC ambigui per la traccia {number}")
+                    preserve(previous[0], "più risultati per la stessa traccia")
+                    preserve(path, "più risultati per la stessa traccia")
                 continue
-            _clean_audio_file_lyrics(path, strict=True,
-                                     album_tags=edition["tags"] if edition else None, track=track)
-            matched[number] = path
+            matched[number] = (path, track)
             if os.environ.get("PROXI_FLAC_TRACE") == "1":
                 logger.info("FLAC trace stage=validated codec=%s bits=%s rate=%s", codec, bits, rate)
         except Exception as exc:
             reporter.log(f"Risultato FLAC ignorato ({path.name}): {exc or type(exc).__name__}")
-    return matched
+    validated = {}
+    for number, (path, track) in matched.items():
+        try:
+            _clean_audio_file_lyrics(path, strict=True,
+                                     album_tags=edition["tags"] if edition else None, track=track)
+            validated[number] = path
+        except Exception as exc:
+            reporter.log(f"Risultato FLAC ignorato ({path.name}): {exc or type(exc).__name__}")
+    return validated
 
 
 def flac_individual_sources(tracks: list[dict]) -> dict[int, str]:
@@ -2887,6 +2906,7 @@ async def download_mornye(
         else:
             ordered = flac_provider_order(flac_providers)
             validated = {}
+            unassociated = []
             pending = set(selected_set)
             diagnostics = []
             all_tracks = [
@@ -2930,7 +2950,9 @@ async def download_mornye(
                         reporter.status(str(tr["number"]), "Finalizzazione e validazione")
                     args = (files, attempt, all_tracks, pending, edition, reporter, tier)
                     direct = _flac_single_result_path(report, sources, files, attempt) if kind == "track" else None
-                    verified = await _await_flac_finalization(*args, direct) if direct else await _await_flac_finalization(*args)
+                    uncertain = []
+                    verified = await _await_flac_finalization(*args, direct, uncertain)
+                    unassociated.extend(uncertain)
                     validated.update(verified)
                     pending.difference_update(verified)
                     for number in verified:
@@ -2939,7 +2961,7 @@ async def download_mornye(
                     break
             suspended = {row["provider"] for row in suspended_sources("flac", ordered)["sources"]}
             paused = [provider for provider in ordered if provider in suspended]
-            if not validated:
+            if not validated and not unassociated:
                 details = "; ".join(filter(None, diagnostics))
                 if paused and not saw_files:
                     raise VerificationPaused(details or "Sorgenti FLAC sospese.", paused)
@@ -2951,6 +2973,13 @@ async def download_mornye(
             if pending and paused and note_suspension is not None:
                 note_suspension(paused)
             downloaded = [validated[tr["number"]] for tr in selected_tracks if tr["number"] in validated]
+            if unassociated:
+                hashes = {audio_packet_hash(path) for path in downloaded}
+                for path in unassociated:
+                    digest = audio_packet_hash(path)
+                    if digest not in hashes:
+                        downloaded.append(path)
+                        hashes.add(digest)
         completed_numbers = set(validated)
 
         artist_dir = _safe_filename(preview.get("artist") or "Unknown Artist", "Unknown Artist")
@@ -2989,6 +3018,8 @@ async def download_mornye(
             key = str(tr["number"])
             if tr["number"] in completed_numbers:
                 reporter.finish(key, True, f"Completata: {tr['title']}")
+            elif fmt == "flac" and unassociated:
+                reporter.status(key, "Associazione non confermata")
             else:
                 reporter.finish(key, False, f"File non pubblicato: {tr['title']}")
 

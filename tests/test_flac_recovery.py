@@ -166,8 +166,13 @@ def test_single_flac_matches_report_with_secondary_tag_differences(tmp_path, tit
     assert bool(direct) is source_ok
     assert ms._flac_single_result_path(SimpleNamespace(succeeded=[result, result]), [source], [path], tmp_path) is None
     reporter = MagicMock()
-    finalized = ms._finalize_flac_results([path], tmp_path, [track], {1}, None, reporter, "LOSSLESS", direct)
+    uncertain = []
+    finalized = ms._finalize_flac_results([path], tmp_path, [track], {1}, None, reporter, "LOSSLESS", direct, uncertain)
     assert bool(finalized) is accepted
+    assert uncertain == ([] if accepted else [path])
+    if uncertain:
+        assert FLAC(path)["title"] == [title]
+        assert FLAC(path)["artist"] == [credits]
 
 
 def test_single_report_does_not_accept_a_corrupt_file(tmp_path):
