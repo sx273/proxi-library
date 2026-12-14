@@ -63,6 +63,7 @@ let lastAccessStatus = {
 };
 const activeJobs = new Set();
 const pausedJobs = new Map();
+const activeCircuitWaits = new Map();
 const jobRevisions = new Map();
 const jobActions = new Set();
 const menuSuspensions = new Map();
@@ -2100,6 +2101,15 @@ function pauseText(state) {
   }).join(" · ");
 }
 
+function circuitWaitText(state) {
+  return state.waits.map(({ providers, until }) => {
+    const names = providers.map(provider => providerNames[provider] || provider).join(", ");
+    const remaining = suspensionRemaining(state, until);
+    return remaining ? `${names} · ${formatSeconds(Math.ceil(remaining / 1000))}`
+      : `${names} · in attesa di Mornye`;
+  }).join(" · ");
+}
+
 async function refreshSuspension(entries, key, path) {
   const previous = entries.get(key);
   if (previous?.pending) return;
@@ -2160,6 +2170,10 @@ function renderMenuSuspensions() {
 
 function updateSuspensionDisplay() {
   renderMenuSuspensions();
+  for (const [id, state] of activeCircuitWaits) {
+    const counter = document.querySelector(`[data-job="${id}"] [data-job-circuit]`);
+    if (counter) counter.textContent = circuitWaitText(state);
+  }
   for (const [id, state] of pausedJobs) {
     const row = document.querySelector(`[data-job="${id}"]`);
     const counter = row?.querySelector("[data-job-pause]");
@@ -2172,7 +2186,7 @@ function updateSuspensionDisplay() {
 function scheduleSuspensionTick() {
   if (suspensionTimer !== null || document.hidden) return;
   const menuHasPauses = [...menuSuspensions.values()].some((state) => state.sources?.length);
-  if (!pausedJobs.size && !(confirmDialog.open && menuHasPauses)) return;
+  if (!pausedJobs.size && !activeCircuitWaits.size && !(confirmDialog.open && menuHasPauses)) return;
   suspensionTimer = setTimeout(() => {
     suspensionTimer = null;
     if (document.hidden) return;
@@ -2337,6 +2351,12 @@ function applyJobBrowserStatus(job) {
 
 function updateJob(job) {
   applyJobBrowserStatus(job);
+  if (job.status === "downloading" && job.circuit_wait?.waits?.length) {
+    activeCircuitWaits.set(job.id, withLocalDeadlines(job.circuit_wait));
+    scheduleSuspensionTick();
+  } else {
+    activeCircuitWaits.delete(job.id);
+  }
   if (job.status === "paused") {
     pausedJobs.set(job.id, withLocalDeadlines(job.pause));
     scheduleSuspensionTick();
@@ -2425,6 +2445,8 @@ function jobErrorMessage(job) {
     if (job.verification_status === "failed") return atmosIssueMessage("verification");
     return "Download Dolby Atmos non riuscito. Consulta i dettagli.";
   }
+  if (job.format === "flac" && /\bHTTP\s+429\b/i.test(job.error || "")) return "Il provider ha limitato le richieste (HTTP 429).";
+  if (job.format === "flac" && /\bHTTP\s+503\b/i.test(job.error || "")) return "Il servizio del provider è temporaneamente indisponibile (HTTP 503).";
   if (job.verification_status === "failed") return "La verifica automatica non è riuscita.";
   if (/quality_unavailable|no_atmos_stream/.test(job.error || "")) return "La qualità richiesta non è disponibile.";
   return "Download non riuscito. Consulta i dettagli.";
@@ -2553,6 +2575,7 @@ function renderActiveJob(row, job) {
         ${album ? '<span class="job-playing-counter" aria-label="Trasferimenti completati"></span>' : '<span class="job-playing-counter" hidden></span>'}
       </div>
       <p class="job-warning" hidden>Verifica temporaneamente sospesa. <span data-job-pause></span></p>
+      <p class="job-warning" data-circuit-warning hidden>Provider temporaneamente indisponibile. Mornye è in attesa. <span data-job-circuit></span></p>
       <p class="job-verification" hidden></p>
       <div class="job-actions">
         <button class="text-button" type="button" data-job-action="retry" hidden>Riprova download</button>
@@ -2563,6 +2586,10 @@ function renderActiveJob(row, job) {
   renderActiveTrack(row, currentJobTrack(job, row.querySelector(".job-playing-track").dataset.track));
   const paused = pausedJobs.get(job.id);
   const warning = row.querySelector(".job-warning");
+  const circuit = activeCircuitWaits.get(job.id);
+  const circuitWarning = row.querySelector("[data-circuit-warning]");
+  circuitWarning.hidden = !circuit;
+  if (circuit) circuitWarning.querySelector("[data-job-circuit]").textContent = circuitWaitText(circuit);
   warning.hidden = !paused;
   if (paused) warning.querySelector("[data-job-pause]").textContent = paused.can_retry
     ? "Puoi riprovare il download." : pauseText(paused);

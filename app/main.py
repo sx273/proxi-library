@@ -1064,6 +1064,17 @@ class JobReporter:
     def note_atmos_outcome(self, outcome: dict[str, Any]) -> None:
         self.job["atmos_outcome"] = outcome
 
+    def mornye_circuit_wait(self, providers: tuple[str, ...], seconds: float) -> None:
+        if self.job.get("status") != "downloading" or self.job.get("format") != "flac":
+            return
+        now = time.monotonic()
+        waits = {names: expiry for names, expiry in self.job.get("_circuit_waits", {}).items() if expiry > now}
+        waits[providers] = now + seconds
+        self.job["_circuit_waits"] = waits
+
+    def clear_mornye_circuit_wait(self) -> None:
+        self.job.pop("_circuit_waits", None)
+
     def begin_mornye_attempt(self, track_numbers: list[int] | None = None) -> None:
         self.job.pop("_verification_closed", None)
         self.job.pop("manual_verification_requested", None)
@@ -3362,6 +3373,19 @@ def _job_status_payload(job):
     )
     if job["status"] == "paused":
         payload["pause"] = {**job["pause"], "server_time": time.time()}
+    if job["status"] == "downloading" and job.get("format") == "flac" and job.get("_circuit_waits"):
+        now, server_time = time.monotonic(), time.time()
+        waits = []
+        for providers, expiry in job["_circuit_waits"].items():
+            remaining = expiry - now
+            if remaining > 0 and len(providers) == 1:
+                actual = mornye_service.mornye_circuit_remaining(providers[0])
+                if actual is not None:
+                    remaining = min(remaining, actual)
+            if remaining > 0:
+                waits.append({"providers": providers, "until": server_time + remaining})
+        if waits:
+            payload["circuit_wait"] = {"server_time": server_time, "waits": waits}
     if job.get("format") == "atmos" or job.get("service") == "proxi-mornye":
         payload["summary"] = _atmos_job_summary(job)
     return payload

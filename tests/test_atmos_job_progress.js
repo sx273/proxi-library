@@ -40,7 +40,7 @@ test("partial album card displays the missing tracks and retry action", () => {
   const list = { querySelector() { return row; } };
   const context = vm.createContext({
     document: { querySelector(selector) { return selector === "#jobList" ? list : {}; } },
-    pausedJobs: new Map(), activeJobs: new Set(), escapeHtml: String,
+    pausedJobs: new Map(), activeCircuitWaits: new Map(), activeJobs: new Set(), escapeHtml: String,
     jobVerificationMessage() { return ""; }, jobLogText() { return ""; },
   });
   vm.runInContext(script.slice(start, end), context);

@@ -17,7 +17,7 @@ test("suspensions resync once on return and ignore stale replies and local clock
     performance: { now: () => monotonic }, Date: { now: () => wall },
     setTimeout(cb, delay) { timers.set(++nextTimer, { cb, delay }); return nextTimer; },
     clearTimeout(id) { timers.delete(id); },
-    pausedJobs, menuSuspensions: new Map(), activeJobs: new Set(), jobActions: new Map(),
+    pausedJobs, activeCircuitWaits: new Map(), menuSuspensions: new Map(), activeJobs: new Set(), jobActions: new Map(),
     confirmDialog: { open: false }, providerNames: {}, formatSeconds: String,
     suspensionTimer: null, suspensionResumeTimer: null, suspensionLastResume: -Infinity,
     suspensionGeneration: 0,
@@ -57,4 +57,19 @@ test("suspensions resync once on return and ignore stale replies and local clock
   requests[2].resolve({ server_time: 641, sources: [], can_retry: true });
   await renewed;
   assert.equal(pausedJobs.get("job").can_retry, true);
+});
+
+test("an active Mornye circuit wait counts down independently of suspension retry", () => {
+  let monotonic = 100;
+  const source = fs.readFileSync("app/static/app.js", "utf8");
+  const ctx = vm.createContext({
+    performance: { now: () => monotonic }, Date, providerNames: { "ext:qobuz-web": "Qobuz" },
+    formatSeconds: String,
+  });
+  vm.runInContext(source.slice(source.indexOf("function withLocalDeadlines("), source.indexOf("async function refreshSuspension(")), ctx);
+  const state = ctx.withLocalDeadlines({ server_time: 100, waits: [{ providers: ["ext:qobuz-web"], until: 400 }] });
+  assert.equal(ctx.circuitWaitText(state), "Qobuz · 300");
+  monotonic += 300000;
+  assert.equal(ctx.circuitWaitText(state), "Qobuz · in attesa di Mornye");
+  assert.equal(state.can_retry, undefined);
 });

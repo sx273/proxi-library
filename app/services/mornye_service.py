@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+from contextvars import ContextVar
 import errno
 import hashlib
 import math
@@ -2276,6 +2277,82 @@ def _observe_apple_atmos(directory, urls, enabled, *, flac_quality=None, tidal=F
         _AMAZON_TRACE_LOCK.release()
 
 
+_CIRCUIT_WAIT_LOGGER = "mornye.application.download_engine"
+_CIRCUIT_WAIT_PATTERN = re.compile(
+    r"\[circuit\] \[#\d+\] every service is failing \(([^)]+)\): waiting (\d+) s"
+)
+_circuit_wait_owner = ContextVar("proxi_circuit_wait_owner", default=None)
+_circuit_wait_lock = threading.Lock()
+_circuit_wait_scopes = 0
+
+
+def mornye_circuit_remaining(provider: str) -> float | None:
+    """Read the circuit deadline without taking a half-open probe."""
+    try:
+        from mornye.core import provider_circuit
+
+        remaining = provider_circuit.open_remaining(provider)
+        return remaining if math.isfinite(remaining) else None
+    except (ImportError, AttributeError, ValueError, TypeError):
+        return None
+
+
+class _CircuitWaitFilter(logging.Filter):
+    def filter(self, record):
+        try:
+            if reporter := _circuit_wait_owner.get():
+                match = _CIRCUIT_WAIT_PATTERN.fullmatch(record.getMessage())
+                if match:
+                    providers = tuple(match[1].split(", "))
+                    if all(re.fullmatch(r"(?:ext:)?[a-z][a-z0-9-]*", provider) for provider in providers):
+                        remaining = float(match[2])
+                        if len(providers) == 1:
+                            actual = mornye_circuit_remaining(providers[0])
+                            if actual is not None:
+                                remaining = actual
+                        if remaining > 0:
+                            reporter.mornye_circuit_wait(providers, remaining)
+        except Exception:
+            # Observing an upstream wait must never interrupt a transfer.
+            pass
+        return record.levelno >= self.previous_effective_level
+
+
+_circuit_wait_filter = _CircuitWaitFilter()
+
+
+@contextlib.contextmanager
+def _observe_flac_circuit(reporter, enabled):
+    global _circuit_wait_scopes
+    if not enabled or not callable(getattr(reporter, "mornye_circuit_wait", None)):
+        yield
+        return
+
+    engine = logging.getLogger(_CIRCUIT_WAIT_LOGGER)
+    with _circuit_wait_lock:
+        if _circuit_wait_scopes == 0:
+            _circuit_wait_filter.previous_level = engine.level
+            _circuit_wait_filter.previous_effective_level = engine.getEffectiveLevel()
+            engine.addFilter(_circuit_wait_filter)
+            engine.setLevel(min(logging.INFO, engine.getEffectiveLevel()))
+        _circuit_wait_scopes += 1
+    token = _circuit_wait_owner.set(reporter)
+    try:
+        yield
+    finally:
+        _circuit_wait_owner.reset(token)
+        try:
+            clear = getattr(reporter, "clear_mornye_circuit_wait", None)
+            if clear is not None:
+                clear()
+        finally:
+            with _circuit_wait_lock:
+                _circuit_wait_scopes -= 1
+                if _circuit_wait_scopes == 0:
+                    engine.setLevel(_circuit_wait_filter.previous_level)
+                    engine.removeFilter(_circuit_wait_filter)
+
+
 async def _run_mornye_download_request(
     *,
     urls: list[str],
@@ -2360,7 +2437,8 @@ async def _run_mornye_download_request(
                                         trace.failure(failure.reason)
                 else:
                     req = DownloadRequest(sources=urls, config=client.application_config())
-                    report = await client.download_request(req)
+                    with _observe_flac_circuit(reporter, flac):
+                        report = await client.download_request(req)
                     if trace:
                         logger.info("%s stage=report transferred=%s failures=%s", label,
                                     len(report.succeeded), [trace_error(f.reason) for f in report.failed])
