@@ -1437,6 +1437,7 @@ function lightAlbum(image, fade = false) {
     const palette = sampleArtwork(image);
     if (!palette) return;
     confirmDialog.style.setProperty("--album-base", palette.base);
+    document.documentElement.style.setProperty("--album-viewport-bg", palette.base);
     confirmDialog.style.setProperty("--album-shade", palette.shade);
   });
 }
@@ -1522,6 +1523,7 @@ function renderConfirmSheet({
   const updating = !forceNew && confirmDialog.open && confirmDialog.querySelector(".sheet-scroll");
   if (!updating) {
     confirmDialog.style.removeProperty("--album-base");
+    document.documentElement.style.removeProperty("--album-viewport-bg");
     confirmDialog.style.removeProperty("--album-shade");
     confirmDialog.innerHTML = `
       <div class="sheet-toolbar">

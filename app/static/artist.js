@@ -443,6 +443,7 @@ function setArtistProfile(profile) {
         if (palette) {
           artistView.style.setProperty("--artist-light", palette.accent || "#ee377d");
           artistView.style.setProperty("--artist-base", palette.base || "#2a1726");
+          document.documentElement.style.setProperty("--artist-viewport-bg", palette.base || "#2a1726");
         }
       });
       image.addEventListener("error", () => {
@@ -466,6 +467,7 @@ function mountArtistPage(artist, collection, snapshot, routeScroll = 0) {
   state.animated = new Set();
   artistView.style.removeProperty("--artist-light");
   artistView.style.removeProperty("--artist-base");
+  document.documentElement.style.removeProperty("--artist-viewport-bg");
   artistView.classList.toggle("artist-collection-mode", Boolean(collection));
   artistView.classList.toggle("artist-compact", Boolean(collection));
   const parts = collection ? [collection] :

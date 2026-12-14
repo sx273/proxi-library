@@ -105,6 +105,10 @@ def test_artist_navigation_and_edge_to_edge_panels():
 
             await page.route("**/*", routes)
             await page.goto("https://proxi.test/")
+            assert await page.evaluate("getComputedStyle(document.documentElement).backgroundColor") == "rgb(245, 245, 247)"
+            await page.emulate_media(color_scheme="dark")
+            await page.wait_for_function('getComputedStyle(document.documentElement).backgroundColor === "rgb(5, 5, 6)"')
+            await page.emulate_media(color_scheme="light")
             await page.locator("#artistStage [data-artist-index='1']").evaluate("(node) => node.click()")
             assert await page.locator("body").get_attribute("data-screen") == "home"
             assert await page.locator("#artistStage [data-pos='active']").get_attribute("data-artist-index") == "1"
@@ -118,6 +122,11 @@ def test_artist_navigation_and_edge_to_edge_panels():
             await shelf.get_by_role("button", name="Disco Uno", exact=True).click()
             await page.locator("#confirmTitle").get_by_text("Disco Uno").wait_for()
             dialog = page.locator("#confirmDialog")
+            await page.wait_for_function("""() => {
+                const root = getComputedStyle(document.documentElement);
+                return root.backgroundColor === getComputedStyle(document.querySelector("#confirmDialog")).backgroundColor
+                    && root.backgroundColor === getComputedStyle(document.body).backgroundColor;
+            }""")
             bounds = await dialog.bounding_box()
             assert (bounds["x"], bounds["y"], bounds["width"], bounds["height"]) == (0, 0, 402, 874)
             assert await page.locator('meta[name="viewport"]').get_attribute("content") == (
@@ -130,6 +139,9 @@ def test_artist_navigation_and_edge_to_edge_panels():
             await page.locator("#rejectDownload").click()
             await dialog.wait_for(state="hidden")
             assert await page.locator("body").get_attribute("data-screen") == "artist-page"
+            assert await page.evaluate("""() => getComputedStyle(document.documentElement)
+                .getPropertyValue("--viewport-bg").trim() === getComputedStyle(document.querySelector("#artist-page"))
+                .getPropertyValue("--artist-base").trim()""")
             await page.evaluate("window.scrollTo(0, document.documentElement.scrollHeight)")
             await page.locator("#artist-page.artist-compact").wait_for()
             before = await page.evaluate("window.scrollY")
