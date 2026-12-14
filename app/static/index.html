@@ -9,6 +9,7 @@
     <meta name="theme-color" content="#000000" media="(prefers-color-scheme: dark)" />
     <title>Proxy-Library</title>
     <link rel="icon" type="image/png" href="/static/app-icon.png" />
+    <link rel="manifest" href="/static/manifest.webmanifest" />
     <link rel="apple-touch-icon" sizes="180x180" href="/static/app-icon.png" />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -17,7 +18,8 @@
       rel="stylesheet"
     />
     <link rel="preload" href="/static/note_home.png" as="image" media="(prefers-reduced-motion: no-preference)">
-    <link rel="stylesheet" href="/static/styles.css?v=27" />
+    <link rel="stylesheet" href="/static/styles.css?v=28" />
+    <link rel="stylesheet" href="/static/artist.css?v=1" />
   </head>
   <body data-screen="home">
     <div id="splashOverlay" class="splash-overlay" aria-hidden="true" inert>
@@ -276,6 +278,7 @@
       </section>
 
     </div>
+      <section id="artist-page" aria-label="Artista" hidden></section>
     </main>
 
     <nav class="dock" aria-label="Sezioni">
@@ -399,6 +402,7 @@
     </dialog>
 
     <div class="toast" id="toast" role="status" aria-live="polite"></div>
-    <script src="/static/app.js?v=37" defer></script>
+    <script src="/static/artist.js?v=1" defer></script>
+    <script src="/static/app.js?v=38" defer></script>
   </body>
 </html>

@@ -1,0 +1,10 @@
+{
+  "name": "Proxi Library",
+  "short_name": "Proxi Library",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "icons": [
+    { "src": "/static/app-icon.png", "sizes": "1024x1024", "type": "image/png" }
+  ]
+}

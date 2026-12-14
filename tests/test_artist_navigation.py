@@ -1,0 +1,158 @@
+"""Mobile SPA integration with local fixtures and real HTML/CSS/JavaScript."""
+
+import asyncio
+import io
+import json
+import wave
+from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
+
+from playwright import async_api
+
+
+STATIC = Path(__file__).resolve().parents[1] / "app" / "static"
+ARTIST = {"name": "Artista Uno", "catalog": "deezer", "id": "41",
+          "picture_url": "https://e-cdns-images.dzcdn.net/fixture"}
+OTHER = {"name": "Artista Due", "catalog": "deezer", "id": "42", "picture_url": ""}
+ALBUM = {
+    "kind": "album", "title": "Disco Uno", "artist": ARTIST["name"], "album": "Disco Uno",
+    "release_type": "album", "release_date": "2025-03-20", "artwork_url": ARTIST["picture_url"],
+    "navigation": {"ref": {"catalog": "deezer", "id": "61"}, "artists": [ARTIST]},
+}
+TRACK = {
+    "kind": "track", "title": "Brano Uno", "artist": ARTIST["name"], "album": "Disco Uno",
+    "artwork_url": ARTIST["picture_url"],
+    "navigation": {"ref": {"catalog": "deezer", "id": "62"}, "artists": [ARTIST], "album": ALBUM},
+}
+SVG = '<svg xmlns="http://www.w3.org/2000/svg" width="600" height="600"><rect width="600" height="600" fill="#b82772"/></svg>'
+
+
+def silent_preview():
+    output = io.BytesIO()
+    with wave.open(output, "wb") as audio:
+        audio.setparams((1, 2, 8000, 0, "NONE", "not compressed"))
+        audio.writeframes(bytes(8000 * 2 * 18))
+    return output.getvalue()
+
+
+def test_artist_navigation_and_edge_to_edge_panels():
+    async def run():
+        async with async_api.async_playwright() as pw:
+            browser = await pw.chromium.launch(args=["--no-sandbox"])
+            page = await browser.new_page(viewport={"width": 402, "height": 874}, is_mobile=True,
+                                          has_touch=True, reduced_motion="reduce")
+            page.set_default_timeout(6500)
+            failures, media_requests = [], []
+            page.on("pageerror", lambda error: failures.append(str(error)))
+
+            async def routes(route):
+                url = urlsplit(route.request.url)
+                path, query = url.path, parse_qs(url.query)
+                if url.hostname != "proxi.test":
+                    return await route.abort()
+                if path == "/":
+                    return await route.fulfill(path=STATIC / "index.html", content_type="text/html")
+                if path.startswith("/static/"):
+                    return await route.fulfill(path=STATIC / path.removeprefix("/static/"))
+                if path == "/api/artwork":
+                    return await route.fulfill(body=SVG, content_type="image/svg+xml")
+                if path == "/api/settings":
+                    payload = {"service": "proxi-mornye", "music_folder": "", "music_root": "/music",
+                               "music_directory": "/music"}
+                elif path == "/api/catalog/resolve":
+                    native = route.request.post_data_json["native"]
+                    payload = {"id": native, **(ALBUM if native == "61" else TRACK)}
+                elif path.startswith("/api/candidates/") and path.endswith("/preview"):
+                    native = path.split("/")[3]
+                    item = ALBUM if native == "61" else TRACK
+                    payload = {"id": native, **item, "available_count": 1, "dolby_atmos": True,
+                               "tracks": [{**TRACK, "number": 1, "available": True}]}
+                elif path == "/api/search":
+                    payload = {"results": [{"id": "62", **TRACK}], "query": "Brano"}
+                elif path.startswith("/api/artists/deezer/"):
+                    suffix = path.split("/")[-1]
+                    if suffix == "releases":
+                        payload = {"items": [ALBUM], "next_page": None}
+                    elif suffix == "top":
+                        payload = {"items": [TRACK]}
+                    elif suffix == "collaborations":
+                        payload = {"items": [{**TRACK, "navigation": {**TRACK["navigation"], "artists": [ARTIST, OTHER]}}]}
+                    elif suffix == "related":
+                        payload = {"items": [OTHER]}
+                    else:
+                        payload = ARTIST if suffix == "41" else OTHER
+                elif path == "/api/library/ownership":
+                    payload = {"ownership": [{"status": "present", "formats": ["atmos"]}
+                                               for item in route.request.post_data_json]}
+                elif path == "/api/preview-audio/stream":
+                    media_requests.append(query)
+                    return await route.fulfill(body=silent_preview(), content_type="audio/wav")
+                elif path.startswith("/api/store/"):
+                    payload = {"artists": [ARTIST, OTHER], "artist": ARTIST["name"], "lucida_ready": True,
+                               "library_stats": {}, "random_tracks": [], "recommended": [], "releases": []}
+                else:
+                    payload = {"ready": True, "sources": [], "items": [], "downloads": [],
+                               "server_time": 1, "library_revision": 1}
+                await route.fulfill(body=json.dumps(payload), content_type="application/json")
+
+            await page.route("**/*", routes)
+            await page.goto("https://proxi.test/")
+            await page.locator("#artistStage [data-artist-index='1']").evaluate("(node) => node.click()")
+            assert await page.locator("body").get_attribute("data-screen") == "home"
+            assert await page.locator("#artistStage [data-pos='active']").get_attribute("data-artist-index") == "1"
+            await page.locator("#artistStage [data-pos='active']").evaluate("(node) => node.click()")
+            await page.locator("#artist-page h1").get_by_text("Artista Due").wait_for()
+            await page.locator("[data-artist-back]").click()
+            await page.locator("#home").wait_for(state="visible")
+            await page.locator("#artistStage [data-artist-index='0']").evaluate("(node) => node.click()")
+            await page.locator("#artistStage [data-pos='active']").evaluate("(node) => node.click()")
+            shelf = page.locator('[data-artist-section="featured"]')
+            await shelf.get_by_role("button", name="Disco Uno", exact=True).click()
+            await page.locator("#confirmTitle").get_by_text("Disco Uno").wait_for()
+            dialog = page.locator("#confirmDialog")
+            bounds = await dialog.bounding_box()
+            assert (bounds["x"], bounds["y"], bounds["width"], bounds["height"]) == (0, 0, 402, 874)
+            assert await page.locator('meta[name="viewport"]').get_attribute("content") == (
+                "width=device-width, initial-scale=1, viewport-fit=cover")
+            await dialog.locator(".sheet-track button[data-music-panel]").click()
+            await page.locator("#confirmTitle").get_by_text("Brano Uno").wait_for()
+            await dialog.locator("#confirmSubtitle button").get_by_text("Disco Uno").wait_for()
+            await page.keyboard.press("Escape")
+            await page.locator("#confirmTitle").get_by_text("Disco Uno").wait_for()
+            await page.locator("#rejectDownload").click()
+            await dialog.wait_for(state="hidden")
+            assert await page.locator("body").get_attribute("data-screen") == "artist-page"
+            await page.evaluate("window.scrollTo(0, document.documentElement.scrollHeight)")
+            await page.locator("#artist-page.artist-compact").wait_for()
+            before = await page.evaluate("window.scrollY")
+            assert before > 0
+            await page.locator('[data-artist-section="related"] [data-music-artist]').click()
+            await page.locator("#artist-page h1").get_by_text("Artista Due").wait_for()
+            await page.go_back()
+            await page.locator("#artist-page h1").get_by_text("Artista Uno").wait_for()
+            await page.wait_for_function("(position) => Math.abs(window.scrollY - position) < 3", arg=before)
+            assert not media_requests
+            await page.locator('[data-artist-section="top"] [data-artist-play]').click()
+            await page.locator("#miniPlayer").wait_for()
+            await page.wait_for_function("() => !document.querySelector('#previewAudio').paused")
+            assert media_requests[-1]["deezer_id"] == ["62"]
+            source = await page.locator("#previewAudio").get_attribute("src")
+            await page.locator('.dock a[href="#search"]').click()
+            await page.evaluate("() => searchMusic('Brano')")
+            await page.locator(".result-row .preview-button").click()
+            await page.locator("#confirmTitle").get_by_text("Brano Uno").wait_for()
+            await dialog.locator("#confirmSubtitle button").click()
+            await page.locator("#confirmTitle").get_by_text("Disco Uno").wait_for()
+            await dialog.locator(".sheet-artist button").click()
+            await page.locator("#artist-page h1").get_by_text("Artista Uno").wait_for()
+            assert await page.locator("#previewAudio").get_attribute("src") == source
+            await page.go_back()
+            await page.locator("#confirmTitle").get_by_text("Disco Uno").wait_for()
+            await dialog.locator('[data-choose-format="atmos"]').click()
+            await dialog.locator("#formatSheetOverlay").wait_for()
+            overlay = await dialog.locator("#formatSheetOverlay").bounding_box()
+            assert (overlay["x"], overlay["y"], overlay["width"], overlay["height"]) == (0, 0, 402, 874)
+            assert not failures
+            await browser.close()
+
+    asyncio.run(run())

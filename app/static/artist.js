@@ -1,0 +1,612 @@
+/* Artist catalogue, musical links and the SPA's navigable views. */
+
+const artistView = document.querySelector("#artist-page");
+const musicSnapshots = new Map();
+const artistSections = {
+  latest: "Ultime uscite", albums: "Album", singles: "Singoli ed EP",
+  discography: "Pubblicazioni", top: "Brani popolari", collaborations: "Collaborazioni", related: "Artisti simili",
+};
+let activeMusicRoute;
+let musicRouteCounter = 0;
+let restoringMusicRoute = false;
+let artistState;
+let artistRequest;
+let artistObserver;
+let artistPageObserver;
+let artistEntrance;
+let artistExit;
+let artistFrame;
+let artistOwnershipVisible = [];
+
+function musicDescriptor(item) {
+  return Object.fromEntries(["id", "kind", "title", "artist", "album", "artwork_url", "identity", "navigation", "service"]
+    .filter(key => item[key] !== undefined).map(key => [key, item[key]]));
+}
+
+function musicPanelKey(item) {
+  const ref = item.navigation?.ref || {};
+  return ref.id ? `${ref.catalog}:${item.kind}:${ref.id}` :
+    item.identity?.catalog || item.id || JSON.stringify([item.kind, item.title, item.artist, item.album]);
+}
+
+function musicData(value) {
+  return escapeHtml(JSON.stringify(value));
+}
+
+function musicArtistsMarkup(item) {
+  const artists = item.navigation?.artists?.length ? item.navigation.artists : item.artist ? [{ name: item.artist }] : [];
+  return artists.filter(artist => artist?.name).map(artist =>
+    `<button type="button" class="music-link" data-music-artist="${musicData(artist)}">${escapeHtml(artist.name)}</button>`).join(", ");
+}
+
+function musicArtistHeading(link, label, size = "") {
+  return `<button class="music-link ${size}" type="button" data-music-artist="${musicData(link)}">${escapeHtml(label)}</button>`;
+}
+
+function musicPanelLink(item, label) {
+  return `<button class="music-link" type="button" data-music-panel="${musicData(musicDescriptor(item))}">${escapeHtml(label)}</button>`;
+}
+
+function readMusicAttribute(element, key) {
+  try { return JSON.parse(element.dataset[key]); } catch { return null; }
+}
+
+function captureMusicRoute() {
+  if (!activeMusicRoute) return;
+  const scrollers = screen === "home" ? document.querySelectorAll("#home [id]") : [];
+  const homeRails = {};
+  for (const element of scrollers) {
+    if (element.scrollLeft) homeRails[element.id] = element.scrollLeft;
+  }
+  const route = {
+    ...activeMusicRoute,
+    scroll: confirmDialog.open ? lockedScrollY : window.scrollY,
+    artistIndex: activeArtistIndex,
+    carouselArtist: storeArtists[activeArtistIndex]?.name,
+    query: catalogInput.value,
+    service: currentSettings.service,
+  };
+  if (route.panel && confirmSheetItem) route.panel = musicDescriptor(confirmSheetItem);
+  const old = musicSnapshots.get(route.key);
+  const snapshot = {
+    route,
+    homeRails,
+    artist: screen === "artist-page" && artistState ? {
+      ...artistState, loading: {}, errors: { ...artistState.errors },
+      scrolls: Object.fromEntries([...artistView.querySelectorAll("[data-artist-rail]")]
+        .map(rail => [rail.dataset.artistRail, rail.scrollLeft])),
+    } : null,
+    results: screen === "search" ? [...searchResultMap.values()] : null,
+    searchShown: screen === "search" && !resultsSection.hidden,
+    preview: route.panel && confirmDialog.open ? (confirmSheetItem || old?.preview) : null,
+    panelScroll: confirmDialog.open ? confirmDialog.querySelector(".sheet-scroll")?.scrollTop : 0,
+    selected: confirmDialog.open ? [...confirmTrackNumbers] : null,
+  };
+  musicSnapshots.delete(route.key);
+  musicSnapshots.set(route.key, snapshot);
+  if (musicSnapshots.size > 5) musicSnapshots.delete(musicSnapshots.keys().next().value);
+  if (history.state?.proxi?.key === route.key) history.replaceState({ proxi: route }, "");
+  activeMusicRoute = route;
+}
+
+function pushMusicRoute(route) {
+  captureMusicRoute();
+  activeMusicRoute = { ...route, key: `${Date.now()}-${++musicRouteCounter}` };
+  history.pushState({ proxi: activeMusicRoute }, "");
+}
+
+function recordMusicScreen(next) {
+  if (!restoringMusicRoute && activeMusicRoute && activeMusicRoute.screen !== next) {
+    pushMusicRoute({ screen: next });
+  }
+}
+
+function recordMusicPanel(item) {
+  if (!activeMusicRoute || restoringMusicRoute) return;
+  if (activeMusicRoute.panel && musicPanelKey(activeMusicRoute.panel) === musicPanelKey(item)) return;
+  pushMusicRoute({ screen, artist: activeMusicRoute.artist, collection: activeMusicRoute.collection, panel: musicDescriptor(item) });
+}
+
+function syncMusicPanelReference(item) {
+  if (!activeMusicRoute?.panel) return;
+  activeMusicRoute = { ...activeMusicRoute, panel: musicDescriptor(item) };
+  history.replaceState({ proxi: activeMusicRoute }, "");
+}
+
+function dismissMusicPanel() {
+  if (confirmDialog.open) {
+    albumPreviewRequest?.abort();
+    albumMotion?.cancel();
+    confirmDialog.close();
+    unlockBodyScroll();
+  }
+}
+
+function withMusicRestoration(fn) {
+  restoringMusicRoute = true;
+  try { return fn(); } finally { restoringMusicRoute = false; }
+}
+
+function showArtist(artist, collection = "", snapshot = null, routeScroll = 0) {
+  if (screen !== "artist-page") {
+    withMusicRestoration(() => navigate("artist-page", true));
+  }
+  mountArtistPage(artist, collection, snapshot, routeScroll);
+}
+
+function openMusicArtist(artist, collection = "") {
+  if (!artist?.name) return;
+  if (screen === "artist-page" && !activeMusicRoute?.panel &&
+      artistKey(artistState?.profile) === artistKey(artist) && (activeMusicRoute.collection || "") === collection) return;
+  pushMusicRoute({ screen: "artist-page", artist, collection });
+  dismissMusicPanel();
+  showArtist(artist, collection);
+}
+
+function goBackMusicPanel() {
+  if (!restoringMusicRoute && activeMusicRoute?.panel) {
+    history.back();
+    return true;
+  }
+  return false;
+}
+
+function restoreMusicRoute(destination) {
+  captureMusicRoute();
+  const cached = musicSnapshots.get(destination.key);
+  const route = cached?.route || destination;
+  activeMusicRoute = route;
+  pendingSearch?.abort();
+  albumPreviewRequest?.abort();
+  const sameView = screen === route.screen && (route.screen !== "artist-page" ||
+    (artistKey(artistState?.requested) === artistKey(route.artist) &&
+      artistState?.collection === (route.collection || "")));
+  if (!sameView) dismissMusicPanel();
+  const correctProvider = !route.service || route.service === currentSettings.service;
+  if (route.screen === "artist-page" && route.artist) {
+    if (!sameView) {
+      showArtist(route.artist, route.collection || "", cached?.artist, route.scroll);
+    } else {
+      window.scrollTo(0, route.scroll || 0);
+    }
+  } else {
+    withMusicRestoration(() => navigate(route.screen, false));
+    if (route.screen === "home" && Number.isInteger(route.artistIndex) && storeArtists.length) {
+      const byName = storeArtists.findIndex(artist => artist.name === route.carouselArtist);
+      const index = byName >= 0 ? byName : Math.min(route.artistIndex, storeArtists.length - 1);
+      if (activeArtistIndex !== index) selectArtist(index);
+      for (const [id, left] of Object.entries(cached?.homeRails || {})) {
+        const rail = document.getElementById(id);
+        if (rail) rail.scrollLeft = left;
+      }
+    }
+    if (route.screen === "search" && correctProvider && route.query !== undefined) {
+      catalogInput.value = route.query;
+      if (cached?.searchShown) {
+        searchResultMap.clear();
+        for (const item of cached.results) searchResultMap.set(item.id, item);
+        document.querySelector("#resultsTitle").textContent = route.query;
+        document.querySelector("#resultCount").textContent = `${cached.results.length} TROVATI`;
+        resultList.innerHTML = cached.results.length ? cached.results.map(resultMarkup).join("")
+          : '<p class="empty-state">Nessun risultato. Prova con un’altra ricerca.</p>';
+        resultsSection.hidden = false;
+      } else if (route.query) {
+        void searchMusic(route.query, { restoreScroll: route.scroll });
+      } else {
+        resultsSection.hidden = true;
+      }
+    }
+    window.scrollTo(0, route.scroll || 0);
+  }
+  if (route.panel && correctProvider) {
+    withMusicRestoration(() => openStoreAlbumModal(route.panel, null, cached?.preview, cached));
+  } else if (sameView && confirmDialog.open) {
+    closeConfirmModal({ fromHistory: true });
+  }
+  if (route.panel && !correctProvider) showToast("Il pannello appartiene alla sorgente precedente.");
+  // Body scroll is locked while a sheet is open.
+  if (!route.panel && !confirmDialog.open) window.scrollTo(0, route.scroll || 0);
+  syncPlayButtonsUI();
+  void refreshVisibleOwnership();
+}
+
+function bindMusicNavigation() {
+  // History stores references only. Older entries can be fetched again.
+  activeMusicRoute = { screen: "home", key: `${Date.now()}-0` };
+  history.scrollRestoration = "manual";
+  history.replaceState({ proxi: activeMusicRoute }, "");
+  window.addEventListener("popstate", event => {
+    const route = event.state?.proxi;
+    if (route && ["home", "search", "downloads", "history", "artist-page"].includes(route.screen)) {
+      restoreMusicRoute(route);
+    }
+  });
+  document.addEventListener("click", event => {
+    const link = event.target.closest("[data-music-artist], [data-music-panel], [data-music-search]");
+    if (!link || link.disabled) return;
+    if (link.hasAttribute("data-music-artist")) {
+      openMusicArtist(readMusicAttribute(link, "musicArtist"));
+    } else if (link.hasAttribute("data-music-panel")) {
+      const item = readMusicAttribute(link, "musicPanel");
+      if (item) void openStoreAlbumModal(item);
+    } else {
+      const query = link.dataset.musicSearch;
+      if (query) {
+        pushMusicRoute({ screen: "search", query });
+        dismissMusicPanel();
+        void withMusicRestoration(() => searchMusic(query));
+      }
+    }
+  });
+  // Parent card and sheet handlers let the music links bubble to this delegate.
+  window.addEventListener("scroll", artistScrollUpdate, { passive: true });
+  artistView.addEventListener("click", event => {
+    const viewAll = event.target.closest("[data-artist-collection]");
+    const play = event.target.closest("[data-artist-play]");
+    if (event.target.closest("[data-artist-back]")) returnFromArtist();
+    else if (viewAll) openMusicArtist(artistState.profile, viewAll.dataset.artistCollection);
+    else if (play) {
+      const item = readMusicAttribute(play, "artistPlay");
+      if (item) toggleAudioPreview({ ...item, key: play.dataset.previewKey });
+    } else if (event.target.closest("[data-artist-next]")) {
+      const part = event.target.closest("[data-artist-next]").dataset.artistNext;
+      void loadArtistPart(part, artistState.next[part]);
+    } else if (event.target.closest("[data-artist-retry]")) {
+      const part = event.target.closest("[data-artist-retry]").dataset.artistRetry;
+      if (part === "profile") mountArtistPage(artistState.requested, artistState.collection);
+      else void loadArtistPart(part, artistState.next[part] ?? 0);
+    }
+  });
+}
+
+function returnFromArtist() {
+  if (reducedMotion.matches) {
+    history.back();
+    return;
+  }
+  if (artistExit) return;
+  const route = activeMusicRoute;
+  const heading = artistView.querySelector(".artist-hero, .artist-collection-title");
+  const target = heading && heading.getBoundingClientRect().bottom > 0
+    ? heading : artistView.querySelector(".artist-page-bar");
+  artistExit = target.animate([{ opacity: 1, filter: "none" }, { opacity: .25, filter: "blur(4px)" }],
+    { duration: 150, easing: "ease-in", fill: "forwards" });
+  artistExit.finished.then(() => {
+    if (activeMusicRoute === route) history.back();
+  }).catch(() => {});
+}
+
+function artistKey(artist) {
+  return artist?.id ? `${artist.catalog}:${artist.id}` : artist?.name?.toLocaleLowerCase();
+}
+
+function stopArtistRequests() {
+  artistRequest?.abort();
+  artistObserver?.disconnect();
+  artistPageObserver?.disconnect();
+  artistEntrance?.cancel();
+  artistExit?.cancel();
+  artistExit = null;
+  artistOwnershipVisible = [];
+  if (artistFrame !== undefined) cancelAnimationFrame(artistFrame);
+  artistFrame = undefined;
+}
+
+function artistScrollUpdate() {
+  if (screen !== "artist-page" || artistFrame !== undefined || confirmDialog.open) return;
+  artistFrame = requestAnimationFrame(() => {
+    artistFrame = undefined;
+    if (screen !== "artist-page") return;
+    const hero = artistView.querySelector(".artist-hero");
+    if (!hero) return;
+    const position = window.scrollY;
+    artistView.classList.toggle("artist-compact", position >= hero.offsetHeight - 80);
+    if (!reducedMotion.matches && position < hero.offsetHeight + 20) {
+      hero.style.setProperty("--portrait-shift", `${Math.min(position * .22, 75)}px`);
+    }
+  });
+}
+
+function artistPhoto(profile) {
+  return profile.picture_url
+    ? `<img class="artist-portrait" src="/api/artwork?url=${encodeURIComponent(profile.picture_url)}" alt="" fetchpriority="high">`
+    : '<div class="artist-portrait artist-portrait-fallback" aria-hidden="true"></div>';
+}
+
+function setArtistProfile(profile) {
+  artistState.profile = profile;
+  const heading = artistView.querySelector(".artist-heading h1");
+  if (heading) heading.textContent = profile.name;
+  artistView.querySelector(".artist-compact-title").textContent = artistState.collection
+    ? artistSections[artistState.collection] : profile.name;
+  const hero = artistView.querySelector(".artist-hero-art");
+  if (hero && hero.dataset.photo !== (profile.picture_url || "")) {
+    const owner = artistState;
+    hero.dataset.photo = profile.picture_url || "";
+    hero.innerHTML = artistPhoto(profile);
+    const image = hero.querySelector("img");
+    if (image) {
+      whenLoaded(image, () => {
+        if (owner !== artistState || !image.isConnected) return;
+        const palette = sampleArtwork(image);
+        if (palette) {
+          artistView.style.setProperty("--artist-light", palette.accent || "#ee377d");
+          artistView.style.setProperty("--artist-base", palette.base || "#2a1726");
+        }
+      });
+      image.addEventListener("error", () => {
+        if (image.isConnected) image.replaceWith(Object.assign(document.createElement("div"),
+          { className: "artist-portrait artist-portrait-fallback" }));
+      }, { once: true });
+    }
+  }
+}
+
+function mountArtistPage(artist, collection, snapshot, routeScroll = 0) {
+  stopArtistRequests();
+  const controller = new AbortController();
+  artistRequest = controller;
+  const state = artistState = snapshot
+    ? { ...snapshot, loading: {}, errors: {}, requested: artist, collection }
+    : { requested: artist, profile: artist, collection, releases: [], top: [], related: [], collaborations: [],
+        next: {}, loaded: {}, loading: {}, errors: {}, scrolls: {} };
+  state.unresolved = false;
+  state.autoPages = 0;
+  state.animated = new Set();
+  artistView.style.removeProperty("--artist-light");
+  artistView.style.removeProperty("--artist-base");
+  artistView.classList.toggle("artist-collection-mode", Boolean(collection));
+  artistView.classList.toggle("artist-compact", Boolean(collection));
+  const parts = collection ? [collection] :
+    ["featured", "latest", "top", "albums", "singles", "discography", "collaborations", "related"];
+  artistView.innerHTML = `
+    <div class="artist-page-bar">
+      <button class="artist-back" type="button" data-artist-back aria-label="Indietro"><svg viewBox="0 0 24 24"><path d="m15 4-8 8 8 8"/></svg></button>
+      <strong class="artist-compact-title"></strong>
+    </div>
+    ${collection ? `<h1 class="artist-collection-title">${escapeHtml(artistSections[collection])}</h1>` : `
+      <div class="artist-hero"><div class="artist-hero-art"></div><div class="artist-hero-light"></div>
+        <div class="artist-heading"><h1></h1><p>Artista</p></div>
+      </div>`}
+    <div class="artist-message" aria-live="polite"></div>
+    <div class="artist-sections">
+      ${parts.map(part => `<section class="artist-section" data-artist-section="${part}"></section>`).join("")}
+    </div>`;
+  setArtistProfile(state.profile);
+  renderArtistSections();
+  window.scrollTo(0, routeScroll || 0);
+  artistScrollUpdate();
+  if (!reducedMotion.matches && !routeScroll) {
+    artistEntrance = artistView.querySelector(".artist-hero, .artist-collection-title").animate([
+      { opacity: .48, filter: "blur(5px)" }, { opacity: 1, filter: "none" },
+    ], { duration: 280, easing: "cubic-bezier(.22,.74,.24,1)" });
+  }
+  void prepareArtistPage(state, controller, routeScroll);
+}
+
+async function prepareArtistPage(state, controller, routeScroll) {
+  const signal = controller.signal;
+  const valid = () => !signal.aborted && artistState === state;
+  const message = artistView.querySelector(".artist-message");
+  try {
+    let profile = state.profile;
+    if (profile.catalog !== "deezer" || !profile.id) {
+      const { artists } = await request(`/api/artists/resolve?name=${encodeURIComponent(profile.name)}`, { signal });
+      if (!valid()) return;
+      if (artists.length !== 1 || (profile.id && profile.catalog !== "deezer")) {
+        message.innerHTML = artists.length
+          ? `<p>Scegli un artista</p><div class="artist-choices">${artists.map(artist =>
+            `<button type="button" class="artist-choice" data-music-artist="${musicData(artist)}">${artworkMarkup(artist.picture_url)}${escapeHtml(artist.name)}</button>`).join("")}</div>`
+          : `<p>Artista non trovato nel catalogo.</p><button class="text-button" type="button" data-music-search="${escapeHtml(profile.name)}">Cerca nel catalogo</button>`;
+        state.unresolved = true;
+        renderArtistSections();
+        return;
+      }
+      profile = artists[0];
+      state.requested = profile;
+      if (activeMusicRoute?.screen === "artist-page" && !activeMusicRoute.panel) {
+        activeMusicRoute = { ...activeMusicRoute, artist: profile };
+        history.replaceState({ proxi: activeMusicRoute }, "");
+      }
+      setArtistProfile(profile);
+    }
+    const root = `/api/artists/deezer/${encodeURIComponent(profile.id)}`;
+    state.root = root;
+    // The profile and initial shelves load independently. The server coalesces
+    // profile requests from the releases endpoint.
+    if (!state.loaded.profile) {
+      request(root, { signal }).then(data => {
+        if (valid()) {
+          state.loaded.profile = true;
+          setArtistProfile(data);
+        }
+      }).catch(() => { /* Keep the portrait and name already supplied by navigation. */ });
+    }
+    const first = ["related", "top", "collaborations"].includes(state.collection)
+      ? state.collection : "releases";
+    const pending = [loadArtistPart(first, 0)];
+    if (!state.collection) {
+      pending.push(loadArtistPart("top", 0));
+      const lazy = ["collaborations", "related"].filter(part => !state.loaded[part]);
+      if (lazy.length) {
+        artistObserver = new IntersectionObserver(entries => {
+          for (const entry of entries) {
+            if (!valid() || !entry.isIntersecting) continue;
+            artistObserver.unobserve(entry.target);
+            void loadArtistPart(entry.target.dataset.artistSection, 0);
+          }
+        }, { rootMargin: "250px" });
+        for (const part of lazy) {
+          const section = artistView.querySelector(`[data-artist-section="${part}"]`);
+          if (section) artistObserver.observe(section);
+        }
+      }
+    }
+    if (routeScroll) {
+      await Promise.all(pending);
+      if (valid()) {
+        if (confirmDialog.open && activeMusicRoute?.panel) {
+          lockedScrollY = routeScroll;
+          document.body.style.top = `-${routeScroll}px`;
+        } else {
+          window.scrollTo(0, routeScroll);
+        }
+      }
+      artistScrollUpdate();
+    }
+  } catch (error) {
+    if (!valid()) return;
+    state.unresolved = true;
+    message.innerHTML = `<p>${escapeHtml(error.message)}</p><button class="text-button" type="button" data-artist-retry="profile">Riprova</button>`;
+    renderArtistSections();
+  }
+}
+
+async function loadArtistPart(part, page) {
+  const state = artistState;
+  const signal = artistRequest?.signal;
+  if (!state?.root || signal?.aborted || state.loading[part] || page == null ||
+      (state.loaded[part] && page === 0 && !state.errors[part])) return;
+  state.loading[part] = true;
+  delete state.errors[part];
+  renderArtistSections(part);
+  try {
+    const payload = await request(`${state.root}/${part}?page=${page}`, { signal });
+    if (signal?.aborted || artistState !== state) return;
+    const combined = page ? [...state[part], ...payload.items] : payload.items;
+    state[part] = [...new Map(combined.map(item => [
+      part === "related" ? artistKey(item) : musicPanelKey(item), item,
+    ])).values()];
+    state.loaded[part] = true;
+    state.next[part] = payload.next_page;
+  } catch (error) {
+    if (signal?.aborted || artistState !== state) return;
+    state.errors[part] = error.message;
+  } finally {
+    if (!signal?.aborted && artistState === state) {
+      state.loading[part] = false;
+      renderArtistSections(part);
+      syncPlayButtonsUI();
+      void refreshVisibleOwnership();
+    }
+  }
+}
+
+function artistItemArt(item) {
+  return item.artwork_url
+    ? `<img loading="lazy" decoding="async" src="/api/artwork?url=${encodeURIComponent(item.artwork_url)}" alt="">`
+    : '<span class="artist-art-placeholder" aria-hidden="true">♫</span>';
+}
+
+function artistDate(item, full = false) {
+  if (!item.release_date) return "";
+  return full ? new Intl.DateTimeFormat("it", { timeZone: "UTC", day: "numeric", month: "short", year: "numeric" })
+    .format(new Date(item.release_date)) : item.release_date.slice(0, 4);
+}
+
+function artistType(item) {
+  return ({ album: "Album", single: "Singolo", ep: "EP" })[item.release_type] || "";
+}
+
+function artistPlay(item) {
+  if (item.kind !== "track") return "";
+  return `<button class="artist-play" type="button" data-artist-play="${musicData(musicDescriptor(item))}" data-preview-key="artist:${escapeHtml(musicPanelKey(item))}" aria-label="Anteprima ${escapeHtml(item.title)}">${PLAY_ICON_SVG}</button>`;
+}
+
+function artistItem(item, index, mode) {
+  const art = artistItemArt(item);
+  const meta = mode === "top" || mode === "collaborations"
+    ? musicArtistsMarkup(item) || escapeHtml(item.artist)
+    : escapeHtml([mode === "albums" ? "" : artistType(item), artistDate(item, mode === "featured")].filter(Boolean).join(" · "));
+  const label = mode === "featured" ? "Apri " + item.title : item.title;
+  return `<article class="artist-item" data-artist-item="${escapeHtml(musicPanelKey(item))}">
+    ${mode === "top" ? `<span class="artist-rank">${index + 1}</span>` : ""}
+    <button class="artist-item-art" type="button" data-music-panel="${musicData(musicDescriptor(item))}" aria-label="${escapeHtml(label)}">${art}</button>
+    <div class="artist-item-copy">${musicPanelLink(item, item.title)}<span class="artist-item-meta">${meta}</span></div>
+    <span data-artist-ownership>${ownershipMark(item)}</span>
+    ${artistPlay(item)}
+  </article>`;
+}
+
+function renderArtistSections(changed) {
+  const state = artistState;
+  const recent = state.releases.filter(item => item.release_date).sort((a, b) => b.release_date.localeCompare(a.release_date));
+  const rows = { featured: recent.slice(0, 1), latest: recent,
+    albums: state.releases.filter(item => item.release_type === "album"),
+    singles: state.releases.filter(item => ["single", "ep"].includes(item.release_type)),
+    discography: state.releases, top: state.top, collaborations: state.collaborations, related: state.related };
+  if (!state.profile.picture_url && recent[0]?.artwork_url) {
+    setArtistProfile({ ...state.profile, picture_url: recent[0].artwork_url });
+  }
+  const data = new Map([...state.releases, ...state.top, ...state.collaborations].map(item => [musicPanelKey(item), item]));
+  for (const section of artistView.querySelectorAll("[data-artist-section]")) {
+    const key = section.dataset.artistSection;
+    const part = ["related", "top", "collaborations"].includes(key) ? key : "releases";
+    if (changed && part !== changed) continue;
+    const primary = ["featured", "top", "related", "collaborations"].includes(key) || state.collection;
+    const values = rows[key];
+    // Unknown release types remain accessible in the complete discography.
+    if (key === "discography" && !state.collection &&
+        values.every(item => ["album", "single", "ep"].includes(item.release_type))) {
+      section.hidden = true;
+      section.replaceChildren();
+      continue;
+    }
+    if ((!values.length && (!primary || (state.loaded[part] && !state.errors[part]))
+        && !(state.collection && state.next[part] != null)) || state.unresolved) {
+      section.hidden = true;
+      section.replaceChildren();
+      continue;
+    }
+    section.hidden = false;
+    const limit = key === "top" ? 8 : key === "featured" ? 1 : 6;
+    const displayed = state.collection ? values : values.slice(0, limit);
+    const hasMore = key !== "featured" && (values.length > limit || state.next[part] != null);
+    const previous = section.querySelector("[data-artist-rail]")?.scrollLeft ?? state.scrolls[key] ?? 0;
+    const rowClass = ["top", "featured", "collaborations"].includes(key) ? "artist-list" :
+      key === "related" ? "artist-related" : "artist-shelf";
+    const controls = state.collection && state.next[part] != null && !state.loading[part] && !state.errors[part]
+      ? `<button class="text-button artist-more" type="button" data-artist-next="${part}">Carica altri</button>` : "";
+    section.innerHTML = `
+      ${state.collection ? "" : `<div class="artist-section-head"><h2>${key === "featured" ? "Ultima uscita" : artistSections[key]}</h2>
+        ${hasMore ? `<button type="button" data-artist-collection="${key}">Vedi tutto <span aria-hidden="true">›</span></button>` : ""}</div>`}
+      <div class="${rowClass}" data-artist-rail="${key}">
+        ${displayed.map((item, index) => key === "related"
+          ? `<button class="artist-related-person" type="button" data-music-artist="${musicData(item)}">${artistItemArt({ artwork_url: item.picture_url })}<span>${escapeHtml(item.name)}</span></button>`
+          : artistItem(item, index, key)).join("")}
+        ${!values.length && !state.errors[part] && !state.loaded[part] ? '<div class="artist-skeleton shimmer" aria-label="Caricamento"></div>' : ""}
+      </div>
+      ${state.errors[part] && primary ? `<div class="artist-inline-status">${escapeHtml(state.errors[part])}
+        <button class="text-button" type="button" data-artist-retry="${part}">Riprova</button></div>` : ""}
+      ${controls}`;
+    section.querySelector("[data-artist-rail]").scrollLeft = previous;
+    if (displayed.length && !state.collection && !state.animated?.has(key)) {
+      (state.animated ??= new Set()).add(key);
+      revealVisible(section, ".artist-item, .artist-related-person");
+    }
+  }
+  artistPageObserver?.disconnect();
+  const more = artistView.querySelector("[data-artist-next]");
+  if (more && state.autoPages < 2) {
+    artistPageObserver = new IntersectionObserver(entries => {
+      if (artistState !== state || !entries.some(entry => entry.isIntersecting)) return;
+      artistPageObserver.disconnect();
+      state.autoPages++;
+      void loadArtistPart(more.dataset.artistNext, state.next[more.dataset.artistNext]);
+    }, { rootMargin: "140px" });
+    artistPageObserver.observe(more);
+  }
+  const ownershipSlots = new Map();
+  for (const node of artistView.querySelectorAll("[data-artist-item]")) {
+    const key = node.dataset.artistItem;
+    if (!ownershipSlots.has(key)) ownershipSlots.set(key, []);
+    ownershipSlots.get(key).push(node.querySelector("[data-artist-ownership]"));
+  }
+  artistOwnershipVisible = [...ownershipSlots].map(([key, slots]) => ({
+    item: data.get(key),
+    apply: item => {
+      for (const slot of slots) if (slot.isConnected) slot.innerHTML = ownershipMark(item);
+    },
+  })).filter(target => target.item);
+}
+

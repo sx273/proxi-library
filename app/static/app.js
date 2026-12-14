@@ -565,10 +565,13 @@ function toggleAudioPreview(track) {
   currentPreview?.controller.abort();
   previewAudio.pause();
   const params = new URLSearchParams({ title: track.title || "", artist: track.artist || "", v: "2" });
+  const ref = track.navigation?.ref;
+  if (ref?.catalog === "deezer" && ref.id) params.set("deezer_id", ref.id);
   const source = new URL(`/api/preview-audio/stream?${params}`, window.location.origin).href;
   const preview = {
     key, source, controller: new AbortController(),
     title: track.title || "Anteprima", artist: track.artist || "",
+    navigation: track.navigation,
     artwork_url: track.artwork_url || "",
   };
   currentPreview = preview;
@@ -577,7 +580,7 @@ function toggleAudioPreview(track) {
 
   miniPlayerArt.innerHTML = artworkMarkup(preview.artwork_url, preview.title);
   miniPlayerTitle.textContent = preview.title;
-  miniPlayerArtist.textContent = preview.artist || "Anteprima 30s";
+  miniPlayerArtist.innerHTML = musicArtistsMarkup(preview) || "Anteprima 30s";
   miniProgressBar.style.width = "0%";
   miniPlayerTime.textContent = "0:30";
   miniPlayer.hidden = false;
@@ -891,6 +894,8 @@ async function refreshVisibleOwnership() {
         targets.push({ item, apply: value => applyCandidateOwnership(value.id, value.ownership) });
       }
     }
+  } else if (screen === "artist-page") {
+    targets.push(...artistOwnershipVisible);
   } else if (screen === "search") {
     for (const item of searchResultMap.values()) {
       targets.push({ item, apply: value => applyCandidateOwnership(value.id, value.ownership) });
@@ -899,7 +904,7 @@ async function refreshVisibleOwnership() {
     recentSearches.forEach((item, index) => {
       targets.push({ item, apply: value => {
         if (recentSearches[index] === value) {
-          const slot = historyList.querySelector(`[data-open="${index}"] [data-ownership]`);
+          const slot = historyList.querySelector(`[data-open="${index}"]`)?.parentElement.querySelector("[data-ownership]");
           if (slot) slot.innerHTML = ownershipMark(value);
         }
       } });
@@ -917,12 +922,9 @@ async function refreshVisibleOwnership() {
         body: JSON.stringify(batch.map(({ item }) => ({
           ...item.identity, id: item.id, title: item.title, artist: item.artist,
           album: item.album, kind: item.kind, service: item.service || currentSettings.service,
-          ...(!item.id ? {
-            isrc: item.isrc, musicbrainz_recording_id: item.musicbrainz_recording_id,
-            musicbrainz_release_id: item.musicbrainz_release_id, catalog: item.catalog,
-            barcode: item.barcode, duration_ms: item.duration_ms, album_artist: item.album_artist,
-            disc_number: item.disc_number, track_number: item.track_number, explicit: item.explicit,
-          } : {}),
+          ...Object.fromEntries(["isrc", "musicbrainz_recording_id", "musicbrainz_release_id", "catalog",
+            "barcode", "duration_ms", "album_artist", "disc_number", "track_number", "explicit"]
+            .filter(key => item[key] !== undefined).map(key => [key, item[key]])),
         }))),
       });
       if (libraryRevision !== revision) break;
@@ -961,10 +963,10 @@ function storeCardMarkup(item) {
       <span class="card-ownership" data-ownership>${storeOwnershipAction(item, true)}</span>
       ${playBtn}
     </div>
-    <button type="button" class="store-card-body" data-action="inspect" data-item-id="${escapeHtml(item.id)}">
-      <span class="store-card-title">${escapeHtml(item.title)}</span>
-      <span class="store-card-artist">${escapeHtml(item.artist)}</span>
-    </button>
+    <div class="store-card-body">
+      <button type="button" class="store-card-title music-link" data-action="inspect" data-item-id="${escapeHtml(item.id)}">${escapeHtml(item.title)}</button>
+      <span class="store-card-artist">${musicArtistsMarkup(item)}</span>
+    </div>
   </article>`;
 }
 
@@ -1017,8 +1019,8 @@ function renderRandomTracks(items) {
       return `<article class="random-track-row" data-item-id="${escapeHtml(item.id)}">
         ${artworkMarkup(item.artwork_url, item.title)}
         <div class="track-row-meta">
-          <p class="track-row-title">${escapeHtml(item.title)}</p>
-          <p class="track-row-artist">${escapeHtml(item.artist)}${item.album ? ` · ${escapeHtml(item.album)}` : ""}</p>
+          <p class="track-row-title"><button type="button" class="music-link" data-action="inspect" data-item-id="${escapeHtml(item.id)}">${escapeHtml(item.title)}</button></p>
+          <p class="track-row-artist">${musicArtistsMarkup(item)}${item.album ? ` · ${escapeHtml(item.album)}` : ""}</p>
         </div>
         <button class="row-play-btn" type="button" data-action="play" data-item-id="${escapeHtml(item.id)}" data-preview-key="${escapeHtml(previewKey)}" aria-label="Anteprima ${escapeHtml(item.title)}">${PLAY_ICON_SVG}</button>
         <span class="row-ownership" data-ownership>${storeOwnershipAction(item, false)}</span>
@@ -1479,6 +1481,9 @@ function renderConfirmSheet({
   meta,
   artworkUrl,
   ownership,
+  navigation = null,
+  forceNew = false,
+  searchFallback = "",
   tracks = null,
   selectedNumbers = null,
   allAlreadyOwned = false,
@@ -1497,7 +1502,8 @@ function renderConfirmSheet({
 
   let tracksBody = "";
   if (errorMessage) {
-    tracksBody = `<p class="empty-state">${escapeHtml(errorMessage)}</p>`;
+    tracksBody = `<p class="empty-state">${escapeHtml(errorMessage)}${searchFallback
+      ? ` <button class="text-button" type="button" data-music-search="${escapeHtml(searchFallback)}">Cerca nel catalogo</button>` : ""}</p>`;
   } else if (!tracks) {
     tracksBody = `<div class="sheet-select-bar sheet-select-placeholder shimmer" role="status">Caricamento tracce…</div>
       <ol class="track-list sheet-track-skeletons" aria-hidden="true">${'<li><span class="shimmer"></span><span class="shimmer"></span><span class="shimmer"></span></li>'.repeat(5)}</ol>`;
@@ -1512,7 +1518,7 @@ function renderConfirmSheet({
   }
 
   // Keep the hero, scroll position and transition alive while the preview resolves.
-  const updating = confirmDialog.open && confirmDialog.querySelector(".sheet-scroll");
+  const updating = !forceNew && confirmDialog.open && confirmDialog.querySelector(".sheet-scroll");
   if (!updating) {
     confirmDialog.style.removeProperty("--album-base");
     confirmDialog.style.removeProperty("--album-shade");
@@ -1573,10 +1579,15 @@ function renderConfirmSheet({
   upgradeCover(hero, artworkUrl);
   confirmDialog.querySelector("#confirmTitle").textContent = title;
   confirmDialog.querySelector(".sheet-toolbar strong").textContent = title;
-  confirmDialog.querySelector(".sheet-artist").textContent = artist;
-  confirmDialog.querySelector("#confirmSubtitle").textContent = [
-    meta, tracks && "Lossless",
-  ].filter(Boolean).join("  ·  ");
+  confirmDialog.querySelector(".sheet-artist").innerHTML = musicArtistsMarkup({ artist, navigation });
+  const subtitle = [meta, tracks && "Lossless"].filter(Boolean).map(escapeHtml);
+  const albumLink = navigation?.album;
+  if (albumLink?.title) {
+    const album = { ...albumLink, artist: albumLink.artist || artist, artwork_url: artworkUrl };
+    subtitle.unshift(album.navigation?.ref?.id ? musicPanelLink(album, album.title) :
+      `<button class="music-link" type="button" data-music-search="${escapeHtml(album.title + " " + album.artist)}">${escapeHtml(album.title)}</button>`);
+  }
+  confirmDialog.querySelector("#confirmSubtitle").innerHTML = subtitle.join("  ·  ");
   confirmDialog.querySelector("#confirmOwnership").innerHTML = ownershipMark({ ownership });
   confirmDialog.dataset.dolbyAtmos = String(dual);
   const atmosButton = confirmDialog.querySelector('[data-choose-format="atmos"]');
@@ -1598,8 +1609,11 @@ function renderConfirmSheet({
   }
 }
 
-async function openStoreAlbumModal(item, origin, loadedPreview = null) {
+async function openStoreAlbumModal(item, origin, loadedPreview = null, snapshot = null) {
   if (!item) return;
+  if (!restoringMusicRoute && confirmDialog.open && !confirmDialog.classList.contains("is-leaving") &&
+      activeMusicRoute?.panel && musicPanelKey(activeMusicRoute.panel) === musicPanelKey(item)) return;
+  recordMusicPanel(item);
   confirmPanelGeneration++;
   albumPreviewRequest?.abort();
   const controller = new AbortController();
@@ -1619,20 +1633,23 @@ async function openStoreAlbumModal(item, origin, loadedPreview = null) {
         ? "Caricamento tracce da Proxi-Mornye..."
         : "Caricamento tracce da lucida.to...",
     artworkUrl: item.artwork_url || "",
+    navigation: item.navigation,
+    forceNew: true,
   });
   openConfirmModal();
 
   try {
     const fromHistory = origin?.hasAttribute("data-open");
-    const preview = loadedPreview || await loadPanelPreview(item, fromHistory, controller.signal);
+    const reuse = loadedPreview && (!snapshot || Date.now() - loadedPreview.panelLoadedAt < 60000);
+    const preview = reuse ? loadedPreview : await loadPanelPreview(item, controller.signal);
     if (!isCurrent()) return;
-    if (fromHistory || origin?.matches(".result-row")) {
-      item = { ...item, id: preview.id || item.id, identity: preview.identity || item.identity };
-      confirmCandidate = item.id;
-      rememberSearch(item);
-    }
-    confirmSheetItem = { ...item, ...preview };
-    if (libraryRevision) {
+    item = { ...item, id: preview.id || item.id, identity: preview.identity || item.identity,
+      navigation: preview.navigation || item.navigation };
+    confirmCandidate = item.id;
+    confirmSheetItem = { ...item, ...preview, panelLoadedAt: reuse ? (loadedPreview.panelLoadedAt || Date.now()) : Date.now() };
+    syncMusicPanelReference(confirmSheetItem);
+    if (!snapshot && (fromHistory || origin?.matches(".result-row"))) rememberSearch(confirmSheetItem);
+    if (libraryRevision && !snapshot) {
       ownershipRevisions.set(confirmSheetItem, libraryRevision);
       preview.tracks.forEach(track => ownershipRevisions.set(track, libraryRevision));
     }
@@ -1647,9 +1664,12 @@ async function openStoreAlbumModal(item, origin, loadedPreview = null) {
       ownership: preview.ownership,
       artworkUrl: artUrl,
       tracks: preview.tracks,
+      navigation: confirmSheetItem.navigation,
+      selectedNumbers: snapshot?.selected || null,
       allAlreadyOwned: Boolean(preview.already_downloaded),
       dolbyAtmos: preview.dolby_atmos,
     });
+    if (snapshot?.panelScroll) confirmDialog.querySelector(".sheet-scroll").scrollTop = snapshot.panelScroll;
     syncPlayButtonsUI();
     void refreshVisibleOwnership();
   } catch (error) {
@@ -1660,6 +1680,8 @@ async function openStoreAlbumModal(item, origin, loadedPreview = null) {
       meta: "Errore caricamento",
       artworkUrl: item.artwork_url || "",
       errorMessage: error.message,
+      searchFallback: [404, 409].includes(error.status) ? `${item.title} ${item.artist || ""}` : "",
+      navigation: item.navigation,
     });
     showToast(error.message);
     loadAccessStatus();
@@ -1692,7 +1714,7 @@ function resultMarkup(result, index) {
     ${artworkMarkup(result.artwork_url, result.title)}
     <div>
       <p class="result-title"><span class="result-kind">${album ? "Album" : "Brano"}</span>${escapeHtml(result.title)}</p>
-      <p class="result-meta">${escapeHtml(result.artist)}${result.album && !album ? ` · ${escapeHtml(result.album)}` : ""}</p>
+      <p class="result-meta">${musicArtistsMarkup(result)}${result.album && !album ? ` · ${escapeHtml(result.album)}` : ""}</p>
     </div>
     <div class="result-actions">
       <span class="inline-ownership" data-ownership>${ownershipMark(result)}</span>
@@ -1703,14 +1725,14 @@ function resultMarkup(result, index) {
 }
 
 /** Search the selected provider and render its track and album candidates. */
-async function searchMusic(query) {
+async function searchMusic(query, { restoreScroll } = {}) {
   if (!query) return;
   pendingSearch?.abort();
   const controller = new AbortController();
   pendingSearch = controller;
-  catalogInput.value = query;
   document.activeElement?.blur();
   navigate("search", true);
+  catalogInput.value = query;
   searchResultMap.clear();
   document.querySelector("#resultsTitle").textContent = query;
   document.querySelector("#resultCount").textContent = "";
@@ -1741,6 +1763,7 @@ async function searchMusic(query) {
     syncPlayButtonsUI();
     finishShimmer();
     revealVisible(resultList, ".result-row");
+    if (screen === "search" && restoreScroll) window.scrollTo(0, restoreScroll);
     void refreshVisibleOwnership();
   } catch (error) {
     if (controller.signal.aborted) return;
@@ -1763,23 +1786,25 @@ async function searchMusic(query) {
 /** Render the track list returned by the selected result's preview (with 30s audio play button). */
 function trackMarkup(track, selectable) {
   const number = String(track.number).padStart(2, "0");
-  const title = `${escapeHtml(track.title)} <span class="inline-ownership" data-ownership>${ownershipMark(track)}</span>${!track.available ? ' <span class="track-unavailable">non disponibile</span>' : ""}`;
+  const link = confirmSheetItem?.kind === "album" && track.navigation?.ref?.id
+    ? musicPanelLink({ ...track, kind: "track" }, track.title) : escapeHtml(track.title);
+  const title = `${link} <span class="inline-ownership" data-ownership>${ownershipMark(track)}</span>${!track.available ? ' <span class="track-unavailable">non disponibile</span>' : ""}`;
   const previewKey = `track:${selectable ? confirmCandidate : ""}:${track.number}:${track.artist}:${track.title}`;
-  const playBtn = `<button class="track-mini-play" type="button" data-preview-key="${escapeHtml(previewKey)}" data-title="${escapeHtml(track.title)}" data-artist="${escapeHtml(track.artist)}" data-artwork="${escapeHtml(track.artwork_url || "")}" data-preview-url="${escapeHtml(track.preview_url || "")}" aria-label="Anteprima ${escapeHtml(track.title)}">${PLAY_ICON_SVG}</button>`;
+  const playBtn = `<button class="track-mini-play" type="button" data-preview-key="${escapeHtml(previewKey)}" data-title="${escapeHtml(track.title)}" data-artist="${escapeHtml(track.artist)}" data-artwork="${escapeHtml(track.artwork_url || "")}" data-preview-url="${escapeHtml(track.preview_url || "")}" data-music-context="${musicData(musicDescriptor(track))}" aria-label="Anteprima ${escapeHtml(track.title)}">${PLAY_ICON_SVG}</button>`;
 
   if (selectable) {
     return `<li class="sheet-track" data-track-number="${track.number}">
       <div class="track-pick">
         <input class="track-choice" aria-label="Seleziona ${escapeHtml(track.title)}" type="checkbox" value="${track.number}" ${!track.available || isOwned(track) ? "disabled" : "checked"}>
         <span class="track-number">${number}</span>
-        <span class="track-copy"><span class="track-title">${title}</span><span class="track-artist">${escapeHtml(track.artist)}</span></span>
+        <span class="track-copy"><span class="track-title">${title}</span><span class="track-artist">${musicArtistsMarkup(track)}</span></span>
         ${playBtn}
       </div>
     </li>`;
   }
   return `<li class="track-static">
     <span class="track-number">${number}</span>
-    <span class="track-copy"><span class="track-title">${title}</span><span class="track-artist">${escapeHtml(track.artist)}</span></span>
+    <span class="track-copy"><span class="track-title">${title}</span><span class="track-artist">${musicArtistsMarkup(track)}</span></span>
     ${playBtn}
   </li>`;
 }
@@ -1840,12 +1865,12 @@ function renderHistory() {
   document.querySelector("#eraseHistory").hidden = !recentSearches.length;
   historyList.innerHTML = recentSearches.map((item, index) => `
     <div class="history-row">
-      <button class="history-open" data-open="${index}">
+      <div class="history-open history-music-entry">
         ${artworkMarkup(item.artwork_url)}
-        <span><strong>${escapeHtml(item.title)}</strong> <span class="inline-ownership" data-ownership>${ownershipMark(item)}</span>
-          <small>${item.kind === "album" ? "Album" : "Brano"} · ${escapeHtml(item.artist)}</small>
+        <span><button type="button" class="music-link history-title" data-open="${index}">${escapeHtml(item.title)}</button> <span class="inline-ownership" data-ownership>${ownershipMark(item)}</span>
+          <small>${item.kind === "album" ? "Album" : "Brano"} · ${musicArtistsMarkup(item)}</small>
           <small>${escapeHtml(serviceName(item.service))}</small></span>
-      </button>
+      </div>
       <button class="history-remove" data-remove="${index}" aria-label="Rimuovi ${escapeHtml(item.title)}">×</button>
     </div>`).join("") || '<p class="empty-state">Qui troverai gli album e i brani aperti da Cerca.</p>';
 }
@@ -1860,8 +1885,8 @@ function saveHistory(items) {
   renderHistory();
 }
 
-function rememberSearch({ id, title, artist, kind, album, artwork_url, identity }) {
-  const item = { id, title, artist, kind, album, artwork_url, identity, service: currentSettings.service };
+function rememberSearch({ id, title, artist, kind, album, artwork_url, identity, navigation }) {
+  const item = { id, title, artist, kind, album, artwork_url, identity, navigation, service: currentSettings.service };
   saveHistory([item, ...recentSearches.filter(old => !sameRecording(old, item))]);
 }
 
@@ -1879,12 +1904,13 @@ function bindHistory() {
   document.querySelector("#eraseHistory").addEventListener("click", () => saveHistory([]));
   historyList.addEventListener("click", async event => {
     const button = event.target.closest("button");
-    if (!button) return;
+    if (!button || button.hasAttribute("data-music-artist")) return;
     if (button.hasAttribute("data-remove")) {
       saveHistory(recentSearches.filter((_, i) => i !== Number(button.dataset.remove)));
       return;
     }
     const item = recentSearches[button.dataset.open];
+    if (!item) return;
     if (item.service !== currentSettings.service) {
       if (!confirm(`Passare a ${serviceName(item.service)} per aprire ${item.title}?`)) return;
       await switchSource(item.service);
@@ -1895,18 +1921,25 @@ function bindHistory() {
 }
 
 // Candidate IDs expire on the server. Resolve only an unambiguous match.
-async function loadPanelPreview(item, fromHistory, signal) {
+async function loadPanelPreview(item, signal) {
   const preview = id => request(`/api/candidates/${encodeURIComponent(id)}/preview`, { method: "POST", signal });
-  try {
-    return await preview(item.id);
-  } catch (error) {
-    if (error.status !== 404 || !fromHistory || signal.aborted) throw error;
-    const query = item.title + " " + item.artist;
-    const { results } = await request("/api/search", { method: "POST", body: JSON.stringify({ query }), signal });
-    const matches = results.filter(result => sameRecording(item, result));
-    if (matches.length !== 1) throw new Error("Risultato scaduto. Ripeti la ricerca in Cerca.");
-    return preview(matches[0].id);
+  if (item.id) {
+    try {
+      return await preview(item.id);
+    } catch (error) {
+      if (error.status !== 404 || signal.aborted) throw error;
+    }
   }
+  const identity = item.identity || {};
+  const [catalog, entity, native] = (identity.catalog || "").split(":");
+  const ref = item.navigation?.ref?.id ? item.navigation.ref :
+    entity === item.kind ? { catalog, id: native } : {};
+  const resolved = await request("/api/catalog/resolve", { method: "POST", signal, body: JSON.stringify({
+    kind: item.kind || "track", title: item.title, artist: item.artist || "",
+    album: item.album || "", catalog: ref.catalog || "", native: ref.id || "",
+    isrc: identity.isrc || "", barcode: identity.barcode || "", duration_ms: identity.duration_ms || 0,
+  }) });
+  return preview(resolved.id);
 }
 
 async function previewCandidate(row) {
@@ -1989,8 +2022,9 @@ function openConfirmModal() {
   ], { duration: 390, easing: "cubic-bezier(.22,.74,.24,1)", fill: "both" });
 }
 
-function closeConfirmModal() {
+function closeConfirmModal({ fromHistory = false } = {}) {
   if (!confirmDialog.open || confirmDialog.classList.contains("is-leaving")) return;
+  if (!fromHistory && goBackMusicPanel()) return;
   albumPreviewRequest?.abort();
   confirmDialog.classList.add("is-leaving");
   const finish = () => {
@@ -2015,6 +2049,7 @@ function openConfirmation(row) {
   confirmIsInteractiveAlbum = true;
   confirmCandidate = row.dataset.candidate;
   const preview = JSON.parse(panel.dataset.preview);
+  recordMusicPanel({ ...searchResultMap.get(confirmCandidate), ...preview });
   confirmSheetItem = preview;
   confirmTrackNumbers = [...panel.querySelectorAll(".track-choice:checked")].map((choice) => Number(choice.value));
   if (!confirmTrackNumbers.length) {
@@ -2031,6 +2066,7 @@ function openConfirmation(row) {
     tracks: preview.tracks,
     ownership: preview.ownership,
     selectedNumbers: confirmTrackNumbers,
+    navigation: preview.navigation,
     allAlreadyOwned: Boolean(preview.already_downloaded),
     dolbyAtmos: preview.dolby_atmos,
   });
@@ -2255,6 +2291,11 @@ async function startDownload(audioFormat = "flac") {
 
 
 function showNewDownload({ id, job }, artwork) {
+  if (activeMusicRoute?.panel) {
+    const { panel: dismissed, ...route } = activeMusicRoute;
+    activeMusicRoute = route;
+    history.replaceState({ proxi: route }, "");
+  }
   if (confirmDialog.open) {
     confirmDialog.close();
     unlockBodyScroll();
@@ -2846,6 +2887,7 @@ function bindEvents() {
     else closeConfirmModal();
   });
   confirmDialog.addEventListener("click", (event) => {
+    if (event.target.closest("[data-music-artist], [data-music-panel], [data-music-search]")) return;
     const formatOverlay = confirmDialog.querySelector("#formatSheetOverlay");
     if (formatOverlay && !formatOverlay.hidden) {
       if (
@@ -2900,6 +2942,7 @@ function bindEvents() {
         artist: playBtn.dataset.artist,
         artwork_url: playBtn.dataset.artwork,
         preview_url: playBtn.dataset.previewUrl,
+        navigation: readMusicAttribute(playBtn, "musicContext")?.navigation,
       });
     }
   });
@@ -2951,13 +2994,8 @@ function bindEvents() {
     pauseArtistCarousel();
     const idx = Number(card.dataset.artistIndex);
     const artist = storeArtists[idx];
-    if (idx !== activeArtistIndex) {
-      selectArtist(idx);
-    }
-    if (artist?.name) {
-      searchInput.value = artist.name;
-      searchMusic(artist.name);
-    }
+    if (idx !== activeArtistIndex) selectArtist(idx);
+    else if (artist?.name) openMusicArtist(artist);
     scheduleResumeArtistCarousel(4000);
   });
 
@@ -3205,6 +3243,7 @@ function bindEvents() {
 
   // Store-wide click delegation (latest releases, recommended, random tracks)
   document.querySelector("#home").addEventListener("click", (event) => {
+    if (event.target.closest("[data-music-artist]")) return;
     const playBtn = event.target.closest("[data-action='play']");
     if (playBtn) {
       event.stopPropagation();
@@ -3216,6 +3255,7 @@ function bindEvents() {
           artist: item.artist,
           artwork_url: item.artwork_url,
           preview_url: item.preview_url,
+          navigation: item.navigation,
         });
       }
       return;
@@ -3238,6 +3278,7 @@ function bindEvents() {
 
   // Search results click & change delegation
   resultList.addEventListener("click", (event) => {
+    if (event.target.closest("[data-music-artist], [data-music-panel]")) return;
     const playBtn = event.target.closest(".row-play-btn, .track-mini-play");
     if (playBtn) {
       event.stopPropagation();
@@ -3247,6 +3288,8 @@ function bindEvents() {
         artist: playBtn.dataset.artist,
         artwork_url: playBtn.dataset.artwork,
         preview_url: playBtn.dataset.previewUrl,
+        navigation: readMusicAttribute(playBtn, "musicContext")?.navigation ||
+          searchResultMap.get(playBtn.closest("[data-candidate]")?.dataset.candidate)?.navigation,
       });
       return;
     }
@@ -3311,7 +3354,9 @@ function navigate(next, reset = false) {
     if (reset) window.scrollTo(0, 0);
     return;
   }
+  recordMusicScreen(next);
   offsets.set(screen, window.scrollY);
+  if (screen === "artist-page") stopArtistRequests();
   screenMotion?.cancel();
   document.getElementById(screen).hidden = true;
   screen = next;
@@ -3321,19 +3366,19 @@ function navigate(next, reset = false) {
   const banner = document.querySelector("#sessionBanner");
   if (next === "home") searchForm.before(banner);
   else if (next === "search") dedicatedForm.before(banner);
-  else document.querySelector("#activitySection").before(banner);
+  else if (next !== "artist-page") document.querySelector("#activitySection").before(banner);
   for (const link of tabs) {
-    if (link.hash === "#" + next) link.setAttribute("aria-current", "page");
+    if (link.hash === "#" + (next === "artist-page" ? "home" : next)) link.setAttribute("aria-current", "page");
     else link.removeAttribute("aria-current");
   }
   window.scrollTo(0, reset ? 0 : offsets.get(next) || 0);
   syncStoreVisibility();
-  if (!reducedMotion.matches) {
+  if (!reducedMotion.matches && next !== "artist-page") {
     screenMotion = panel.animate([
       { opacity: .25, transform: "translateY(9px)" },
       { opacity: 1, transform: "none" },
     ], { duration: 290, easing: "cubic-bezier(.22,.74,.24,1)" });
-    panel.querySelector("h1").animate([{ filter: "blur(3px)" }, { filter: "none" }], 230);
+    panel.querySelector("h1")?.animate([{ filter: "blur(3px)" }, { filter: "none" }], 230);
   }
 }
 
@@ -3354,6 +3399,7 @@ function bindDock() {
   }));
   reducedMotion.addEventListener("change", startArtistAutoAdvance);
   bindHistory();
+  bindMusicNavigation();
 }
 
 function observeSkeletons() {

@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlencode, urljoin, urlparse
 
-from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, Response, StreamingResponse
 from starlette.background import BackgroundTask
 from fastapi.staticfiles import StaticFiles
@@ -38,7 +38,7 @@ from lucidadl.session import (
     load_clearance,
 )
 
-from app.services import library_intelligence as intelligence, mornye_service
+from app.services import artist_catalog, library_intelligence as intelligence, mornye_service
 
 
 APP_DIR = Path(__file__).resolve().parent
@@ -867,6 +867,10 @@ async def _fetch_deezer_artist_info(artist_name: str, *, portrait_only: bool = F
                 artist_id = chosen.get("id")
                 picture = str(chosen.get("picture_xl") or chosen.get("picture_big") or "")
                 info["id"] = artist_id
+                exact_ids = {str(entry.get("id")) for entry in artists if isinstance(entry, dict)
+                             and entry.get("id") and _normalized_text(str(entry.get("name") or "")) == norm_key}
+                if len(exact_ids) == 1 and str(artist_id) in exact_ids:
+                    info["navigation_id"] = str(artist_id)
                 info["name"] = str(chosen.get("name") or artist_name)
                 if _is_artwork_url(picture):
                     info["picture_url"] = picture
@@ -1923,6 +1927,7 @@ def _register_candidate(
         "preview_url": item_copy.get("preview_url", ""),
         **_public_ownership(match),
         "identity": _public_identity(item_copy, kind),
+        "navigation": artist_catalog.navigation(item_copy, kind, _is_artwork_url),
         "service": service,
         "availability": {"flac": None, "atmos": None},
     }
@@ -2000,8 +2005,19 @@ _PREVIEW_AUDIO_CACHE: dict[tuple[str, str], tuple[float, bytes]] = {}
 _PREVIEW_AUDIO_TASKS: dict[tuple[str, str], asyncio.Task] = {}
 
 
-async def _load_preview_audio(title: str, artist: str) -> bytes:
-    url = await _fetch_deezer_preview(title, artist)
+async def _load_preview_audio(title: str, artist: str, deezer_id: str = "") -> bytes:
+    async def resolve(stale=None):
+        if deezer_id:
+            try:
+                native_url = await artist_catalog.deezer_preview(deezer_id, refresh=bool(stale))
+            except artist_catalog.CatalogError as exc:
+                raise HTTPException(exc.status, str(exc)) from exc
+            return native_url if _is_deezer_preview_url(native_url) else ""
+        if stale:
+            return await _fetch_deezer_preview(title, artist, force_refresh=True, stale_url=stale)
+        return await _fetch_deezer_preview(title, artist)
+
+    url = await resolve()
     if not url:
         raise HTTPException(404, "Anteprima Deezer non disponibile.")
     async with httpx.AsyncClient(timeout=15, follow_redirects=False) as client:
@@ -2009,7 +2025,7 @@ async def _load_preview_audio(title: str, artist: str) -> bytes:
             response = await _open_deezer_preview_stream(client, "GET", url, {"Accept-Encoding": "identity"})
             try:
                 if response.status_code in (401, 403, 404, 410) and not attempt:
-                    refreshed = await _fetch_deezer_preview(title, artist, force_refresh=True, stale_url=url)
+                    refreshed = await resolve(url)
                     if refreshed and refreshed != url:
                         url = refreshed
                         continue
@@ -2037,9 +2053,9 @@ async def _load_preview_audio(title: str, artist: str) -> bytes:
     raise HTTPException(502, "Anteprima non disponibile.")
 
 
-async def _cached_preview_audio(key: tuple[str, str], title: str, artist: str) -> bytes:
+async def _cached_preview_audio(key: tuple[str, str], title: str, artist: str, deezer_id: str = "") -> bytes:
     try:
-        data = await _load_preview_audio(title, artist)
+        data = await (_load_preview_audio(title, artist, deezer_id) if deezer_id else _load_preview_audio(title, artist))
         now = time.monotonic()
         for old_key, (expires, _) in list(_PREVIEW_AUDIO_CACHE.items()):
             if expires <= now:
@@ -2053,12 +2069,14 @@ async def _cached_preview_audio(key: tuple[str, str], title: str, artist: str) -
 
 
 @app.api_route("/api/preview-audio/stream", methods=["GET", "HEAD"])
-async def stream_preview_audio(request: Request, title: str, artist: str = ""):
+async def stream_preview_audio(request: Request, title: str, artist: str = "", deezer_id: str = ""):
     """Resolve public preview on demand and serve deterministic byte ranges."""
     title, artist = title.strip(), artist.strip()
     if not title or len(title) > 512 or len(artist) > 512:
         raise HTTPException(422, "Metadati anteprima non validi.")
-    key = (_normalized_text(title), _normalized_text(artist))
+    if deezer_id and not artist_catalog.identifier(deezer_id, "deezer"):
+        raise HTTPException(422, "Riferimento anteprima non valido.")
+    key = (f"deezer:{deezer_id}", "") if deezer_id else (_normalized_text(title), _normalized_text(artist))
     cached = _PREVIEW_AUDIO_CACHE.get(key)
     try:
         if cached and cached[0] > time.monotonic():
@@ -2068,7 +2086,7 @@ async def stream_preview_audio(request: Request, title: str, artist: str = ""):
             if task is None:
                 if len(_PREVIEW_AUDIO_TASKS) >= 8:
                     raise HTTPException(503, "Anteprime occupate. Riprova tra poco.")
-                task = asyncio.create_task(_cached_preview_audio(key, title, artist))
+                task = asyncio.create_task(_cached_preview_audio(key, title, artist, deezer_id))
                 # Retrieve failures even if all HTTP clients disconnect.
                 task.add_done_callback(lambda completed: None if completed.cancelled() else completed.exception())
                 _PREVIEW_AUDIO_TASKS[key] = task
@@ -2352,6 +2370,7 @@ async def _store_discover(mode: str, refresh: bool, artist: str, section: str) -
         counts = {entry["norm"]: entry["count"] for entry in library["artists"]}
         artist_cards = [
             {"name": name, "picture_url": info.get("picture_url", ""),
+             "catalog": "deezer", "id": info.get("navigation_id", ""),
              "track_count": counts.get(_normalized_text(name), 0)}
             for name, info in zip(carousel_names, artist_infos)
         ]
@@ -2603,6 +2622,117 @@ async def _store_discover(mode: str, refresh: bool, artist: str, section: str) -
             await client.aclose()
 
 
+def _artist_id(catalog: str, native: str) -> str:
+    if catalog != "deezer" or not artist_catalog.identifier(native, catalog):
+        raise HTTPException(404, "Riferimento artista non supportato.")
+    return native
+
+
+@app.get("/api/artists/resolve")
+async def artist_resolve(name: str = Query(min_length=1, max_length=160)):
+    try:
+        return {"artists": await artist_catalog.resolve_artist(name.strip(), _is_artwork_url)}
+    except artist_catalog.CatalogError as exc:
+        raise HTTPException(exc.status, str(exc)) from exc
+
+
+@app.get("/api/artists/{catalog}/{native}")
+async def artist_profile(catalog: str, native: str):
+    try:
+        return await artist_catalog.artist_part(_artist_id(catalog, native), "profile", 0, _is_artwork_url)
+    except artist_catalog.CatalogError as exc:
+        raise HTTPException(exc.status, str(exc)) from exc
+
+
+@app.get("/api/artists/{catalog}/{native}/{part}")
+async def artist_section(catalog: str, native: str, part: Literal["releases", "top", "related", "collaborations"],
+                         page: int = Query(0, ge=0, le=100)):
+    _artist_id(catalog, native)
+    try:
+        profile = await artist_catalog.artist_part(native, "profile", 0, _is_artwork_url) if part == "releases" else None
+        if part == "collaborations":
+            items, following = await artist_catalog.collaborations(native, _is_artwork_url), None
+        else:
+            items, following = await artist_catalog.artist_part(native, part, page, _is_artwork_url, profile)
+    except artist_catalog.CatalogError as exc:
+        raise HTTPException(exc.status, str(exc)) from exc
+    if part != "related":
+        items = [{
+            **{key: item[key] for key in ("kind", "title", "artist", "album", "artwork_url", "release_date", "release_type")},
+            "identity": _public_identity(item, item["kind"]),
+            "navigation": artist_catalog.navigation(item, item["kind"], _is_artwork_url),
+        } for item in items]
+    return {"items": items, "next_page": following if following is None or following <= 100 else None}
+
+
+class CatalogResolveRequest(BaseModel):
+    kind: Literal["album", "track"]
+    title: str = Field("", max_length=300)
+    artist: str = Field("", max_length=300)
+    album: str = Field("", max_length=300)
+    catalog: str = Field("", max_length=12)
+    native: str = Field("", max_length=32)
+    isrc: str = Field("", max_length=15)
+    barcode: str = Field("", max_length=14)
+    duration_ms: int = Field(0, ge=0, le=86400000)
+    candidate_id: str = Field("", max_length=32)
+
+
+@app.post("/api/catalog/resolve")
+async def resolve_catalog_item(body: CatalogResolveRequest, request: Request):
+    return await _cancel_on_disconnect(request, _resolve_catalog_item(body))
+
+
+async def _resolve_catalog_item(body):
+    service = _read_settings()["service"]
+    _prune_candidates()
+    if existing := _candidates.get(body.candidate_id):
+        if existing["service"] == service and existing["kind"] == body.kind:
+            item = existing["item"]
+            return _register_candidate(body.kind, item, service, item.get("artwork_url", ""))
+
+    native = artist_catalog.identifier(body.native, body.catalog)
+    if body.native and not native:
+        raise HTTPException(422, "Riferimento musicale non valido.")
+    lookup = body.model_dump()
+    if native:
+        lookup["catalog"] = f"{body.catalog}:{body.kind}:{native}"
+    if native and body.catalog == "deezer":
+        try:
+            item = await artist_catalog.native_deezer(body.kind, native, _is_artwork_url)
+        except artist_catalog.CatalogError as exc:
+            raise HTTPException(exc.status, str(exc)) from exc
+        if not item:
+            raise HTTPException(404, "Contenuto non trovato nel catalogo.")
+        if service == "proxi-mornye":
+            return _register_candidate(body.kind, item, service, item["artwork_url"])
+        lookup = {**lookup, **item}
+
+    if not lookup["title"] or not lookup["artist"]:
+        raise HTTPException(409, "Edizione non identificata con certezza.")
+    query = f"{lookup['title']} {lookup['artist']}"
+    if service == "proxi-mornye":
+        results = await mornye_service.search_mornye(query)
+    else:
+        client, _ = await _open_client(service)
+        try:
+            results = await client.search(query, service)
+        finally:
+            await client.aclose()
+    key = "albums" if body.kind == "album" else "tracks"
+    matches = {}
+    for item in results.get(key) or []:
+        if artist_catalog.same_publication(lookup, item, body.kind):
+            identity = intelligence.describe(item, body.kind)["catalog"] or item.get("url")
+            if identity:
+                matches[identity] = item
+    if len(matches) != 1:
+        raise HTTPException(409, "Edizione non identificata con certezza.")
+    item = next(iter(matches.values()))
+    artwork = item.get("artwork_url") or item.get("cover_url") or ""
+    return _register_candidate(body.kind, item, service, artwork if _is_artwork_url(artwork) else "")
+
+
 @app.post("/api/search")
 async def search(body: SearchRequest) -> dict[str, Any]:
     """Search tracks and albums, returning opaque IDs for safe preview steps."""
@@ -2745,6 +2875,7 @@ def _refresh_card_ownership(items):
 def _preview_track_identity(track):
     fields = {**track, **track.get("ownership_metadata", {})}
     return {**_public_identity(track, "track"),
+            "navigation": artist_catalog.navigation(track, "track", _is_artwork_url),
             "disc_number": intelligence.positive(fields.get("disc_number") or fields.get("discNumber")),
             "track_number": intelligence.positive(fields.get("track_number") or fields.get("trackNumber")),
             "explicit": fields.get("explicit")}
@@ -2764,6 +2895,12 @@ async def _preview_with_ownership(candidate_id: str, candidate: dict[str, Any]) 
         "id": candidate_id, "kind": candidate["kind"], **preview,
         "tracks": tracks, **_public_ownership(match),
         "identity": _public_identity(candidate["item"], candidate["kind"]),
+        "navigation": {
+            **artist_catalog.navigation(candidate["item"], candidate["kind"], _is_artwork_url),
+            **({"album": tracks[0]["navigation"]["album"]}
+               if candidate["kind"] == "track" and (tracks[0].get("navigation", {}).get("album") or {}).get("navigation", {}).get("ref")
+               else {}),
+        },
         "available_count": sum(track["available"] for track in tracks),
     }
 
