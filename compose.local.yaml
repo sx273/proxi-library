@@ -4,11 +4,6 @@ services:
     image: proxi-library-local:newengine-ui
     container_name: proxi-library-local
     restart: "no"
-    environment:
-      MORNYE_EXT_ALLOW_ANY_WRITE: "0"
-      PROXI_AMAZON_ATMOS_TRACE: "1"
-      PROXI_APPLE_ATMOS_TRACE: "1"
-      TS_DEBUG_VISIBLE: "1"
     build:
       target: local
       args:

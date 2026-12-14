@@ -250,7 +250,7 @@ def test_atmos_tidal_502_and_token_redaction(
     reporter = _DummyReporter()
 
     with caplog.at_level(logging.WARNING, logger="proxi-library"):
-        with pytest.raises(RuntimeError, match="HTTP 502 Bad Gateway"):
+        with pytest.raises(RuntimeError, match=r"servizio remoto non riuscito \(HTTP 502\)"):
             asyncio.run(
                 ms.download_mornye(
                     _sample_candidate("https://tidal.com/browse/track/999"),
@@ -263,8 +263,8 @@ def test_atmos_tidal_502_and_token_redaction(
 
     assert "SECRET_TOK" not in caplog.text
     assert "SECRET_TID" not in caplog.text
-    assert "upstream HTTP 502" in caplog.text
-    assert "generic 'download_failed'" in caplog.text
+    assert "servizio remoto non riuscito (HTTP 502)" in caplog.text
+    assert "download_failed" in caplog.text
 
 
 def test_atmos_both_providers_fail(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -287,7 +287,7 @@ def test_atmos_both_providers_fail(monkeypatch: pytest.MonkeyPatch, tmp_path: Pa
 
     msg = str(exc_info.value)
     assert "ext:apple-music: apple: download_failed" in msg
-    assert "ext:tidal-web: tidal: no_atmos_stream" in msg
+    assert "ext:tidal-web: formato Atmos non disponibile" in msg
     assert reporter.finished and reporter.finished[0][1] is False
 
 

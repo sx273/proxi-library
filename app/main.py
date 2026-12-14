@@ -1057,6 +1057,9 @@ class JobReporter:
         """Append a human-readable event to the job log."""
         self.job["logs"].append(str(message))
 
+    def note_atmos_outcome(self, outcome: dict[str, Any]) -> None:
+        self.job["atmos_outcome"] = outcome
+
     def begin_mornye_attempt(self, track_numbers: list[int] | None = None) -> None:
         self.job.pop("_verification_closed", None)
         self.job.pop("manual_verification_requested", None)
@@ -2999,6 +3002,8 @@ async def _run_download_serial(job, candidate, control: DownloadControl) -> None
             )
             for field in ("verification_status", "browser_error", "browser_viewer_reason"):
                 job.pop(field, None)
+            if status == "complete":
+                job.pop("atmos_outcome", None)
             job.update(status=status, files=files, error=None)
         except mornye_service.VerificationPaused as exc:
             control.check()
@@ -3261,6 +3266,7 @@ async def retry_download(job_id: str) -> dict[str, Any]:
             job.pop(field, None)
         for track in job["tracks"].values():
             track.update(status="In attesa", phase="queued", progress=None)
+        job.pop("atmos_outcome", None)
         job.update(status="queued", error=None)
         _job_controls[job_id] = DownloadControl()
         _job_tasks[job_id] = asyncio.create_task(_run_download(job_id))
@@ -3304,10 +3310,12 @@ async def _retry_partial_download(job):
     if requested:
         control = DownloadControl()
         control.retry_track_numbers = requested
+        job.pop("atmos_outcome", None)
         job.update(status="queued", error=None)
         _job_controls[job_id] = control
         _job_tasks[job_id] = asyncio.create_task(_run_download(job_id))
     else:
+        job.pop("atmos_outcome", None)
         job.update(status="complete", error=None)
         job["logs"].append("Tutti i brani mancanti sono già presenti in libreria.")
         _job_candidates.pop(job_id, None)

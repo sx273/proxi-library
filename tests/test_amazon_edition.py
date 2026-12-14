@@ -143,6 +143,7 @@ def test_only_amazon_attempt_receives_native_url(amazon, monkeypatch, tmp_path):
 
 
 def test_edition_trace_reports_rejection_verification_and_cache(amazon, monkeypatch, caplog):
+    monkeypatch.setattr(ms.logger, "propagate", True)
     monkeypatch.setenv("PROXI_AMAZON_ATMOS_TRACE", "1")
     candidate = fixture(amazon, "CERTE COSE (Jam)", "Lazza", "LOCURA (JAM)", 7)
     original = candidate["item"]["album_url"] + "?token=private#fragment"

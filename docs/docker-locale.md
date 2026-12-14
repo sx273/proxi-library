@@ -27,3 +27,8 @@ Il progetto e l’immagine locali si chiamano `proxi-library-local`. Il containe
 Le estensioni seguono installazione e aggiornamento dal registro Mornye all’avvio, come in produzione. Confrontare l’inventario stampato da `test` con quello ZimaOS. La versione Amazon di riferimento è 2.3.21. Il registro può fornire una versione successiva e lo script non forza un downgrade.
 
 Le sessioni partono vuote. Per un provider che richiede accesso, usare la procedura di autenticazione offerta dall’app o dal provider. Se la procedura apre il browser remoto, completarla nel noVNC dell’istanza locale. Il comando `curl --fail http://127.0.0.1:16067/api/access` consulta lo stato dell’accesso. Conservare cookie e sessioni esclusivamente nei dati locali e rispettare le eventuali sospensioni. Non copiare le sessioni di ZimaOS.
+
+
+I target Docker di produzione e locale usano Node 22. Le restrizioni di scrittura delle estensioni sono attive con `MORNYE_EXT_ALLOW_ANY_WRITE=0`. La finestra Chromium può essere mostrata in noVNC quando il provider richiede una verifica.
+
+Gli osservatori diagnostici sono disattivati per impostazione predefinita. Per attivarne uno durante una verifica, aggiungere la relativa variabile con valore `"1"` alla sezione `environment` del servizio in un override Compose. Le variabili disponibili sono `PROXI_AMAZON_ATMOS_TRACE`, `PROXI_APPLE_ATMOS_TRACE`, `PROXI_TIDAL_ATMOS_TRACE` e `PROXI_FLAC_TRACE`. Rimuovere l’override al termine della verifica.

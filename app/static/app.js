@@ -2350,7 +2350,36 @@ async function pollJob(jobId) {
   }
 }
 
+function atmosIssueMessage(code) {
+  return {
+    confirmed_unavailable: "Il provider ha confermato l’indisponibilità Atmos.",
+    media_not_found: "Il provider non ha trovato il contenuto audio richiesto.",
+    not_found: "Il provider ha restituito una risorsa non trovata.",
+    temporary_gateway: "Il servizio del provider ha avuto un errore temporaneo.",
+    rate_limited: "Il provider ha limitato le richieste.",
+    suspended: "Il provider è temporaneamente sospeso.",
+    authentication: "L’autenticazione presso il provider non è riuscita.",
+    verification: "La verifica richiesta dal provider non è riuscita.",
+    access_required: "Il provider richiede un’autorizzazione aggiuntiva.",
+    timeout: "Il provider non ha risposto in tempo.",
+    quality_unknown: "Il provider non ha consegnato la qualità richiesta.",
+    resolution: "Non è stato possibile verificare l’identità della pubblicazione.",
+    invalid_joc: "Il file ricevuto non ha superato la verifica Dolby Atmos JOC.",
+    validation: "Il file ricevuto non ha superato la validazione.",
+    mixed: "I tentativi presso i provider hanno avuto esiti diversi.",
+  }[code] || "Trasferimento Atmos non riuscito.";
+}
+
 function jobErrorMessage(job) {
+  if (job.format === "atmos") {
+    const code = job.atmos_outcome?.code;
+    if (job.status === "error" && code === "confirmed_unavailable") {
+      return "Ops, ci siamo sbagliati! Questo brano non è disponibile in Dolby Atmos";
+    }
+    if (code && code !== "confirmed_unavailable") return atmosIssueMessage(code);
+    if (job.verification_status === "failed") return atmosIssueMessage("verification");
+    return "Download Dolby Atmos non riuscito. Consulta i dettagli.";
+  }
   if (job.verification_status === "failed") return "La verifica automatica non è riuscita.";
   if (/quality_unavailable|no_atmos_stream/.test(job.error || "")) return "La qualità richiesta non è disponibile.";
   return "Download non riuscito. Consulta i dettagli.";
@@ -2520,7 +2549,10 @@ function jobVerificationMessage(job) {
 }
 
 function jobLogText(job) {
-  return [...(job.logs || []), job.error, job.browser_error, job.browser_viewer_reason].filter(Boolean).join("\n");
+  const atmos = (job.atmos_outcome?.attempts || []).flatMap(({ provider, issues }) =>
+    [...new Set(issues.map(({ code, http }) =>
+      `${provider} — ${atmosIssueMessage(code)}${http ? ` (HTTP ${http})` : ""}`))]);
+  return [...(job.logs || []), ...atmos, job.error, job.browser_error, job.browser_viewer_reason].filter(Boolean).join("\n");
 }
 
 /** Update the download queue with status, progress bars, and recent log lines. */
@@ -2602,6 +2634,8 @@ function renderJob(job, artwork) {
       : verification ? `<p class="job-verification">${escapeHtml(verification)}</p>` : ""}
     ${tracks}
     ${job.status === "error" ? `<p class="job-error">${escapeHtml(jobErrorMessage(job))}</p>` : ""}
+    ${job.status === "partial" && job.atmos_outcome && !job.suspended_providers?.length
+      ? `<p class="job-warning">${escapeHtml(jobErrorMessage(job))}</p>` : ""}
     <div class="job-actions">
       ${job.status === "partial" ? `<button class="text-button" type="button" data-job-action="retry" data-partial-retry${activeJobs.size ? " disabled" : ""}>Riprova brani mancanti</button>` : ""}
       ${paused ? `<button class="text-button" type="button" data-job-action="retry"${paused.can_retry && !activeJobs.size ? "" : " disabled"}>Riprova download</button>` : ""}
