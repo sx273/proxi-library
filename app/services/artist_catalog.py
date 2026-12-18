@@ -8,6 +8,8 @@ import time
 
 import httpx
 
+from app.services import provider_limits
+
 from app.services import library_intelligence as library
 
 
@@ -142,13 +144,15 @@ def deezer_item(row, kind, artwork_ok, artist=None):
 async def _fetch(path, params):
     global _retry_at
     async with _slots:
-        if time.monotonic() < _retry_at:
+        if time.monotonic() < _retry_at or provider_limits.until("deezer-catalog"):
             raise CatalogError(429, "Catalogo artista temporaneamente sospeso.")
         try:
             async with httpx.AsyncClient(timeout=7) as client:
                 response = await client.get("https://api.deezer.com" + path, params=params)
             if response.status_code == 429:
                 _suspend(response)
+            if response.status_code in (502, 503) or response.headers.get("Retry-After"):
+                provider_limits.observe("deezer-catalog", response)
             response.raise_for_status()
             payload = response.json()
         except httpx.HTTPStatusError as exc:
@@ -171,11 +175,8 @@ async def _fetch(path, params):
 
 def _suspend(response):
     global _retry_at
-    try:
-        delay = max(1, int(response.headers.get("Retry-After", "60")))
-    except ValueError:
-        delay = 60
-    _retry_at = time.monotonic() + delay
+    delay = provider_limits.observe("deezer-catalog", response, status=429)
+    _retry_at = max(_retry_at, time.monotonic() + delay)
     raise CatalogError(429, "Catalogo artista temporaneamente sospeso.")
 
 

@@ -64,7 +64,6 @@ let lastAccessStatus = {
 const activeJobs = new Set();
 const pausedJobs = new Map();
 const activeCircuitWaits = new Map();
-const jobRevisions = new Map();
 const jobActions = new Set();
 const menuSuspensions = new Map();
 const providerNames = {
@@ -207,9 +206,26 @@ async function loadSettings() {
 function applySettings(settings) {
   currentSettings = settings;
   document.querySelector("#musicFolder").value = settings.music_folder;
-  document.querySelector("#musicRootLabel").textContent = settings.music_root;
+  const storage = document.querySelector("#storageDefault");
+  fillStorageOptions(storage, false);
+  storage.value = settings.storage || "music";
+  const selected = settings.storages?.find(item => item.id === storage.value);
+  document.querySelector("#musicRootLabel").textContent = selected?.path || settings.music_root;
   document.querySelector("#folderCaption").textContent = settings.music_directory;
   syncSourceUI(settings.service);
+}
+
+function fillStorageOptions(select, forDownload) {
+  const options = [];
+  if (forDownload) options.push(new Option("Destinazione predefinita", ""));
+  for (const storage of currentSettings.storages || []) {
+    if (!storage.writable) continue;
+    const option = new Option(storage.online ? storage.id : `${storage.id} (offline)`, storage.id);
+    option.disabled = forDownload && !storage.online;
+    options.push(option);
+  }
+  options.push(new Option("Automatico · più spazio libero", "auto"));
+  select.replaceChildren(...options);
 }
 
 /** Switch provider directly from the search bar source pills. */
@@ -1358,7 +1374,7 @@ async function quickDownloadItem(item, triggerButton) {
     const preview = await request(`/api/candidates/${item.id}/preview`, { method: "POST" });
     if (screen !== originScreen || confirmPanelGeneration !== panelGeneration || confirmDialog.open
         || (triggerButton && !triggerButton.isConnected)) return;
-    if (isOwned(preview) || preview.dolby_atmos) {
+    if (isOwned(preview) || preview.dolby_atmos || preview.atmos_pending) {
       await openStoreAlbumModal(item, triggerButton, preview);
       return;
     }
@@ -1438,7 +1454,6 @@ function lightAlbum(image, fade = false) {
     const palette = sampleArtwork(image);
     if (!palette) return;
     confirmDialog.style.setProperty("--album-base", palette.base);
-    document.documentElement.style.setProperty("--album-viewport-bg", palette.base);
     confirmDialog.style.setProperty("--album-shade", palette.shade);
   });
 }
@@ -1461,7 +1476,7 @@ function revealVisible(container, selector, tracks = false) {
       const blur = order <= 8;
       target.animate([
         { opacity: 0, transform: "translateY(10px)", filter: !blur ? "none" : tracks ? "blur(3.5px)" : "blur(5.5px)" },
-        { opacity: 1, transform: "none", filter: "blur(0px)" },
+        { opacity: 1, transform: "none" },
       ], { duration: tracks ? 350 : 370, delay, fill: "backwards", easing: "cubic-bezier(.2,.8,.2,1)" });
     }
   });
@@ -1524,7 +1539,6 @@ function renderConfirmSheet({
   const updating = !forceNew && confirmDialog.open && confirmDialog.querySelector(".sheet-scroll");
   if (!updating) {
     confirmDialog.style.removeProperty("--album-base");
-    document.documentElement.style.removeProperty("--album-viewport-bg");
     confirmDialog.style.removeProperty("--album-shade");
     confirmDialog.innerHTML = `
       <div class="sheet-toolbar">
@@ -1548,6 +1562,9 @@ function renderConfirmSheet({
               <img src="/static/dolby_logo.png?v=2" alt="" class="sheet-dolby-logo">
             </button>
           </div>
+          <label class="field-label" for="downloadStorage" id="downloadStorageLabel" hidden>Destinazione
+            <select id="downloadStorage"></select>
+          </label>
           <p id="downloadPauseNotice" class="job-warning" hidden></p>
         </div>
         <div class="sheet-tracks-wrap"><div id="confirmTracks" class="sheet-tracks"></div></div>
@@ -1583,6 +1600,10 @@ function renderConfirmSheet({
   upgradeCover(hero, artworkUrl);
   confirmDialog.querySelector("#confirmTitle").textContent = title;
   confirmDialog.querySelector(".sheet-toolbar strong").textContent = title;
+  const storagePicker = confirmDialog.querySelector("#downloadStorage");
+  fillStorageOptions(storagePicker, true);
+  confirmDialog.querySelector("#downloadStorageLabel").hidden =
+    (currentSettings.storages || []).filter(storage => storage.writable).length < 2;
   confirmDialog.querySelector(".sheet-artist").innerHTML = musicArtistsMarkup({ artist, navigation });
   const subtitle = [meta, tracks && "Lossless"].filter(Boolean).map(escapeHtml);
   const albumLink = navigation?.album;
@@ -1673,6 +1694,40 @@ async function openStoreAlbumModal(item, origin, loadedPreview = null, snapshot 
       allAlreadyOwned: Boolean(preview.already_downloaded),
       dolbyAtmos: preview.dolby_atmos,
     });
+    const markAtmosTracks = numbers => {
+      if (preview.tracks.length < 2 || !numbers.length) return;
+      const subtitle = confirmDialog.querySelector("#confirmSubtitle");
+      subtitle.append(` · Atmos segnalato per ${numbers.length} di ${preview.tracks.length}`);
+      for (const number of numbers) {
+        const row = confirmDialog.querySelector(`[data-track-number="${number}"] .track-artist`);
+        if (row) row.append(" · Atmos");
+      }
+    };
+    markAtmosTracks(preview.tracks.filter(track => track.atmos_hint).map(track => track.number));
+    if (preview.atmos_pending) {
+      const status = document.createElement("span");
+      status.textContent = " · Verifica Atmos…";
+      confirmDialog.querySelector("#confirmSubtitle").append(status);
+      request(`/api/candidates/${encodeURIComponent(item.id)}/atmos`, {
+        method: "POST", signal: controller.signal,
+      }).then(result => {
+        if (!isCurrent() || result.id !== item.id) return;
+        status.remove();
+        const hinted = result.hinted_tracks || [];
+        for (const track of confirmSheetItem.tracks) {
+          if (hinted.includes(track.number)) track.atmos_hint = true;
+        }
+        markAtmosTracks(hinted);
+        confirmSheetItem.atmos_pending = false;
+        confirmSheetItem.dolby_atmos = confirmDolbyAtmos = Boolean(result.dolby_atmos);
+        confirmDialog.dataset.dolbyAtmos = String(confirmDolbyAtmos);
+        confirmDialog.querySelector('[data-choose-format="atmos"]').setAttribute("aria-hidden", String(!confirmDolbyAtmos));
+        renderMenuSuspensions();
+        if (confirmDolbyAtmos) void refreshMenuSuspension("atmos");
+      }).catch(() => {
+        if (isCurrent()) status.textContent = " · Atmos da verificare";
+      });
+    }
     if (snapshot?.panelScroll) confirmDialog.querySelector(".sheet-scroll").scrollTop = snapshot.panelScroll;
     syncPlayButtonsUI();
     void refreshVisibleOwnership();
@@ -1965,18 +2020,18 @@ async function previewCandidate(row) {
   await openStoreAlbumModal(item, row);
 }
 
+let sheetScrollSaved = false;
 function lockBodyScroll() {
-  if (document.body.classList.contains("modal-scroll-lock")) return;
+  if (sheetScrollSaved) return;
+  // A modal makes the document inert. Keep the document box in normal flow.
   lockedScrollY = window.scrollY || window.pageYOffset || 0;
-  document.body.style.top = `-${lockedScrollY}px`;
-  document.body.classList.add("modal-scroll-lock");
+  sheetScrollSaved = true;
 }
 
 function unlockBodyScroll() {
-  if (!document.body.classList.contains("modal-scroll-lock")) return;
-  document.body.classList.remove("modal-scroll-lock");
-  document.body.style.top = "";
-  window.scrollTo(0, lockedScrollY);
+  if (!sheetScrollSaved) return;
+  sheetScrollSaved = false;
+  if (window.scrollY !== lockedScrollY) window.scrollTo(0, lockedScrollY);
 }
 
 let albumMotion;
@@ -2021,8 +2076,9 @@ function openConfirmModal() {
     if (atmosphereAvailable) refreshMenuSuspension("atmos");
   }
   albumMotion?.cancel();
-  albumMotion = reducedMotion.matches ? null : confirmDialog.animate([
-    { opacity: 0, transform: "translateY(38px) scale(.987)" },
+  const surface = confirmDialog.querySelector(".sheet-header");
+  albumMotion = reducedMotion.matches || typeof surface?.animate !== "function" ? null : surface.animate([
+    { opacity: 0, transform: "translateY(12px)" },
     { opacity: 1, transform: "none" },
   ], { duration: 390, easing: "cubic-bezier(.22,.74,.24,1)", fill: "both" });
 }
@@ -2092,6 +2148,7 @@ function suspensionRemaining(state, until) {
 }
 
 function pauseText(state) {
+  if (state?.reason === "storage") return "In attesa del volume o di spazio disponibile.";
   if (!state?.sources.length) return "Tempo residuo non disponibile.";
   return state.sources.map(({ provider, until }) => {
     const name = providerNames[provider] || provider;
@@ -2179,7 +2236,7 @@ function updateSuspensionDisplay() {
     const counter = row?.querySelector("[data-job-pause]");
     if (counter) counter.textContent = state.can_retry ? "Puoi riprovare il download." : pauseText(state);
     const retry = row?.querySelector('[data-job-action="retry"]');
-    if (retry) retry.disabled = !state.can_retry || activeJobs.size > 0 || jobActions.has(id);
+    if (retry) retry.disabled = !state.can_retry || jobActions.has(id);
   }
 }
 
@@ -2294,6 +2351,7 @@ async function startDownload(audioFormat = "flac") {
       body: JSON.stringify({
         track_numbers: confirmTrackNumbers,
         format: audioFormat === "atmos" ? "atmos" : "flac",
+        storage: confirmDialog.querySelector("#downloadStorage")?.value || null,
       }),
     });
     showToast("Download avviato sul server.");
@@ -2331,7 +2389,7 @@ function showNewDownload({ id, job }, artwork) {
       row.scrollIntoView({ behavior: reducedMotion.matches ? "auto" : "smooth", block: "start" });
     }
   });
-  pollJob(id);
+  void refreshQueue();
 }
 
 function applyJobBrowserStatus(job) {
@@ -2349,7 +2407,7 @@ function applyJobBrowserStatus(job) {
   }
 }
 
-function updateJob(job) {
+function updateJob(job, notify = true) {
   applyJobBrowserStatus(job);
   if (job.status === "downloading" && job.circuit_wait?.waits?.length) {
     activeCircuitWaits.set(job.id, withLocalDeadlines(job.circuit_wait));
@@ -2367,6 +2425,7 @@ function updateJob(job) {
   if (!["complete", "partial", "error", "cancelled", "paused"].includes(job.status)) return;
   activeJobs.delete(job.id);
   updateBadge();
+  if (!notify) return;
   if (job.status === "complete" || job.status === "partial") {
     invalidateStore();
     void Promise.allSettled([loadRecent(), loadAccessStatus()]);
@@ -2379,40 +2438,92 @@ function updateJob(job) {
   }
 }
 
-const jobPolls = new Map();
+let queueRevision = -1;
+let queueStream;
+let queuePoll;
+let queueRefresh;
+let deferredQueueSnapshot;
+const queueStates = new Map();
 
-async function pollJob(jobId) {
-  if (!activeJobs.has(jobId)) return;
-  const revision = jobRevisions.get(jobId);
-  const suspensionRevision = suspensionGeneration;
-  const poll = {};
-  jobPolls.set(jobId, poll);
-  const isCurrent = () => jobPolls.get(jobId) === poll && activeJobs.has(jobId)
-    && revision === jobRevisions.get(jobId);
-  try {
-    const job = await request(`/api/jobs/${jobId}`);
-    if (isCurrent() && !jobActions.has(jobId)) {
-      if (job.status === "paused" && suspensionRevision !== suspensionGeneration) {
-        job.pause = { ...job.pause, can_retry: false };
-        updateJob(job);
-        if (!document.hidden) refreshPausedJob(job.id);
-      } else {
-        updateJob(job);
-      }
+function applyQueue(snapshot) {
+  if (!Array.isArray(snapshot.jobs) || snapshot.revision <= queueRevision) return;
+  if (jobActions.size) {
+    if (!deferredQueueSnapshot || snapshot.revision > deferredQueueSnapshot.revision) {
+      deferredQueueSnapshot = snapshot;
     }
-  } catch (error) {
-    if (isCurrent()) {
-      showToast(error.message);
-      loadAccessStatus();
-    }
-  } finally {
-    if (jobPolls.get(jobId) === poll) {
-      if (!activeJobs.has(jobId)) jobPolls.delete(jobId);
-      else setTimeout(() => {
-        if (jobPolls.get(jobId) === poll) pollJob(jobId);
-      }, 1200);
+    return;
+  }
+  deferredQueueSnapshot = undefined;
+  queueRevision = snapshot.revision;
+  const ids = new Set(snapshot.jobs.map(job => job.id));
+  for (const id of queueStates.keys()) {
+    if (ids.has(id)) continue;
+    document.querySelector(`[data-job="${id}"]`)?.remove();
+    [queueStates, pausedJobs, activeCircuitWaits, activeJobs].forEach(collection => collection.delete(id));
+  }
+  for (const job of snapshot.jobs) {
+    const previous = queueStates.get(job.id);
+    queueStates.set(job.id, job.status);
+    if (["queued", "downloading", "cancelling"].includes(job.status)) activeJobs.add(job.id);
+    updateJob(job, previous !== undefined && previous !== job.status);
+  }
+  const focused = document.activeElement;
+  const groups = [
+    [document.querySelector("#activeJobList"), snapshot.jobs.filter(job => isActiveDownload(job.status))],
+    [document.querySelector("#jobList"), [
+      ...snapshot.jobs.filter(job => job.status === "queued"),
+      ...snapshot.jobs.filter(job => job.status !== "queued" && !isActiveDownload(job.status)).reverse(),
+    ]],
+  ];
+  for (const [list, jobs] of groups) {
+    const queued = jobs.filter(job => job.status === "queued");
+    let next = list.firstElementChild;
+    for (const job of jobs) {
+      const row = list.querySelector(`[data-job="${job.id}"]`);
+      if (row !== next) list.insertBefore(row, next);
+      next = row.nextElementSibling;
+      const index = queued.indexOf(job);
+      const up = row.querySelector('[data-job-action="up"]');
+      const down = row.querySelector('[data-job-action="down"]');
+      if (up) up.setAttribute("aria-disabled", String(index <= 0));
+      if (down) down.setAttribute("aria-disabled", String(index < 0 || index === queued.length - 1));
     }
   }
+  if (focused?.isConnected && document.activeElement !== focused && focused.closest("#activitySection")) {
+    focused.focus({ preventScroll: true });
+  }
+  document.querySelector("#activeDownloadsHeading").hidden = !groups[0][1].length;
+  document.querySelector("#emptyJobs").hidden = Boolean(groups[1][1].length);
+  followDownloadLink();
+  updateBadge();
+}
+
+function refreshQueue() {
+  if (!queueRefresh) {
+    queueRefresh = request("/api/jobs").then(applyQueue).catch(() => {}).finally(() => {
+      queueRefresh = undefined;
+    });
+  }
+  return queueRefresh;
+}
+
+function connectQueue() {
+  void refreshQueue();
+  if (typeof EventSource === "function") {
+    queueStream = new EventSource("/api/jobs/events");
+    queueStream.onmessage = event => applyQueue(JSON.parse(event.data));
+    queueStream.onopen = () => {
+      clearInterval(queuePoll);
+      queuePoll = undefined;
+    };
+    queueStream.onerror = startQueuePolling;
+  } else {
+    startQueuePolling();
+  }
+}
+
+function startQueuePolling() {
+  if (queuePoll === undefined) queuePoll = setInterval(refreshQueue, 1800);
 }
 
 function atmosIssueMessage(code) {
@@ -2457,19 +2568,17 @@ async function actOnJob(button) {
   if (!row) return;
   const id = row.dataset.job;
   const action = button.dataset.jobAction;
-  if (jobActions.has(id)) return;
+  if (jobActions.has(id) || button.getAttribute("aria-disabled") === "true") return;
   if (action === "cancel" && !window.confirm("Annullare il download?")) return;
   jobActions.add(id);
-  jobRevisions.set(id, (jobRevisions.get(id) || 0) + 1);
   button.disabled = true;
   try {
     if (action === "remove") {
       await request(`/api/jobs/${id}`, { method: "DELETE" });
       row.remove();
-      const list = document.querySelector("#jobList");
-      if (!list.children.length) list.innerHTML = '<p class="empty-state">Nessun download in corso.</p>';
-      jobRevisions.delete(id);
-      jobPolls.delete(id);
+      queueStates.delete(id);
+    } else if (action === "up" || action === "down") {
+      await request(`/api/jobs/${id}/move/${action}`, { method: "POST" });
     } else {
       const result = await request(`/api/jobs/${id}/${action}`, { method: "POST" });
       if (action === "retry" && result.job.status === "queued") showNewDownload(result);
@@ -2481,7 +2590,9 @@ async function actOnJob(button) {
     if (action === "retry" && pausedJobs.has(id)) refreshPausedJob(id);
   } finally {
     jobActions.delete(id);
-    button.disabled = button.hasAttribute("data-partial-retry") && activeJobs.size > 0;
+    if (!jobActions.size && deferredQueueSnapshot) applyQueue(deferredQueueSnapshot);
+    void refreshQueue();
+    button.disabled = false;
   }
 }
 
@@ -2511,13 +2622,15 @@ function currentJobTrack(job, previous) {
     phase,
     transferring,
     percent: transferring && Number.isFinite(track.progress) ? track.progress : null,
+    speed: transferring ? speedLabel(track.bytes_per_second) : "",
+    provider: downloadProvider(track?.provider),
   };
 }
 
 function renderActiveTrack(row, frame) {
   const layer = row.querySelector(".job-playing-track");
   const changed = Boolean(layer.dataset.track) && layer.dataset.track !== frame.key;
-  if (changed) {
+  if (changed && typeof layer.getAnimations === "function" && typeof layer.animate === "function") {
     layer.getAnimations().forEach(animation => animation.cancel());
     row.querySelector(".job-outgoing-track")?.remove();
     if (!reducedMotion.matches) {
@@ -2526,12 +2639,12 @@ function renderActiveTrack(row, frame) {
       outgoing.setAttribute("aria-hidden", "true");
       layer.after(outgoing);
       outgoing.animate([
-        { opacity: 1, transform: "translateY(0) scale(1)", filter: "blur(0px)" },
-        { opacity: 0, transform: "translateY(-65%) scale(.91)", filter: "blur(7px)" },
+        { opacity: 1, transform: "translateY(0) scale(1)" },
+        { opacity: 0, transform: "translateY(-65%) scale(.91)" },
       ], { duration: 430, easing: "cubic-bezier(.22,.74,.24,1)", fill: "forwards" }).onfinish = () => outgoing.remove();
       layer.animate([
-        { opacity: 0, transform: "translateY(65%) scale(.91)", filter: "blur(7px)" },
-        { opacity: 1, transform: "translateY(0) scale(1)", filter: "blur(0px)" },
+        { opacity: 0, transform: "translateY(65%) scale(.91)" },
+        { opacity: 1, transform: "translateY(0) scale(1)" },
       ], { duration: 460, easing: "cubic-bezier(.22,.74,.24,1)" });
     }
   }
@@ -2547,7 +2660,7 @@ function renderActiveTrack(row, frame) {
   meter.querySelector("span").style.transform = frame.transferring && frame.percent === null
     ? "" : `scaleX(${(frame.percent ?? 0) / 100})`;
   const detail = layer.querySelector(".job-playing-detail");
-  detail.textContent = frame.percent === null ? "" : `${frame.percent}%`;
+  detail.textContent = [frame.provider, frame.speed, frame.percent === null ? "" : `${frame.percent}%`].filter(Boolean).join(" · ");
   row.querySelector(".job-playing-counter").textContent = frame.album
     ? `${frame.transferred}/${frame.total}` : "";
 }
@@ -2555,6 +2668,7 @@ function renderActiveTrack(row, frame) {
 function renderActiveJob(row, job) {
   const album = job.kind === "album" || job.track_numbers?.length > 1;
   if (!row.hasAttribute("data-active-card")) {
+    row.terminalKey = undefined;
     row.setAttribute("data-active-card", "");
     row.innerHTML = `
       <div class="job-active-heading">
@@ -2574,14 +2688,17 @@ function renderActiveJob(row, job) {
         </div>
         ${album ? '<span class="job-playing-counter" aria-label="Trasferimenti completati"></span>' : '<span class="job-playing-counter" hidden></span>'}
       </div>
-      <p class="job-warning" hidden>Verifica temporaneamente sospesa. <span data-job-pause></span></p>
+      <p class="job-warning" hidden>Download sospeso. <span data-job-pause></span></p>
       <p class="job-warning" data-circuit-warning hidden>Provider temporaneamente indisponibile. Mornye è in attesa. <span data-job-circuit></span></p>
       <p class="job-verification" hidden></p>
       <div class="job-actions">
+        <button class="text-button queue-order" type="button" data-job-action="up" aria-label="Sposta su nella coda">↑</button>
+        <button class="text-button queue-order" type="button" data-job-action="down" aria-label="Sposta giù nella coda">↓</button>
         <button class="text-button" type="button" data-job-action="retry" hidden>Riprova download</button>
         <button class="text-button" type="button" data-job-action="cancel">Annulla download</button>
       </div>
-      <details class="job-details" hidden><summary>Dettagli</summary><pre class="job-log"></pre></details>`;
+      <details class="job-details download-tracks"><summary>Tracce</summary><ol></ol></details>
+      <details class="job-details download-logs" hidden><summary>Dettagli</summary><pre class="job-log"></pre></details>`;
   }
   renderActiveTrack(row, currentJobTrack(job, row.querySelector(".job-playing-track").dataset.track));
   const paused = pausedJobs.get(job.id);
@@ -2598,12 +2715,14 @@ function renderActiveJob(row, job) {
   verification.hidden = Boolean(paused) || !verification.textContent;
   const retry = row.querySelector('[data-job-action="retry"]');
   retry.hidden = !paused;
-  retry.disabled = !paused?.can_retry || activeJobs.size > 0 || jobActions.has(job.id);
+  retry.disabled = !paused?.can_retry || jobActions.has(job.id);
   const cancel = row.querySelector('[data-job-action="cancel"]');
   cancel.hidden = job.status === "cancelling" || job.can_cancel === false;
   cancel.disabled = jobActions.has(job.id);
   const logs = jobLogText(job);
-  row.querySelector("details").hidden = !logs;
+  row.querySelector(".download-logs").hidden = !logs;
+  row.querySelectorAll(".queue-order").forEach(button => { button.hidden = job.status !== "queued"; });
+  renderDownloadTracks(row, job);
   row.querySelector(".job-log").textContent = logs;
   return row;
 }
@@ -2627,12 +2746,57 @@ function jobLogText(job) {
   return [...(job.logs || []), ...atmos, job.error, job.browser_error, job.browser_viewer_reason].filter(Boolean).join("\n");
 }
 
+const isActiveDownload = status => !["queued", "complete", "partial", "error", "cancelled"].includes(status);
+const downloadProvider = provider => provider ? (providerNames[provider] || providerNames[`ext:${provider}`] || provider) : "";
+
+function speedLabel(bytes) {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "";
+  return bytes >= 1024 ** 2 ? `${(bytes / 1024 ** 2).toFixed(1)} MiB/s` : `${Math.round(bytes / 1024)} KiB/s`;
+}
+
+function renderDownloadTracks(row, job) {
+  const panel = row.querySelector(".download-tracks");
+  const list = panel.querySelector("ol");
+  const tracks = Object.values(job.tracks || {});
+  panel.hidden = !tracks.length;
+  if (list.children.length !== tracks.length) {
+    list.replaceChildren(...tracks.map(() => {
+      const item = document.createElement("li");
+      item.innerHTML = '<strong></strong><span></span><progress max="100"></progress>';
+      return item;
+    }));
+  }
+  tracks.forEach((track, index) => {
+    const [title, status, bar] = list.children[index].children;
+    title.textContent = track.label || track.title;
+    status.textContent = [track.status, downloadProvider(track.provider),
+      track.phase === "downloading" ? speedLabel(track.bytes_per_second) : ""].filter(Boolean).join(" · ");
+    bar.setAttribute("aria-label", track.title || track.label || "Traccia");
+    bar.hidden = !["downloading", "transferred"].includes(track.phase) && !Number.isFinite(track.progress);
+    if (track.phase === "transferred") bar.value = 100;
+    else if (Number.isFinite(track.progress)) bar.value = track.progress;
+    else bar.removeAttribute("value");
+  });
+}
+
+let linkedDownload;
+function followDownloadLink() {
+  const id = new URLSearchParams(location.hash.split("?")[1]).get("job");
+  if (screen !== "downloads" || !id || id === linkedDownload || !/^[a-zA-Z0-9_-]+$/.test(id)) return;
+  const row = document.querySelector(`#activitySection [data-job="${id}"]`);
+  if (!row) return;
+  linkedDownload = id;
+  row.tabIndex = -1;
+  row.focus({ preventScroll: true });
+  row.scrollIntoView({ block: "nearest" });
+}
+
 /** Update the download queue with status, progress bars, and recent log lines. */
 function renderJob(job, artwork) {
   const section = document.querySelector("#activitySection");
-  const list = document.querySelector("#jobList");
+  const list = document.querySelector(isActiveDownload(job.status) ? "#activeJobList" : "#jobList");
   section.hidden = false;
-  let row = list.querySelector(`[data-job="${job.id}"]`);
+  let row = section.querySelector(`[data-job="${job.id}"]`);
   if (!row) {
     list.querySelector(".empty-state")?.remove();
     row = document.createElement("article");
@@ -2640,11 +2804,15 @@ function renderJob(job, artwork) {
     row.dataset.job = job.id;
     list.prepend(row);
   }
-  if (artwork) row.dataset.artwork = artwork;
+  if (row.parentElement !== list) list.append(row);
+  if (artwork || job.artwork_url) row.dataset.artwork = artwork || job.artwork_url;
   if (!["complete", "partial", "error", "cancelled"].includes(job.status)) {
     row.dataset.state = job.status;
     return renderActiveJob(row, job);
   }
+  const terminalKey = JSON.stringify([job.status, job.tracks, job.error, job.logs]);
+  if (row.terminalKey === terminalKey) return row;
+  row.terminalKey = terminalKey;
   row.removeAttribute("data-active-card");
   const cover = row.querySelector(".artwork-frame");
   const allTracks = Object.values(job.tracks || {});
@@ -2709,8 +2877,8 @@ function renderJob(job, artwork) {
     ${job.status === "partial" && job.atmos_outcome && !job.suspended_providers?.length
       ? `<p class="job-warning">${escapeHtml(jobErrorMessage(job))}</p>` : ""}
     <div class="job-actions">
-      ${job.status === "partial" ? `<button class="text-button" type="button" data-job-action="retry" data-partial-retry${activeJobs.size ? " disabled" : ""}>Riprova brani mancanti</button>` : ""}
-      ${paused ? `<button class="text-button" type="button" data-job-action="retry"${paused.can_retry && !activeJobs.size ? "" : " disabled"}>Riprova download</button>` : ""}
+      ${job.status === "partial" ? `<button class="text-button" type="button" data-job-action="retry" data-partial-retry>Riprova brani mancanti</button>` : ""}
+      ${paused ? `<button class="text-button" type="button" data-job-action="retry"${paused.can_retry ? "" : " disabled"}>Riprova download</button>` : ""}
       ${terminal
         ? '<button class="text-button" type="button" data-job-action="remove">Rimuovi</button>'
         : job.status !== "cancelling" && job.can_cancel !== false
@@ -2743,6 +2911,7 @@ async function openSettings() {
   try {
     await loadSettings();
     settingsDialog.showModal();
+    void prepareNotifications();
     document.querySelector("#settingsMessage").textContent = "";
     await syncPrepareStatus();
   } catch (error) {
@@ -2801,6 +2970,7 @@ async function saveSettings(event) {
   const message = document.querySelector("#settingsMessage");
   const previousService = currentSettings.service;
   const previousFolder = currentSettings.music_folder;
+  const previousStorage = currentSettings.storage;
   message.textContent = "Salvataggio...";
   try {
     const updated = await request("/api/settings", {
@@ -2808,6 +2978,7 @@ async function saveSettings(event) {
       body: JSON.stringify({
         service: document.querySelector("#serviceSelect").value,
         music_folder: document.querySelector("#musicFolder").value,
+        storage: document.querySelector("#storageDefault").value,
       }),
     });
     applySettings(updated);
@@ -2817,7 +2988,7 @@ async function saveSettings(event) {
       clearSearchResultsUI();
       loadAccessStatus();
     }
-    if (currentSettings.service !== previousService || currentSettings.music_folder !== previousFolder) {
+    if (currentSettings.service !== previousService || currentSettings.music_folder !== previousFolder || currentSettings.storage !== previousStorage) {
       loadStoreDiscover({ refresh: true });
     }
   } catch (error) {
@@ -3404,8 +3575,10 @@ function navigate(next, reset = false) {
   }
   window.scrollTo(0, reset ? 0 : offsets.get(next) || 0);
   syncStoreVisibility();
-  if (!reducedMotion.matches && next !== "artist-page") {
-    screenMotion = panel.animate([
+  if (next === "home") void loadFollowedReleases();
+  const entrance = next === "downloads" ? panel.querySelector("h1") : panel;
+  if (!reducedMotion.matches && next !== "artist-page" && typeof entrance?.animate === "function") {
+    screenMotion = entrance.animate([
       { opacity: .25, transform: "translateY(9px)" },
       { opacity: 1, transform: "none" },
     ], { duration: 290, easing: "cubic-bezier(.22,.74,.24,1)" });
@@ -3418,7 +3591,7 @@ function updateBadge() {
   badge.hidden = !activeJobs.size;
   badge.textContent = String(activeJobs.size);
   for (const button of document.querySelectorAll("[data-partial-retry]")) {
-    button.disabled = activeJobs.size > 0;
+    button.disabled = jobActions.has(button.closest("[data-job]")?.dataset.job);
   }
 }
 
@@ -3501,13 +3674,26 @@ function fadeSkeletons(container) {
 }
 
 /** Initialize dashboard data and Store discovery. */
+function openNotificationLink() {
+  const [route, query] = location.hash.slice(1).split("?");
+  if (route === "downloads") {
+    navigate("downloads");
+    followDownloadLink();
+  } else if (route === "release") {
+    void openFollowedReleaseLink(query);
+  } else {
+    linkedDownload = undefined;
+    openedReleaseLink = undefined;
+  }
+}
+
 async function initialize() {
   observeSkeletons();
   bindDock();
   initSplash();
   prepareStoreSkeletons();
   watchStoreVisibility();
-  document.querySelector("#jobList").addEventListener("click", (event) => {
+  document.querySelector("#activitySection").addEventListener("click", (event) => {
     const button = event.target.closest("[data-job-action]");
     if (button) actOnJob(button);
   });
@@ -3530,11 +3716,23 @@ async function initialize() {
     });
   }
   bindEvents();
+  bindNotifications();
+  window.addEventListener("hashchange", openNotificationLink);
+  openNotificationLink();
+  connectQueue();
+  window.addEventListener("online", refreshQueue);
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) {
+      void refreshQueue();
+      if (screen === "home") void loadFollowedReleases();
+    }
+  });
   window.addEventListener("online", loadAccessStatus);
   window.addEventListener("offline", loadAccessStatus);
   setInterval(loadAccessStatus, 20000);
   loadSettings().then(() => loadStoreDiscover()).catch((error) => showToast(error.message));
   loadRecent().catch((error) => showToast(error.message));
+  void loadFollowedReleases();
   loadAccessStatus();
 }
 

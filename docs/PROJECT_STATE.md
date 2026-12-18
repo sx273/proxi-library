@@ -1,0 +1,98 @@
+# Stato della revisione
+
+Le Fasi 1–5 sono completate e verificate nell’ambiente locale. Le Fasi 6–8 sono implementate e verificate nell’ambiente Docker locale.
+
+## Fase 1 completata nell’ambiente locale
+
+Base Git `newEngine-ui:d2481f4`. Riferimento precedente `newEngine:2b2b5b6`. La working tree contiene i cambiamenti delle Fasi 1–5. `artist_experience_plan.txt`, `artist_page_mockup.PNG` e `diagnostica_atmos.py` restano file locali preservati.
+
+- Piano e matrice iOS, Android e desktop in REVISION_PLAN.md, con decisioni in DECISIONS.md e criteri in REGRESSION_CASES.md.
+- Copia originale del rapporto in `docs/private/`, modalità 0400 ed esclusioni Git e Docker. Registro iniziale con 545 ID in BUG_TRIAGE.md.
+- Mornye-Python 2.3.6 fissato nelle dipendenze Docker. Manifest di 15 estensioni rilevati nel container fermo. Bugs Music 2.0.7 confermato. I manifest identificano la fotografia di riferimento, i bundle completi non sono archiviati.
+- Tre ambienti temporanei Docker, senza rete esterna e con volumi effimeri. Benchmark eseguiti per GET HTML e fixture di dieci tracce. Valori e limiti in BENCHMARKS.md.
+- Diagnostica temporale opzionale con `PROXI_TIMING=1`. I tempi del tentativo Mornye comprendono anche attese ed elaborazioni interne.
+- Suite Python offline con profilo vuoto sul commit base e sulla copia di lavoro. In entrambi i casi 174 passati e 4 falliti perché Utilities non è installata. Con il solo codice Utilities 1.1.8 in un profilo temporaneo, 178 Python e 6 JavaScript passati sia sul commit base sia sulla copia di lavoro. Per la copia di lavoro la diagnostica era attiva. Restano 8 avvisi FastAPI sulle API startup/shutdown deprecate.
+- Validazione fsguard e netguard in Docker tramite preload delle guardie installate. Scrittura consentita nel percorso autorizzato, scrittura esterna bloccata e connessione loopback bloccata dalla guardia. Il controllo verifica questi comportamenti in isolamento.
+- Produzione ZimaOS e libreria reale intatte. Nessun download musicale, commit o push.
+
+Le prove su dispositivi iOS e Android, il profilo con provider attivi e i tempi audio end-to-end appartengono alle fasi pertinenti. Qualsiasi prova reale resta subordinata alla verifica di Retry-After anche nei retry interni.
+
+## Fase 2 completata nell’ambiente locale
+
+La fixture ha riprodotto i duplicati prima della correzione. Il fallback ritentava la traccia incerta e il passaggio finale pubblicava sia il FLAC incerto sia quello associato quando avevano hash diversi.
+
+- L’associazione usa prove tecniche e di identità, accetta variazioni editoriali compatibili e rifiuta le varianti incompatibili. Il fallback chiede solo tracce rimaste senza un risultato affidabile.
+- Il publisher riusa ricevute per registrazione e formato all’interno della destinazione e riconosce i file preesistenti con identità leggibile nello stesso album. Se manca un identificativo stabile il riscontro è limitato a edizione e posizione compatibili. Il lock di pubblicazione non prenota il trasferimento tra due job simultanei.
+- I risultati incerti sono recuperabili fuori dall’indice. Lo staging, il journal e i link atomici proteggono audio ed LRC, anche quando due pubblicazioni si sovrappongono. La destinazione deve supportare hard link, flock e fsync. La ripresa viene verificata dopo un’interruzione simulata, senza prove live sulla topologia di storage ZimaOS.
+- Build incrementale `proxi-library-phase2:verify` su Mornye 2.3.6 e smoke HTTP nell’immagine locale, con startup delle estensioni escluso. Suite offline con Utilities e diagnostica attiva, 188 Python e 6 JavaScript passati. Restano 8 avvisi FastAPI sulle API startup/shutdown. Dettagli in REGRESSION_CASES.md e BENCHMARKS.md. UI invariata, prove iOS/Android su dispositivi rinviate alle fasi pertinenti.
+
+## Fase 3 · Tracklist e arricchimento
+
+Preview Mornye con cache di 60 s e ricerca con TTL di 15 s. Le richieste uguali condividono il lavoro e l’ownership viene ricalcolata. La verifica Atmos supplementare parte dopo il rendering e aggiorna solo il pannello corrente. Le azioni rapide che attendono la verifica aprono il pannello con FLAC disponibile. Test mirati in Docker con Utilities, 22 Python e 6 JavaScript superati.
+
+## Fase 4 · Motore Mornye
+
+Test mirati offline con Utilities, 136 Python e 6 JavaScript superati. Amazon Atmos usa direttamente DownloadService senza aprire un secondo client. Il report Atmos evita una scansione ricorsiva inutilizzata. Il percorso FLAC limita l’associazione dei candidati e controlla i riferimenti parziali. La validazione JOC/dec3 rimane obbligatoria. Il pannello mostra la copertura segnalata per traccia. Getting Older è il riferimento positivo. LOCURA (Jam) è il caso negativo e FERITE il caso parziale, secondo le indicazioni dell’utente.
+
+## Fase 5 · Sospensioni
+
+Test mirati su attese, circuito, catalogo ed esiti Atmos, 57 Python e 7 JavaScript. Dopo l’aggiunta delle verifiche sul client HTTP Mornye e sul preload del bridge, 10 test Python del registro e 8 JavaScript superati. HTTP 429 con Retry-After di 10700 secondi mantiene la scadenza oltre 300 e 900 secondi. Il controllo si applica al client Python nativo, al limite globale, al bridge Node HTTP/HTTPS e al catalogo. Il test di riavvio ricrea il limiter e svuota la memoria del registro.
+
+
+## Chiusura del blocco 3–5
+
+Suite offline finale con Utilities e diagnostica attiva, 205 Python e 8 JavaScript passati. Restano 8 avvisi FastAPI sulle API startup/shutdown. Immagine Docker incrementale `proxi-library-phase5:verify`, id `sha256:c03757bc00762929f96183e8396abe400bb82e9435bbf041a748609911951762`. Smoke HTTP della dashboard riuscito con startup delle estensioni escluso. Controlli fsguard, netguard e integrazione del preload superati. Il benchmark del probe differito registra 13,622 ms contro 114,527 ms con 100 ms di latenza supplementare artificiale. Vedere BENCHMARKS.md per le altre misure e DECISIONS.md per le dipendenze dalle API interne Mornye.
+
+Il riferimento per le modifiche locali resta d2481f4. La suite mobile usa Chromium emulato. I test su dispositivi fisici e i download reali devono ancora essere svolti. Prima di prove reali verificare i trasporti effettivi dei provider e dei servizi di firma, compresa la propagazione degli header Retry-After.
+
+## Limitazioni residue
+
+- I benchmark sono sintetici. Restano da misurare i download end-to-end e da verificare la disponibilità reale dei provider e la compatibilità su dispositivi iOS e Android fisici.
+- Prima di prove reali verificare i trasporti specifici delle estensioni, i servizi di firma e la propagazione di Retry-After ai retry interni. Rivalidare le integrazioni con le API interne prima di aggiornare Mornye.
+- Lo storage reale di ZimaOS resta da verificare per hard link, flock e fsync. La pubblicazione protegge i file. Il blocco 6–8 aggiunge le prenotazioni dei trasferimenti tra job.
+
+## Fase 6 · Coda persistente
+
+SQLite registra le tracce, le selezioni, le transizioni, le prenotazioni e le revisioni. L’esecutore mantiene in memoria i task e i controlli di cancellazione. Un lock del profilo impedisce a due esecutori di usare la stessa coda. Al riavvio i job interrotti tornano in coda, le cancellazioni pendenti si chiudono e le ricevute di pubblicazione evitano di trasferire di nuovo i file già pubblicati. Snapshot HTTP, SSE con revisioni e polling consentono riapertura e sincronizzazione tra dispositivi.
+
+JobQueue e JobControl nativi gestiscono le transizioni e il conteggio dei risultati del proprio worker. QueueService gestisce richieste e repository Mornye. Le prenotazioni transazionali su registrazione e formato, la riconciliazione delle ricevute Proxi e i job Lucida richiedono un’unità transazionale comune. SQLite Proxi la fornisce e il trasferimento Mornye continua a usare le API native. I test mirati hanno verificato invii concorrenti, riapertura, cancellazione e rifiuto delle prenotazioni sovrapposte.
+
+## Fase 7 · Libreria su più volumi
+
+L’indice SQLite usa radici esplicite e dà precedenza alle radici annidate. Il volume offline o sostituito conserva i suoi record e interrompe la verifica di presenza. Ogni job mantiene destinazione e identità del volume, con controlli prima della creazione della cartella e durante la pubblicazione. La scelta automatica è opzionale. L’ammissione del job riserva spazio per dispositivo e il worker ricontrolla lo spazio effettivo. I test mirati coprono l’indice al riavvio, radici annidate, sostituzione del volume con contenuto e riconnessione. Vedere docker-locale.md per i mount.
+
+## Fase 8 · Concorrenza
+
+I limiti per album, tracce, singolo provider e validazione si configurano via ambiente. Il valore predefinito resta un album. Il limite nativo Mornye e quello Lucida governano i trasferimenti per traccia. Il bridge, il broadcaster e la verifica browser Mornye sono condivisi, quindi i tentativi nativi usano una sola sezione di trasferimento. La validazione e la pubblicazione di un album possono proseguire mentre parte il trasferimento di un altro. I job Lucida usano staging e stato temporanei isolati, la stessa validazione FLAC e lo stesso publisher di Mornye. Il limite Amazon è condiviso tra i motori e i retry Lucida consultano le scadenze prima di ogni richiesta HTTP.
+
+I test mirati coprono due job attivi, prenotazioni atomiche per registrazione e spazio, cancellazione e scadenza del provider rivalutata dopo l'attesa dello slot. Vedere BENCHMARKS.md per le misure sintetiche.
+
+## Chiusura del blocco 6–8
+
+Suite offline finale con Mornye 2.3.6 e profilo Utilities isolato, 214 Python e 8 JavaScript superati. Restano 12 avvisi FastAPI sulle API startup/shutdown. Build Docker del target locale e build incrementale completate. Smoke su HTTP e Chromium mobile emulato con SSE, polling e riapertura. Controlli fsguard e netguard superati. La fixture Lucida ha validato due FLAC sintetici e ritentato soltanto il brano mancante.
+
+Su due album sintetici da dieci tracce la mediana è 218,98 ms con un job attivo e 171,99 ms con due. La pubblicazione di dieci FLAC con LRC su tmpfs ha mediana 10,054 ms. I risultati si riferiscono a fixture e container locali. Restano da verificare provider e trasporti effettivi, iOS Safari e PWA e Android su dispositivi fisici, ZimaOS/Navidrome e la riattivazione dello storage sulla topologia reale. Un mount con identificativo dispositivo/inode diverso resta sospeso anche quando il percorso è identico.
+
+## Fase 9 · Download Liquid Glass
+
+La schermata usa lo snapshot della coda per mostrare gli album in corso e l’elenco dei job. Il riordino agisce sulla priorità persistente dei soli job in coda. I pannelli mostrano le tracce, gli stati, i provider esposti dal motore, i progressi e le velocità quando disponibili. Il test mirato SQLite verifica la revisione e l’ordine dopo riapertura. Le prove browser end-to-end sono nella verifica finale del blocco.
+
+## Fase 10 · Web Push
+
+Il registro notifiche e l’outbox SQLite condividono la transazione di fine job. Le preferenze valgono per la sottoscrizione del dispositivo. Servono un’origine HTTPS privata, una chiave VAPID persistente e il permesso del browser. Il worker usa Web Push con payload cifrato, elimina le sottoscrizioni scadute e rispetta Retry-After. Le notifiche puntano al job e il service worker può aprire l’app a finestra chiusa. I test mirati coprono il riavvio del dispatcher, opt-in per categoria, origine, endpoint, deduplicazione e consegna simulata al service worker.
+
+### Inizializzazione VAPID su AppData vuota
+
+Con Web Push configurato, il primo avvio genera una chiave P-256 nel percorso persistente indicato da PROXI_VAPID_KEY_FILE. Il file viene scritto con permessi 0600 e pubblicato atomicamente senza sostituire una chiave esistente. Una chiave invalida lascia Web Push disattivato. Nel Compose ZimaOS il percorso predefinito è /data/vapid/private.pem, sotto il mount AppData esistente. I test Docker isolati verificano il primo avvio, un secondo processo sullo stesso volume, gli avvii concorrenti, il riuso della chiave esistente e il comportamento con configurazione assente o incompleta.
+
+## Fase 11 · Artist Follow
+
+Gli artisti seguiti e le uscite rilevate sono persistenti. Il worker riusa il catalogo Deezer e la cache dell’Artist Experience con intervallo di 15 minuti per artista e rispetta le sospensioni. Il primo controllo registra le uscite già visibili del giorno del follow. Le date precedenti sono escluse. Le nuove uscite compaiono nella Home e generano una notifica con link alla pubblicazione quando il dispositivo lo consente. I test mirati coprono baseline, intervallo, duplicati di ID o UPC e unfollow.
+
+## Chiusura del blocco 9–11
+
+Le Fasi 9–11 sono implementate e verificate nell’ambiente Docker locale. La suite offline con Mornye 2.3.6 e Utilities ha superato 219 test Python e 9 JavaScript. Restano 20 avvisi FastAPI sulle API startup/shutdown. Build incrementale proxi-library-phase11:verify da proxi-library-phase8:incremental, digest sha256:0a34a2192bbe2264723da10b6c7e7a8f602601179d2f02ab289294932b5581d2. Controlli fsguard e netguard superati.
+
+Lo smoke Chromium desktop e mobile emulato su HTTPS locale ha verificato SSE, polling, riordino da tastiera, annullamento, Artist Follow, Home, link diretti e consegna push sintetica via DevTools senza schede dell’app aperte. Le fixture hanno verificato cifratura VAPID, deduplicazione, filtri di origine e rispetto di Retry-After. L’attivazione in produzione richiede la configurazione dell’origine HTTPS privata e della chiave VAPID persistente.
+
+La correzione edge-to-edge mantiene il documento in flusso e ancora il dialog mobile alla viewport. La geometria ha superato il test emulato dopo aggiornamenti e animazioni. La regressione resta aperta fino alla prova obbligatoria su iPhone fisico con Dynamic Island, in Safari e nella PWA installata. Restano da verificare la consegna attraverso i servizi push reali e le PWA su dispositivi fisici.

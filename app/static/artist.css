@@ -17,7 +17,6 @@
 .history-music-entry { cursor: auto; }
 .history-title { font-weight: 680; }
 
-html:has(body[data-screen="artist-page"]), body[data-screen="artist-page"] { overflow-x: clip; }
 body[data-screen="artist-page"] > .topbar { display: none; }
 
 #artist-page {
@@ -32,7 +31,7 @@ body[data-screen="artist-page"] > .topbar { display: none; }
   position: relative;
   isolation: isolate;
   min-height: 100vh;
-  min-height: 100dvh;
+  min-height: 100lvh;
   padding-bottom: calc(154px + env(safe-area-inset-bottom));
   color: var(--artist-ink);
   background:
@@ -349,4 +348,20 @@ body[data-screen="artist-page"] > .topbar { display: none; }
 @media (prefers-reduced-motion: reduce) {
   .artist-portrait, .artist-compact-title { transform: none; }
   .artist-page-bar, .artist-compact-title { transition: none; }
+}
+
+.artist-follow {
+  min-height: 44px;
+  padding-inline: 16px;
+  color: white;
+  font-size: .85rem;
+}
+.artist-follow[aria-pressed="true"] { background: var(--artist-glass); }
+.artist-follow[hidden], .followed-releases[hidden] { display: none; }
+.followed-releases { padding: clamp(16px, 3vw, 24px); }
+.followed-releases h2 { margin: 0 0 12px; }
+.follow-release-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr));
+  gap: 8px 18px;
 }

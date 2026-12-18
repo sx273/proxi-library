@@ -43,6 +43,7 @@ def test_artist_navigation_and_edge_to_edge_panels():
                                           has_touch=True, reduced_motion="reduce")
             page.set_default_timeout(6500)
             failures, media_requests = [], []
+            release_probe = asyncio.Event()
             page.on("pageerror", lambda error: failures.append(str(error)))
 
             async def routes(route):
@@ -67,6 +68,11 @@ def test_artist_navigation_and_edge_to_edge_panels():
                     item = ALBUM if native == "61" else TRACK
                     payload = {"id": native, **item, "available_count": 1, "dolby_atmos": True,
                                "tracks": [{**TRACK, "number": 1, "available": True}]}
+                    if native == "61":
+                        payload.update(atmos_pending=True, dolby_atmos=False)
+                elif path == "/api/candidates/61/atmos":
+                    await release_probe.wait()
+                    payload = {"id": "61", "dolby_atmos": True, "hinted_tracks": [1]}
                 elif path == "/api/search":
                     payload = {"results": [{"id": "62", **TRACK}], "query": "Brano"}
                 elif path == "/api/artists/resolve":
@@ -122,26 +128,32 @@ def test_artist_navigation_and_edge_to_edge_panels():
             await shelf.get_by_role("button", name="Disco Uno", exact=True).click()
             await page.locator("#confirmTitle").get_by_text("Disco Uno").wait_for()
             dialog = page.locator("#confirmDialog")
-            await page.wait_for_function("""() => {
-                const root = getComputedStyle(document.documentElement);
-                return root.backgroundColor === getComputedStyle(document.querySelector("#confirmDialog")).backgroundColor
-                    && root.backgroundColor === getComputedStyle(document.body).backgroundColor;
+            assert await page.evaluate("""() => {
+                const html = document.documentElement;
+                return getComputedStyle(html).backgroundColor === "rgb(245, 245, 247)"
+                    && getComputedStyle(document.body).position !== "fixed"
+                    && html.scrollWidth === innerWidth;
             }""")
             bounds = await dialog.bounding_box()
             assert (bounds["x"], bounds["y"], bounds["width"], bounds["height"]) == (0, 0, 402, 874)
             assert await page.locator('meta[name="viewport"]').get_attribute("content") == (
                 "width=device-width, initial-scale=1, viewport-fit=cover")
+            await dialog.locator("#confirmSubtitle").get_by_text("Verifica Atmos", exact=False).wait_for()
+            assert await dialog.locator("#acceptDownload").is_enabled()
             await dialog.locator(".sheet-track button[data-music-panel]").click()
             await page.locator("#confirmTitle").get_by_text("Brano Uno").wait_for()
+            release_probe.set()
             await dialog.locator("#confirmSubtitle button").get_by_text("Disco Uno").wait_for()
             await page.keyboard.press("Escape")
             await page.locator("#confirmTitle").get_by_text("Disco Uno").wait_for()
             await page.locator("#rejectDownload").click()
             await dialog.wait_for(state="hidden")
             assert await page.locator("body").get_attribute("data-screen") == "artist-page"
-            assert await page.evaluate("""() => getComputedStyle(document.documentElement)
-                .getPropertyValue("--viewport-bg").trim() === getComputedStyle(document.querySelector("#artist-page"))
-                .getPropertyValue("--artist-base").trim()""")
+            assert await page.evaluate("""() => {
+                const html = document.documentElement;
+                return getComputedStyle(html).backgroundColor === "rgb(245, 245, 247)"
+                    && document.querySelector("#artist-page").getBoundingClientRect().width === innerWidth;
+            }""")
             await page.evaluate("window.scrollTo(0, document.documentElement.scrollHeight)")
             await page.locator("#artist-page.artist-compact").wait_for()
             before = await page.evaluate("window.scrollY")

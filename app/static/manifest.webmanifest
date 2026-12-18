@@ -1,6 +1,7 @@
 {
   "name": "Proxi Library",
   "short_name": "Proxi Library",
+  "id": "/",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",

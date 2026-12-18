@@ -289,7 +289,9 @@ function bindMusicNavigation() {
   artistView.addEventListener("click", event => {
     const viewAll = event.target.closest("[data-artist-collection]");
     const play = event.target.closest("[data-artist-play]");
-    if (event.target.closest("[data-artist-back]")) returnFromArtist();
+    const follow = event.target.closest("[data-follow-artist]");
+    if (follow) void changeArtistFollow(follow);
+    else if (event.target.closest("[data-artist-back]")) returnFromArtist();
     else if (viewAll) openMusicArtist(artistState.profile, viewAll.dataset.artistCollection);
     else if (play) {
       const item = readMusicAttribute(play, "artistPlay");
@@ -423,6 +425,7 @@ function artistPhoto(profile) {
 
 function setArtistProfile(profile) {
   artistState.profile = profile;
+  artistFollowButton(profile);
   const heading = artistView.querySelector(".artist-heading h1");
   if (heading) heading.textContent = profile.name;
   artistView.querySelector(".artist-compact-title").textContent = artistState.collection
@@ -443,7 +446,6 @@ function setArtistProfile(profile) {
         if (palette) {
           artistView.style.setProperty("--artist-light", palette.accent || "#ee377d");
           artistView.style.setProperty("--artist-base", palette.base || "#2a1726");
-          document.documentElement.style.setProperty("--artist-viewport-bg", palette.base || "#2a1726");
         }
       });
       image.addEventListener("error", () => {
@@ -467,7 +469,6 @@ function mountArtistPage(artist, collection, snapshot, routeScroll = 0) {
   state.animated = new Set();
   artistView.style.removeProperty("--artist-light");
   artistView.style.removeProperty("--artist-base");
-  document.documentElement.style.removeProperty("--artist-viewport-bg");
   artistView.classList.toggle("artist-collection-mode", Boolean(collection));
   artistView.classList.toggle("artist-compact", Boolean(collection));
   const parts = collection ? [collection] :
@@ -479,7 +480,7 @@ function mountArtistPage(artist, collection, snapshot, routeScroll = 0) {
     </div>
     ${collection ? `<h1 class="artist-collection-title">${escapeHtml(artistSections[collection])}</h1>` : `
       <div class="artist-hero"><div class="artist-hero-art"></div><div class="artist-hero-light"></div>
-        <div class="artist-heading"><h1></h1><p>Artista</p></div>
+        <div class="artist-heading"><h1></h1><button type="button" class="glass-pill artist-follow" data-follow-artist aria-pressed="false" hidden>Segui</button></div>
       </div>`}
     <div class="artist-message" aria-live="polite"></div>
     <dialog class="artist-picker" aria-labelledby="artistPickerTitle"></dialog>

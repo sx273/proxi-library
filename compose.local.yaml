@@ -6,8 +6,6 @@ services:
     restart: "no"
     build:
       target: local
-      args:
-        MORNYE_VERSION: "${LOCAL_MORNYE_VERSION:-2.3.6}"
     ports: !override
       - "127.0.0.1:${LOCAL_PROXI_PORT:-16067}:6067"
     volumes: !override

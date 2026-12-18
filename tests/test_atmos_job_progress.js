@@ -7,18 +7,21 @@ test("Atmos fallback displays cumulative transfers and the current attempt's pro
   const script = fs.readFileSync("app/static/app.js", "utf8");
   const start = script.indexOf("function currentJobTrack(");
   const end = script.indexOf("function renderActiveTrack(", start);
-  const context = vm.createContext({});
-  vm.runInContext(script.slice(start, end), context);
+  const context = vm.createContext({ providerNames: { "ext:amazon": "Amazon Music" } });
+  const helpers = script.slice(script.indexOf("const isActiveDownload"), script.indexOf("function renderDownloadTracks"));
+  vm.runInContext(helpers + script.slice(start, end), context);
   const job = {
     format: "atmos", kind: "album", status: "downloading", track_numbers: [1, 2, 3],
     summary: { transferred: 2, validated: 1, published: 0, missing: 3 },
     tracks: { 1: { phase: "validated" }, 2: { phase: "queued" }, 3: { phase: "queued" } },
   };
   assert.equal(context.currentJobTrack(job, "2").transferred, 2);
-  job.tracks[2] = { phase: "downloading", title: "Brano 2", progress: 10 };
+  job.tracks[2] = { phase: "downloading", title: "Brano 2", progress: 10, provider: "ext:amazon", bytes_per_second: 1048576 };
   let frame = context.currentJobTrack(job, "1");
   assert.equal(frame.key, "2");
   assert.equal(frame.percent, 10);
+  assert.equal(frame.provider, "Amazon Music");
+  assert.equal(frame.speed, "1.0 MiB/s");
   assert.equal(frame.transferred, 2);
   job.tracks[2].phase = "finalizing";
   frame = context.currentJobTrack(job, "1");
@@ -31,15 +34,16 @@ test("Atmos fallback displays cumulative transfers and the current attempt's pro
 
 test("partial album card displays the missing tracks and retry action", () => {
   const script = fs.readFileSync("app/static/app.js", "utf8");
-  const start = script.indexOf("function renderJob(");
+  const start = script.indexOf("const isActiveDownload");
   const end = script.indexOf("async function loadRecent(", start);
   const row = {
     dataset: {}, removeAttribute() {}, toggleAttribute() {},
     querySelector() { return null; }, querySelectorAll() { return []; },
   };
   const list = { querySelector() { return row; } };
+  row.parentElement = list;
   const context = vm.createContext({
-    document: { querySelector(selector) { return selector === "#jobList" ? list : {}; } },
+    document: { querySelector(selector) { return list; } },
     pausedJobs: new Map(), activeCircuitWaits: new Map(), activeJobs: new Set(), escapeHtml: String,
     jobVerificationMessage() { return ""; }, jobLogText() { return ""; },
   });

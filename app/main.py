@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import difflib
+import errno
+import fcntl
+import hashlib
 import json
 import logging
 import os
@@ -14,6 +18,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+from contextlib import closing, contextmanager
 import threading
 import time
 import uuid
@@ -29,7 +34,7 @@ import httpx
 from pydantic import BaseModel, Field
 
 from lucidadl import api as lucida_api
-from lucidadl import downloader, organize, paths, utils
+from lucidadl import downloader, paths, utils
 from lucidadl.api import LucidaClient
 from lucidadl.session import (
     acquire_clearance,
@@ -38,12 +43,17 @@ from lucidadl.session import (
     load_clearance,
 )
 
-from app.services import artist_catalog, library_intelligence as intelligence, mornye_service
+from app.services.audio_publication import Publication, recording_identity
+from app.services.library_storage import StorageUnavailable, configured as library_storages, fingerprint
+from app.services.download_queue import DownloadQueue, InsufficientSpace, ReservationConflict, encode, publication_stamp
+from app.services import download_limits, notifications, provider_limits
+from app.services.timing import timed
+from app.services import artist_catalog, artist_follow, library_intelligence as intelligence, mornye_service
 
 
 APP_DIR = Path(__file__).resolve().parent
 DATA_DIR = Path(os.environ.get("DASHBOARD_DATA", "/data/dashboard"))
-MUSIC_ROOT = Path(os.environ.get("MUSIC_ROOT", "/music")).resolve()
+MUSIC_ROOT = Path(os.environ.get("MUSIC_ROOT", "/music")).absolute()
 NAVIDROME_MUSIC_ROOT = os.environ.get("NAVIDROME_MUSIC_ROOT", "").strip()
 SETTINGS_FILE = DATA_DIR / "settings.json"
 DATABASE_FILE = DATA_DIR / "dashboard.sqlite3"
@@ -109,7 +119,7 @@ async def _startup_checks() -> None:
 
     # 3. Music directory
     try:
-        MUSIC_ROOT.mkdir(parents=True, exist_ok=True)
+        _storage_identity(_storages()["music"])
         logger.info("✔  Music directory          : %s", MUSIC_ROOT)
     except OSError as exc:
         logger.error("✖  Music directory          : %s — %s", MUSIC_ROOT, exc)
@@ -155,6 +165,7 @@ async def _startup_checks() -> None:
         logger.warning("⚠  Settings                 : %s", exc)
 
     # 9. Mornye-Python extensions
+    provider_limits.install()
     await mornye_service.ensure_extensions_installed()
 
     # 10. Virtual DISPLAY Chromium / Cloudflare watcher
@@ -169,10 +180,107 @@ _jobs: dict[str, dict[str, Any]] = {}
 _job_tasks: dict[str, asyncio.Task] = {}
 _job_candidates: dict[str, dict[str, Any]] = {}
 _job_controls: dict[str, "DownloadControl"] = {}
-_ACTIVE_DOWNLOADS = {"queued", "downloading", "cancelling"}
 _FINISHED_DOWNLOADS = {"complete", "partial", "error", "cancelled"}
 _jobs_lock = asyncio.Lock()
-_download_lock = asyncio.Lock()
+_queue_worker: asyncio.Task | None = None
+_queue_lease = None
+_queue_stopping = False
+_queue_wakeup = asyncio.Event()
+
+
+def _download_queue():
+    return DownloadQueue(DATABASE_FILE)
+
+
+def _lookup_job(job_id):
+    if job_id in _jobs:
+        return _jobs[job_id]
+    record = _download_queue().get(job_id)
+    return record[0] if record else None
+
+
+def _schedule_job(job_id, job=None, candidate=None, control=None):
+    if job is None:
+        job, candidate = _download_queue().get(job_id)
+    _jobs[job_id] = job
+    _job_candidates[job_id] = candidate
+    if control is None:
+        control = DownloadControl()
+        control.retry_track_numbers = job.get("retry_track_numbers")
+    _job_controls[job_id] = control
+    _job_tasks[job_id] = asyncio.create_task(_run_download(job_id))
+
+
+async def _dispatch_downloads():
+    queue = _download_queue()
+    while True:
+        _queue_wakeup.clear()
+        for job_id, job in _jobs.items():
+            job["publishing"] = _job_controls[job_id].committing and job["status"] == "downloading"
+            job["circuit_wait_active"] = bool(job.get("_circuit_waits"))
+            queue.save(job)
+        if not _queue_stopping:
+            slots = download_limits.albums() - len(_job_tasks)
+            if slots > 0:
+                pending = (job_id for job_id in queue.pending("queued") if job_id not in _job_tasks)
+                for job_id in list(pending)[:slots]:
+                    _schedule_job(job_id)
+        try:
+            await asyncio.wait_for(_queue_wakeup.wait(), 0.75)
+        except asyncio.TimeoutError:
+            pass
+
+
+@app.on_event("startup")
+async def _start_download_queue():
+    global _queue_lease, _queue_worker, _queue_stopping
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    lease = (DATA_DIR / "download-queue.lock").open("a")
+    try:
+        fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        download_limits.albums()
+        queue = _download_queue()
+        queue.initialize()
+        with closing(sqlite3.connect(DATABASE_FILE)) as db, db:
+            artist_follow.initialize(db)
+        for job_id in queue.pending("downloading", "cancelling"):
+            job, _ = queue.get(job_id)
+            if job["status"] == "cancelling":
+                _mark_cancelled(job)
+            else:
+                job.update(status="queued", error=None)
+            job["publishing"] = False
+            for field in ("verification_status", "verification_backoff", "browser_viewer_reason"):
+                job.pop(field, None)
+            queue.save(job)
+    except BaseException:
+        lease.close()
+        raise
+    _queue_lease = lease
+    _queue_stopping = False
+    _queue_worker = asyncio.create_task(_dispatch_downloads())
+
+
+@app.on_event("shutdown")
+async def _stop_download_queue():
+    global _queue_lease, _queue_stopping, _queue_worker
+    _queue_stopping = True
+    if _queue_worker:
+        _queue_worker.cancel()
+        await asyncio.gather(_queue_worker, return_exceptions=True)
+        _queue_worker = None
+    for job_id, task in list(_job_tasks.items()):
+        if not _job_controls[job_id].committing:
+            task.cancel()
+    await asyncio.gather(*_job_tasks.values(), return_exceptions=True)
+    _job_tasks.clear()
+    _job_controls.clear()
+    _job_candidates.clear()
+    _jobs.clear()
+    if _queue_lease:
+        _queue_lease.close()
+        _queue_lease = None
+
 _access_lock = asyncio.Lock()
 _access_state: dict[str, Any] = {
     "running": False,
@@ -246,19 +354,20 @@ class SettingsRequest(BaseModel):
     service: str
     music_folder: str = Field(max_length=400)
     flac_providers: list[str] | None = None
+    storage: str | None = Field(default=None, max_length=40)
 
 
 class DownloadRequest(BaseModel):
     """Validate the requested track numbers and audio format for a confirmed result."""
 
     track_numbers: list[int] | None = None
-    format: str = "flac"
+    format: Literal["flac", "atmos"] = "flac"
+    storage: str | None = Field(default=None, max_length=40)
 
 
 def _ensure_storage() -> None:
     """Create persistent directories and the recent-downloads table."""
     DATA_DIR.mkdir(parents=True, exist_ok=True)
-    MUSIC_ROOT.mkdir(parents=True, exist_ok=True)
     with sqlite3.connect(DATABASE_FILE) as connection:
         connection.execute(
             """CREATE TABLE IF NOT EXISTS downloads (
@@ -282,7 +391,6 @@ def _ensure_storage() -> None:
 
 def _read_settings() -> dict[str, Any]:
     """Load settings, falling back to Amazon Music and the library root."""
-    _ensure_storage()
     try:
         value = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -293,20 +401,86 @@ def _read_settings() -> dict[str, Any]:
     if service not in ALLOWED_SERVICES:
         service = "amazon"
     music_folder = str(value.get("music_folder", "")).strip()
-    return {"service": service, "music_folder": music_folder,
+    return {"service": service, "music_folder": music_folder, "storage": value.get("storage") or "music",
             "flac_providers": mornye_service.flac_provider_order(value.get("flac_providers"))}
 
 
+def _storages():
+    return library_storages(MUSIC_ROOT, NAVIDROME_MUSIC_ROOT)
+
+
+def _storage_identity(storage):
+    """Pin each writable root before the first write, including legacy /music."""
+    stamp = storage.identity()
+    if not storage.writable:
+        return stamp
+    with closing(sqlite3.connect(DATABASE_FILE)) as db, db:
+        db.execute("""CREATE TABLE IF NOT EXISTS storage_identity (
+            id TEXT PRIMARY KEY, root TEXT NOT NULL, stamp TEXT NOT NULL
+        )""")
+        db.execute("INSERT OR IGNORE INTO storage_identity VALUES (?,?,?)",
+                   (storage.id, str(storage.root), encode(stamp)))
+        row = db.execute("SELECT root, stamp FROM storage_identity WHERE id=?", (storage.id,)).fetchone()
+        if row != (str(storage.root), encode(stamp)):
+            raise StorageUnavailable("Il volume montato è diverso da quello registrato.")
+    return stamp
+
+
+def _storage_minimum(track_count):
+    # Headroom for validated audio and publication staging on the target filesystem.
+    minimum = int(os.environ.get("PROXI_STORAGE_BYTES_PER_TRACK", str(128 * 1024**2)))
+    if minimum < 0:
+        raise ValueError("PROXI_STORAGE_BYTES_PER_TRACK deve essere positivo o zero.")
+    return track_count * minimum
+
+
+def _storage_destination(storage_id, folder, count=0):
+    storages = _storages()
+    if storage_id != "auto" and (storage_id not in storages or not storages[storage_id].writable):
+        raise HTTPException(422, "Destinazione di download non configurata o di sola lettura.")
+    candidates = [s for s in storages.values() if s.writable] if storage_id == "auto" else [storages[storage_id]]
+    best = None
+    for storage in candidates:
+        try:
+            stamp = _storage_identity(storage)
+            destination = storage.destination(folder)
+            free = storage.free()
+            parent = next((path for path in (destination, *destination.parents) if path.exists()), storage.root)
+            if (free < _storage_minimum(count) or not parent.is_dir()
+                    or not os.access(parent, os.W_OK | os.X_OK)
+                    or parent.stat().st_dev != stamp[0]):
+                continue
+        except StorageUnavailable:
+            continue
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        if best is None or free > best[0]:
+            best = (free, storage, destination, stamp)
+    if best is None:
+        raise HTTPException(409, "Destinazione non disponibile, non scrivibile o senza spazio sufficiente.")
+    return best[1:]
+
+
+def _check_job_storage(job, count=0):
+    storage = _storages().get(job["storage"])
+    if storage is None or not storage.writable or storage.identity() != job["volume_identity"]:
+        raise StorageUnavailable("Volume del download non disponibile.")
+    destination = Path(job["destination"])
+    if destination.resolve() != destination or not destination.is_relative_to(storage.root):
+        raise StorageUnavailable("Percorso del download non disponibile.")
+    if destination.exists() and destination.stat().st_dev != job["volume_identity"][0]:
+        raise StorageUnavailable("La cartella è su un altro volume.")
+    if job.get("directory_identity") and fingerprint(destination) != job["directory_identity"]:
+        raise StorageUnavailable("Cartella del download sostituita.")
+    if count and storage.free() < _storage_minimum(count):
+        raise StorageUnavailable("Spazio insufficiente per il download.")
+
+
 def _music_directory(music_folder: str) -> Path:
-    """Resolve a configured destination while keeping it inside /music."""
-    requested = Path(music_folder).expanduser()
-    if requested.is_absolute():
-        destination = requested.resolve()
-    else:
-        destination = (MUSIC_ROOT / requested).resolve()
-    if not destination.is_relative_to(MUSIC_ROOT):
-        raise HTTPException(status_code=422, detail="La cartella deve restare dentro il volume /music.")
-    return destination
+    try:
+        return _storages()["music"].destination(music_folder)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
 
 
 def _write_settings(settings: dict[str, Any]) -> None:
@@ -325,6 +499,22 @@ def _prune_candidates() -> None:
         _candidates.pop(key, None)
 
 
+class GuardedLucidaClient(LucidaClient):
+    async def start_http(self):
+        await super().start_http()
+        if self._wait_for_provider not in self.http.event_hooks["request"]:
+            self.http.event_hooks["request"].append(self._wait_for_provider)
+            self.http.event_hooks["response"].append(self._observe_provider_response)
+
+    async def _wait_for_provider(self, _request):
+        if provider_limits.until("amazon"):
+            raise HTTPException(503, "Amazon temporaneamente sospeso.")
+
+    async def _observe_provider_response(self, response):
+        if response.status_code in {429, 502, 503} or response.headers.get("Retry-After"):
+            provider_limits.observe("amazon", response)
+
+
 async def _open_client(service: str) -> tuple[LucidaClient, str]:
     """Open lucidadl's HTTP client using its persisted Cloudflare session."""
     clearance, user_agent = load_clearance()
@@ -334,7 +524,7 @@ async def _open_client(service: str) -> tuple[LucidaClient, str]:
             detail="Prepara prima la sessione lucida.to dalla dashboard.",
         )
     country = lucida_api.default_country(service)
-    client = LucidaClient(
+    client = GuardedLucidaClient(
         clearance,
         user_agent,
         acquire=lambda: acquire_clearance(hidden=True),
@@ -438,6 +628,7 @@ async def _fetch_artwork_catalog(query: str, kind: str) -> list[dict[str, Any]]:
         async with httpx.AsyncClient(
             timeout=8,
             headers={"User-Agent": "ProxiLibrary/1.0 (artwork lookup)"},
+            event_hooks=provider_limits.catalog_hooks("itunes-catalog"),
         ) as client:
             response = await client.get(
                 "https://itunes.apple.com/search",
@@ -463,7 +654,7 @@ async def _fetch_deezer_artwork_catalog(query: str, kind: str) -> list[dict[str,
         return _artwork_cache[cache_key]
     entity = "album" if kind == "album" else "track"
     try:
-        async with httpx.AsyncClient(timeout=8) as client:
+        async with httpx.AsyncClient(timeout=8, event_hooks=provider_limits.catalog_hooks("deezer-catalog")) as client:
             response = await client.get(
                 f"https://api.deezer.com/search/{entity}",
                 params={"q": query, "limit": 50},
@@ -608,25 +799,13 @@ def _invalidate_library_cache(paths=()) -> None:
 
 
 def _library_scan_roots() -> list[Path]:
-    """Build the ordered list of Navidrome library roots to scan recursively."""
-    candidates: list[Path] = [MUSIC_ROOT]
-    if NAVIDROME_MUSIC_ROOT:
-        candidates.append(Path(NAVIDROME_MUSIC_ROOT).expanduser().resolve())
-    parent = MUSIC_ROOT.parent
-    if parent != Path("/") and len(parent.parts) > 1 and parent.is_dir():
-        candidates.append(parent)
-    unique: list[Path] = []
-    for root in candidates:
-        try:
-            resolved = root.resolve()
-        except OSError:
-            continue
-        if not any(
-            resolved == existing or existing in resolved.parents for existing in unique
-        ):
-            # Preserve child-root hints when the parent is scanned later.
-            unique.append(resolved)
-    return unique
+    """Give nested roots precedence over their parent."""
+    return sorted((storage.root for storage in _storages().values()), key=lambda root: -len(root.parts))
+
+
+def _library_root_identity(root):
+    storage = next(storage for storage in _storages().values() if storage.root == root)
+    return storage.identity()
 
 
 def _parse_audio_path(
@@ -666,6 +845,7 @@ def _parse_audio_path(
 
 _library_index = intelligence.LibraryIndex(
     (DATA_DIR / "library-intelligence.sqlite3").absolute(), _library_scan_roots, _parse_audio_path,
+    root_identity=_library_root_identity,
 )
 
 
@@ -696,6 +876,13 @@ async def _run_library_index():
 @app.on_event("startup")
 async def _start_library_index():
     global _library_worker
+    try:
+        settings = _read_settings()
+        storage, destination, stamp = _storage_destination(settings["storage"], settings["music_folder"])
+        record = {"storage": storage.id, "destination": str(destination), "volume_identity": stamp}
+        await asyncio.to_thread(Publication(destination, lambda: _check_job_storage(record)).recover)
+    except (OSError, ValueError, HTTPException):
+        logger.warning("Recupero pubblicazione audio non riuscito", exc_info=True)
     _library_index.stop.clear()
     _library_worker = asyncio.create_task(_run_library_index())
 
@@ -780,7 +967,7 @@ async def _resolve_deezer_preview(title: str, artist: str, cache_key: tuple[str,
     query = " ".join(part for part in (title.strip(), artist.strip()) if part)
     preview_url = ""
     try:
-        async with httpx.AsyncClient(timeout=8) as client:
+        async with httpx.AsyncClient(timeout=8, event_hooks=provider_limits.catalog_hooks("deezer-catalog")) as client:
             response = await client.get(
                 "https://api.deezer.com/search/track",
                 params={"q": query, "limit": 12},
@@ -848,7 +1035,7 @@ async def _fetch_deezer_artist_info(artist_name: str, *, portrait_only: bool = F
         "related": [],
     }
     try:
-        async with httpx.AsyncClient(timeout=8) as client:
+        async with httpx.AsyncClient(timeout=8, event_hooks=provider_limits.catalog_hooks("deezer-catalog")) as client:
             search_resp = await client.get(
                 "https://api.deezer.com/search/artist",
                 params={"q": artist_name, "limit": 5},
@@ -922,7 +1109,7 @@ async def _fetch_deezer_charts() -> dict[str, list[dict[str, str]]]:
     tracks_out: list[dict[str, str]] = []
     albums_out: list[dict[str, str]] = []
     try:
-        async with httpx.AsyncClient(timeout=8) as client:
+        async with httpx.AsyncClient(timeout=8, event_hooks=provider_limits.catalog_hooks("deezer-catalog")) as client:
             t_resp, a_resp = await asyncio.gather(
                 client.get("https://api.deezer.com/chart/0/tracks", params={"limit": 30}),
                 client.get("https://api.deezer.com/chart/0/albums", params={"limit": 25}),
@@ -979,6 +1166,8 @@ def _save_download(
 
 
 class DownloadControl:
+    storage_check = staticmethod(lambda: None)
+
     def __init__(self) -> None:
         self.cancelled = asyncio.Event()
         self.lock = threading.Lock()
@@ -1041,6 +1230,13 @@ class LucidaJobClient:
         )
 
 
+def _safe_job_text(message):
+    text = re.sub(r"https?://[^\s]+", "[URL]", str(message))
+    if re.search(r"cookie|authorization|access.token|refresh.token|set-cookie|credential", text, re.I):
+        return "Dettagli della sessione omessi."
+    return text[:2000]
+
+
 class JobReporter:
     """Capture lucidadl download messages and per-track progress for polling."""
 
@@ -1048,18 +1244,45 @@ class JobReporter:
         """Attach the reporter to one in-memory dashboard job."""
         self.job = job
         self.control = control
+        self._transfer_samples = {}
+
+    @contextmanager
+    def mornye_transfer_scope(self):
+        global _mornye_browser_job
+        _mornye_browser_job = self.job
+        try:
+            yield
+        finally:
+            _mornye_browser_job = None
+            if not _access_state["running"]:
+                _access_state.update(cloudflare_required=False, vnc_ready=False)
+
+    def check_storage(self) -> None:
+        if self.control is not None:
+            self.control.storage_check()
 
     def check_cancelled(self) -> None:
         if self.control is not None:
             self.control.check()
+        self.check_storage()
 
     def begin_publication(self) -> None:
         if self.control is not None:
+            self.control.storage_check()
             self.control.begin_publication()
 
     def log(self, message: object = "") -> None:
-        """Append a human-readable event to the job log."""
-        self.job["logs"].append(str(message))
+        """Append a bounded diagnostic without URLs or access data."""
+        self.job["logs"].append(_safe_job_text(message))
+        del self.job["logs"][:-100]
+
+    def note_published(self, files):
+        for number, path in files.items():
+            track = self.job["tracks"].get(str(number))
+            if track is not None:
+                track["file"] = str(path)
+                track["file_stamp"] = publication_stamp(path)
+        self.job["files"] = list(dict.fromkeys([*self.job.get("files", []), *map(str, files.values())]))
 
     def note_atmos_outcome(self, outcome: dict[str, Any]) -> None:
         self.job["atmos_outcome"] = outcome
@@ -1107,9 +1330,14 @@ class JobReporter:
     def note_mornye_suspension(self, providers: list[str]) -> None:
         self.job["suspended_providers"] = list(dict.fromkeys(providers))
 
+    def provider(self, key, provider):
+        if key in self.job["tracks"] and isinstance(provider, str) and re.fullmatch(r"(?:ext:)?[a-zA-Z0-9_-]{1,32}", provider):
+            self.job["tracks"][key]["provider"] = provider
+
     def start(self, key: str, label: str) -> None:
         """Record that a track has entered the download queue."""
         previous = self.job["tracks"].get(key, {})
+        self._transfer_samples.pop(key, None)
         self.job["tracks"][key] = {
             "label": label, "title": previous.get("title"), "status": "In attesa", "phase": "queued", "progress": None,
         }
@@ -1157,6 +1385,15 @@ class JobReporter:
             track = self.job["tracks"][key]
             if self.job.get("format") == "atmos" and track["phase"] not in {"queued", "downloading"}:
                 return
+            if downloaded >= 0:
+                now = time.monotonic()
+                previous = self._transfer_samples.get(key)
+                if previous is None or downloaded < previous[0]:
+                    self._transfer_samples[key] = (downloaded, now)
+                    track.pop("bytes_per_second", None)
+                elif now - previous[1] >= 0.4:
+                    track["bytes_per_second"] = int((downloaded - previous[0]) / (now - previous[1]))
+                    self._transfer_samples[key] = (downloaded, now)
             percent = min(100, max(0, int(downloaded * 100 / total))) if total else None
             previous = self.job["tracks"][key]["progress"]
             if percent and (previous is None or percent > previous):
@@ -1183,14 +1420,64 @@ async def dashboard() -> FileResponse:
     return FileResponse(APP_DIR / "static" / "index.html")
 
 
+def _storage_status():
+    result = []
+    for storage in _storages().values():
+        try:
+            _storage_identity(storage)
+            free = storage.free()
+        except StorageUnavailable:
+            free = None
+        result.append({"id": storage.id, "path": str(storage.root), "writable": storage.writable,
+                       "online": free is not None, "free_bytes": free})
+    return result
+
+
+@app.get("/api/library/storages")
+async def library_storage_status():
+    return {"storages": _storage_status()}
+
+
+class LucidaTransferReporter(JobReporter):
+    def __init__(self, job, track_urls):
+        super().__init__(job)
+        self.numbers = {url: str(number) for number, url in track_urls.items()}
+
+    def start(self, key, label):
+        number = self.numbers.get(key)
+        if number in self.job["tracks"]:
+            super().start(number, self.job["tracks"][number]["label"])
+            self.provider(number, "ext:amazon")
+
+    def status(self, key, message):
+        super().status(self.numbers.get(key), _safe_job_text(message))
+
+    def progress(self, key, downloaded, total):
+        super().progress(self.numbers.get(key), downloaded, total)
+
+    def finish(self, key, success, message):
+        number = self.numbers.get(key)
+        if success:
+            super().status(number, "Trasferimento completato")
+        else:
+            super().finish(number, False, _safe_job_text(message))
+
+
+
+
 @app.get("/api/settings")
 async def get_settings() -> dict[str, Any]:
     """Return current provider and destination settings."""
     settings = _read_settings()
-    destination = _music_directory(settings["music_folder"])
+    storage = _storages().get(settings["storage"], _storages()["music"])
+    try:
+        destination = storage.destination(settings["music_folder"])
+    except ValueError:
+        destination = storage.root
     return {
         **settings,
-        "music_root": str(MUSIC_ROOT),
+        "music_root": str(storage.root),
+        "storages": _storage_status(),
         "music_directory": str(destination),
     }
 
@@ -1200,20 +1487,16 @@ async def update_settings(body: SettingsRequest) -> dict[str, Any]:
     """Validate and save a provider plus a destination under /music."""
     if body.service not in ALLOWED_SERVICES:
         raise HTTPException(status_code=422, detail="Sorgente non supportata da lucidadl.")
+    previous = _read_settings()
+    storage_id = body.storage or previous.get("storage", "music")
     folder = body.music_folder.strip()
-    destination = _music_directory(folder)
-    folder = str(destination.relative_to(MUSIC_ROOT))
-    if folder == ".":
-        folder = ""
-    try:
-        destination.mkdir(parents=True, exist_ok=True)
-        probe = destination / f".lucida-write-check-{uuid.uuid4().hex}"
-        probe.write_text("ok", encoding="utf-8")
-        probe.unlink()
-    except OSError as exc:
-        raise HTTPException(status_code=422, detail=f"Cartella non scrivibile: {exc}") from exc
-    order = body.flac_providers if body.flac_providers is not None else _read_settings().get("flac_providers")
-    settings = {"service": body.service, "music_folder": folder,
+    if storage_id != previous.get("storage") or folder != previous["music_folder"]:
+        storage, destination, _ = _storage_destination(storage_id, folder)
+        folder = str(destination.relative_to(storage.root))
+        if folder == ".":
+            folder = ""
+    order = body.flac_providers if body.flac_providers is not None else previous.get("flac_providers")
+    settings = {"service": body.service, "music_folder": folder, "storage": storage_id,
                 "flac_providers": mornye_service.flac_provider_order(order)}
     _write_settings(settings)
     _store_cache.clear()
@@ -2639,6 +2922,81 @@ def _artist_id(catalog: str, native: str) -> str:
     return native
 
 
+def _public_artist_release(item):
+    return {
+        **{key: item[key] for key in ("kind", "title", "artist", "album", "artwork_url", "release_date", "release_type")},
+        "identity": _public_identity(item, item["kind"]),
+        "navigation": artist_catalog.navigation(item, item["kind"], _is_artwork_url),
+    }
+
+
+_follow_task = None
+
+
+@app.on_event("startup")
+async def _start_artist_follow():
+    global _follow_task
+    _follow_task = asyncio.create_task(artist_follow.worker(
+        artist_follow.ArtistFollow(DATABASE_FILE), _is_artwork_url, _public_artist_release,
+    ))
+
+
+@app.on_event("shutdown")
+async def _stop_artist_follow():
+    if _follow_task:
+        _follow_task.cancel()
+        await asyncio.gather(_follow_task, return_exceptions=True)
+
+
+@app.get("/api/follow/artists/{native}")
+async def followed_artist(native: str):
+    return {"following": artist_follow.ArtistFollow(DATABASE_FILE).has(_artist_id("deezer", native))}
+
+
+def _require_same_origin(request):
+    origin = request.headers.get("origin", "")
+    if (request.headers.get("sec-fetch-site") == "cross-site"
+            or (origin and urlparse(origin).netloc != request.headers.get("host"))):
+        raise HTTPException(403, "Origine non autorizzata.")
+
+
+@app.put("/api/follow/artists/{native}")
+async def follow_artist(native: str, request: Request):
+    _require_same_origin(request)
+    native = _artist_id("deezer", native)
+    store = artist_follow.ArtistFollow(DATABASE_FILE)
+    if not store.has(native):
+        try:
+            profile = await artist_catalog.artist_part(native, "profile", 0, _is_artwork_url)
+        except artist_catalog.CatalogError as exc:
+            raise HTTPException(exc.status, str(exc)) from exc
+        store.follow(profile)
+    return {"following": True}
+
+
+@app.delete("/api/follow/artists/{native}")
+async def unfollow_artist(native: str, request: Request):
+    _require_same_origin(request)
+    artist_follow.ArtistFollow(DATABASE_FILE).unfollow(_artist_id("deezer", native))
+    return {"following": False}
+
+
+@app.get("/api/follow/releases")
+async def followed_releases():
+    return {"items": artist_follow.ArtistFollow(DATABASE_FILE).feed()}
+
+
+@app.get("/api/follow/releases/{native}/{album}")
+async def followed_release(native: str, album: str):
+    _artist_id("deezer", native)
+    if not artist_catalog.identifier(album, "deezer"):
+        raise HTTPException(404, "Uscita non trovata.")
+    item = artist_follow.ArtistFollow(DATABASE_FILE).release(native, album)
+    if item is None:
+        raise HTTPException(404, "Uscita non trovata.")
+    return item
+
+
 @app.get("/api/artists/resolve")
 async def artist_resolve(name: str = Query(min_length=1, max_length=160)):
     try:
@@ -2668,11 +3026,7 @@ async def artist_section(catalog: str, native: str, part: Literal["releases", "t
     except artist_catalog.CatalogError as exc:
         raise HTTPException(exc.status, str(exc)) from exc
     if part != "related":
-        items = [{
-            **{key: item[key] for key in ("kind", "title", "artist", "album", "artwork_url", "release_date", "release_type")},
-            "identity": _public_identity(item, item["kind"]),
-            "navigation": artist_catalog.navigation(item, item["kind"], _is_artwork_url),
-        } for item in items]
+        items = [_public_artist_release(item) for item in items]
     return {"items": items, "next_page": following if following is None or following <= 100 else None}
 
 
@@ -2723,7 +3077,8 @@ async def _resolve_catalog_item(body):
         raise HTTPException(409, "Edizione non identificata con certezza.")
     query = f"{lookup['title']} {lookup['artist']}"
     if service == "proxi-mornye":
-        results = await mornye_service.search_mornye(query)
+        results = await _shared_metadata(
+                ("search", service, query), lambda: mornye_service.search_mornye(query), 15)
     else:
         client, _ = await _open_client(service)
         try:
@@ -2745,6 +3100,7 @@ async def _resolve_catalog_item(body):
 
 
 @app.post("/api/search")
+@timed("search_total")
 async def search(body: SearchRequest) -> dict[str, Any]:
     """Search tracks and albums, returning opaque IDs for safe preview steps."""
     settings = _read_settings()
@@ -2755,7 +3111,8 @@ async def search(body: SearchRequest) -> dict[str, Any]:
 
     if service == "proxi-mornye":
         try:
-            results = await mornye_service.search_mornye(query)
+            results = await _shared_metadata(
+                ("search", service, query), lambda: mornye_service.search_mornye(query), 15)
         except Exception as exc:
             raise HTTPException(status_code=502, detail=f"Ricerca Mornye non riuscita: {exc}") from exc
     else:
@@ -2768,10 +3125,18 @@ async def search(body: SearchRequest) -> dict[str, Any]:
         finally:
             await client.aclose()
 
-    artwork_albums, artwork_tracks = await asyncio.gather(
-        _fetch_artwork_catalog(query, "album"),
-        _fetch_artwork_catalog(query, "track"),
-    )
+    def needs_artwork(kind):
+        return any(service != "proxi-mornye" or not _is_artwork_url(
+            str(item.get("artwork_url") or item.get("cover_url") or "").strip()
+        ) for item in (results.get(kind + "s") or [])[:15])
+
+    async def artwork(kind):
+        if not needs_artwork(kind) and not (kind == "album" and needs_artwork("track")):
+            return []
+        return await _shared_metadata(("artwork", query, kind),
+                                      lambda: _fetch_artwork_catalog(query, kind), 60)
+
+    artwork_albums, artwork_tracks = await asyncio.gather(artwork("album"), artwork("track"))
     _prune_candidates()
     entries: list[dict[str, Any]] = []
     pending = []
@@ -2931,11 +3296,80 @@ async def library_ownership(items: list[dict[str, Any]]):
     return {"ownership": await asyncio.to_thread(_card_matches, entries)}
 
 
+_metadata_cache = {}
+_metadata_pending = {}
+
+
+async def _shared_metadata(key, load, ttl):
+    now = time.monotonic()
+    cached = _metadata_cache.get(key)
+    if cached and now < cached[0]:
+        return copy.deepcopy(cached[1])
+
+    async def resolve():
+        try:
+            result = await load()
+            if len(_metadata_cache) >= 80:
+                _metadata_cache.pop(next(iter(_metadata_cache)))
+            _metadata_cache[key] = (time.monotonic() + ttl, result)
+            return result
+        finally:
+            _metadata_pending.pop(key, None)
+
+    task = _metadata_pending.get(key)
+    if task is None:
+        task = asyncio.create_task(resolve())
+        _metadata_pending[key] = task
+        task.add_done_callback(lambda done: None if done.cancelled() else done.exception())
+    return copy.deepcopy(await asyncio.shield(task))
+
+
+def _metadata_key(candidate_id, candidate):
+    item = candidate["item"]
+    kind = candidate["kind"]
+    desc = intelligence.describe(item, kind)
+    source = desc["catalog"] or item.get("external_url") or item.get("url") or candidate_id
+    return (candidate["service"], kind, source, str(item.get("album_url")), str(item.get("market")),
+            str(item.get("country")), desc["barcode"], desc["isrc"], desc["title"], desc["version"],
+            desc["album"], desc["artist"], desc["duration"], desc["release"], desc["recording"])
+
+
+@app.post("/api/candidates/{candidate_id}/atmos")
+async def candidate_atmos(candidate_id: str):
+    _prune_candidates()
+    candidate = _candidates.get(candidate_id)
+    if not candidate or not candidate.get("preview"):
+        raise HTTPException(404, "Anteprima scaduta")
+    preview = candidate["preview"]
+    probe = candidate.get("_pending_probe")
+    if probe:
+        async def resolve():
+            observations = []
+            available = await mornye_service._probe_atmos_availability(probe, candidate["kind"], observations)
+            return available, observations
+
+        available, observations = await _shared_metadata(
+            ("atmos", *_metadata_key(candidate_id, candidate)), resolve, 60)
+        if candidate["preview"] is not preview:
+            raise HTTPException(409, "Anteprima aggiornata")
+        candidate["atmos_evidence"]["observations"] = observations
+        candidate.pop("_pending_probe", None)
+        hinted = {o["number"] for o in observations if o.get("atmos_marker") and o.get("number")}
+        for track in preview["tracks"]:
+            if track["number"] in hinted:
+                track["atmos_hint"] = True
+        preview.update(dolby_atmos=available, atmos_pending=False)
+        preview["availability"]["atmos"] = True if available else None
+    return {"id": candidate_id, "dolby_atmos": preview["dolby_atmos"],
+            "hinted_tracks": [tr["number"] for tr in preview["tracks"] if tr.get("atmos_hint")]}
+
+
 @app.post("/api/candidates/{candidate_id}/preview")
 async def preview_candidate(request: Request, candidate_id: str):
     return await _cancel_on_disconnect(request, _load_candidate_preview(candidate_id))
 
 
+@timed("preview_total")
 async def _load_candidate_preview(candidate_id: str) -> dict[str, Any]:
     """Resolve availability and reuse recent album metadata with current ownership."""
     _prune_candidates()
@@ -2943,16 +3377,20 @@ async def _load_candidate_preview(candidate_id: str) -> dict[str, Any]:
     if not candidate:
         raise HTTPException(status_code=404, detail="Risultato scaduto. Ripeti la ricerca.")
     if (
-        candidate["kind"] == "album" and candidate.get("preview")
+        candidate.get("preview") and (candidate["kind"] == "album" or candidate["service"] == "proxi-mornye")
         and time.monotonic() - candidate.get("preview_loaded_at", -60) < 60
     ):
         return await _preview_with_ownership(candidate_id, candidate)
 
     if candidate["service"] == "proxi-mornye":
         try:
-            mornye_preview = await mornye_service.preview_mornye(
-                candidate["item"], candidate["kind"]
+            mornye_preview = await _shared_metadata(
+                ("preview", *_metadata_key(candidate_id, candidate)),
+                lambda: mornye_service.preview_mornye(candidate["item"], candidate["kind"], defer_probe=True),
+                60,
             )
+            if candidate.get("preview") and time.monotonic() - candidate.get("preview_loaded_at", -60) < 60:
+                return await _preview_with_ownership(candidate_id, candidate)
         except Exception as exc:
             raise HTTPException(status_code=502, detail=f"Anteprima Mornye non riuscita: {exc}") from exc
 
@@ -2988,6 +3426,7 @@ async def _load_candidate_preview(candidate_id: str) -> dict[str, Any]:
                     "artist": track_artist,
                     "url": tr.get("url", ""),
                     "available": available,
+                    "atmos_hint": bool(tr.get("atmos_hint")),
                     "artwork_url": tr.get("artwork_url") or artwork_url,
                     "preview_url": "",
                 }
@@ -3001,9 +3440,12 @@ async def _load_candidate_preview(candidate_id: str) -> dict[str, Any]:
             "artist": fallback_artist,
             "album": preview_album,
             "artwork_url": artwork_url,
+            "atmos_pending": bool(mornye_preview.get("pending_probe")),
             "dolby_atmos": bool(mornye_preview.get("dolby_atmos", False)),
             "availability": {"flac": None, "atmos": True if mornye_preview.get("dolby_atmos") else None},
         }
+        candidate["_pending_probe"] = mornye_preview.get("pending_probe")
+        candidate.pop("_amazon_edition", None)
         candidate["album_edition"] = mornye_preview.get("album_edition")
         candidate["atmos_evidence"] = mornye_preview.get("atmos_evidence", {})
         candidate["complete_tracklist"] = mornye_preview.get("complete_tracklist", False)
@@ -3042,6 +3484,7 @@ async def _load_candidate_preview(candidate_id: str) -> dict[str, Any]:
                     "available": available,
                     "artwork_url": candidate["item"].get("artwork_url", ""),
                     "preview_url": "",
+                    "url": track.get("url", ""),
                 }
             )
         if not preview_tracks:
@@ -3081,48 +3524,69 @@ def _mark_cancelled(job: dict[str, Any]) -> None:
             track.update(status="Annullata", phase="cancelled", progress=None)
 
 
+@timed("download_job_total")
 async def _run_download(job_id: str) -> None:
     job = _jobs[job_id]
     control = _job_controls[job_id]
     try:
-        async with _download_lock:
-            control.check()
-            await _run_download_serial(job, _job_candidates[job_id], control)
+        control.check()
+        if "storage" in job:
+            _check_job_storage(job, len(control.retry_track_numbers or job["track_numbers"]))
+            destination = Path(job["destination"])
+            try:
+                _storages()[job["storage"]].create_directory(destination, job["volume_identity"])
+            except StorageUnavailable:
+                raise
+            except OSError as exc:
+                if exc.errno not in {errno.ENOSPC, errno.EROFS, errno.EIO, errno.ENODEV, errno.EACCES, errno.ENOENT, errno.ELOOP, errno.ENOTDIR}:
+                    raise
+                raise StorageUnavailable("Cartella di destinazione non scrivibile.") from exc
+            job["directory_identity"] = fingerprint(destination)
+            _check_job_storage(job)
+            control.storage_check = lambda: _check_job_storage(job)
+        job["status"] = "downloading"
+        _download_queue().save(job)
+        await _run_download_serial(job, _job_candidates[job_id], control)
+    except StorageUnavailable:
+        job.update(status="paused", error=None, pause_reason="storage", pause=_storage_pause(job))
     except asyncio.CancelledError:
-        _mark_cancelled(job)
+        if _queue_stopping and not control.cancelled.is_set():
+            job.update(status="queued", error=None)
+        else:
+            _mark_cancelled(job)
     except Exception as exc:
         if control.cancelled.is_set():
             _mark_cancelled(job)
-        elif job["files"] and (job.get("format") == "atmos" or job.get("service") == "proxi-mornye"):
+        elif job["files"]:
             job.update(status="partial", error=None)
-            job["logs"].append(str(exc))
+            job["logs"].append(_safe_job_text(exc))
         else:
-            job.update(status="error", error=str(exc))
+            job.update(status="error", error=_safe_job_text(exc))
     finally:
+        _download_queue().save(job)
         _job_tasks.pop(job_id, None)
-        if job["status"] in _FINISHED_DOWNLOADS:
-            _job_controls.pop(job_id, None)
-            if job["status"] != "partial":
-                _job_candidates.pop(job_id, None)
+        _job_controls.pop(job_id, None)
+        _job_candidates.pop(job_id, None)
+        _jobs.pop(job_id, None)
+        _queue_wakeup.set()
 
 
 async def _run_download_serial(job, candidate, control: DownloadControl) -> None:
-    """Execute a queued download while holding the single-download lock."""
-    global _mornye_browser_job
+    """Run a claimed job with the pinned edition and destination."""
     if not candidate or not candidate.get("preview"):
         job.update(status="error", error="Anteprima scaduta; ripeti la ricerca.")
         return
 
     settings = _read_settings()
     service = candidate["service"]
-    destination = candidate.get("_published_destination") or _music_directory(settings["music_folder"])
+    destination = Path(job["destination"]) if "destination" in job else _music_directory(settings["music_folder"])
     job["status"] = "downloading"
     selected_numbers = control.retry_track_numbers or job["track_numbers"]
 
     if service == "proxi-mornye":
-        _mornye_browser_job = job
         try:
-            preferences = {"flac_providers": settings["flac_providers"]} if settings.get("flac_providers") and job.get("format") == "flac" else {}
+            order = job.get("flac_providers", settings.get("flac_providers"))
+            preferences = {"flac_providers": order} if order and job.get("format") == "flac" else {}
             new_files = await mornye_service.download_mornye(
                 candidate=candidate,
                 selected_numbers=selected_numbers,
@@ -3134,7 +3598,6 @@ async def _run_download_serial(job, candidate, control: DownloadControl) -> None
             )
             files = list(dict.fromkeys([*job["files"], *new_files]))
             status = "partial" if _atmos_job_summary(job)["missing"] else "complete"
-            candidate["_published_destination"] = destination
             job.update(status=status, files=files, error=None)
             preview = candidate["preview"]
             _invalidate_library_cache(new_files)
@@ -3153,21 +3616,23 @@ async def _run_download_serial(job, candidate, control: DownloadControl) -> None
             if status == "complete":
                 job.pop("atmos_outcome", None)
             job.update(status=status, files=files, error=None)
+        except StorageUnavailable:
+            raise
         except mornye_service.VerificationPaused as exc:
             control.check()
             snapshot = mornye_service.suspended_sources(job["format"])
             providers = exc.providers or [entry["provider"] for entry in snapshot["sources"]]
             if job["files"]:
                 job.update(status="partial", error=None, suspended_providers=providers)
-                job["logs"].append(str(exc))
+                job["logs"].append(_safe_job_text(exc))
                 return
             status = _read_job_pause(job, providers, snapshot)
             job.update(status="paused", error=None, verification_status="backoff",
                        pause_providers=providers, pause=status)
-            job["logs"].append(str(exc))
+            job["logs"].append(_safe_job_text(exc))
         except Exception as exc:
             control.check()
-            diagnostic = str(exc)
+            diagnostic = _safe_job_text(exc)
             if job["files"]:
                 job.update(status="partial" if _atmos_job_summary(job)["missing"] else "complete", error=None)
                 if job.get("verification_status") in ("failed", "backoff"):
@@ -3184,69 +3649,95 @@ async def _run_download_serial(job, candidate, control: DownloadControl) -> None
                 job["logs"].append(diagnostic)
             else:
                 job.update(status="error", error=diagnostic)
-        finally:
-            _mornye_browser_job = None
-            if not _access_state["running"]:
-                _access_state.update(cloudflare_required=False, vnc_ready=False)
         return
 
-    country = lucida_api.default_country(service)
-    available_numbers = sorted(candidate.get("track_urls", {}).keys())
-    download_all = candidate["kind"] == "album" and selected_numbers == available_numbers
-    if download_all:
-        items = [candidate["item"]["url"]]
-        kind = "album"
-    else:
-        items = [candidate["track_urls"][number] for number in selected_numbers]
-        kind = "track"
-    state = utils.State(paths.STATE_PATH)
-    before = {path for saved_paths in state.done.values() for path in saved_paths}
-    client: LucidaClient | None = None
-    try:
-        client, country = await _open_client(service)
-        with tempfile.TemporaryDirectory(prefix=".proxi-lucida-", dir=destination) as incoming:
-            totals, failures = await downloader.run_batch(
-                LucidaJobClient(client, control, incoming),
-                state,
-                items,
-                kind,
-                service,
-                country,
-                str(destination),
-                jobs=3,
-                dedup=True,
-                organize_on=True,
-                reporter=JobReporter(job),
-                track_numbers=[str(number) for number in selected_numbers],
+    if job["format"] != "flac":
+        raise RuntimeError("Dolby Atmos richiede Proxi-Mornye.")
+    await _run_lucida_download(job, candidate, control, destination, selected_numbers)
+
+
+async def _run_lucida_download(job, candidate, control, destination, numbers):
+    preview = candidate["preview"]
+    tracks = [track for track in preview["tracks"] if track["number"] in numbers]
+    reporter = JobReporter(job, control)
+    publication, target, identities = mornye_service.download_publication(
+        destination, preview, tracks, reporter.check_storage,
+    )
+    found = await asyncio.to_thread(publication.existing, identities, ".flac", target)
+    missing = [number for number in numbers if number not in found]
+    saved = []
+    if missing:
+        service = candidate["service"]
+        track_urls = candidate["track_urls"]
+        whole_album = candidate["kind"] == "album" and missing == sorted(track_urls)
+        urls = [candidate["item"]["url"]] if whole_album else [track_urls[number] for number in missing]
+        with tempfile.TemporaryDirectory(prefix="proxi-lucida-") as directory:
+            root = Path(directory)
+            incoming = root / ".incoming"
+            incoming.mkdir()
+            state = utils.State(str(root / ".state.json"))
+            async with download_limits.provider_slot(service):
+                if provider_limits.until(service):
+                    job.update(status="paused", error=None, pause_reason="provider", pause=_lucida_pause())
+                    return
+                client, country = await _open_client(service)
+                try:
+                    await downloader.run_batch(
+                        LucidaJobClient(client, control, str(incoming)), state, urls,
+                        "album" if whole_album else "track", service, country, directory,
+                        jobs=download_limits.tracks(service, 3), dedup=True, organize_on=True,
+                        reporter=LucidaTransferReporter(job, track_urls), track_numbers=[str(n) for n in missing],
+                    )
+                except Exception as exc:
+                    provider_limits.observe(service, exc)
+                    _invalidate_on_session_error(exc)
+                    raise
+                finally:
+                    await client.aclose()
+            reporter.check_cancelled()
+            files = sorted({Path(path) for group in state.done.values() for path in group
+                            if Path(path).suffix.lower() in {".flac", ".m4a"}})
+            direct = {
+                Path(state.done[track_urls[n]][0]).resolve(): track for track in tracks
+                if (n := track["number"]) in missing and len(state.done.get(track_urls[n], ())) == 1
+            }
+            unassociated = []
+            validated = await mornye_service._await_flac_finalization(
+                files, root, preview["tracks"], set(missing), None, reporter, "LOSSLESS", direct, unassociated,
             )
-        new_files = sorted(
-            {path for saved_paths in state.done.values() for path in saved_paths} - before
-        )
-        _invalidate_library_cache(new_files)
-        if control.cancelled.is_set():
-            control.check()
-        if failures or totals["fail"]:
-            job.update(status="error", error="Download non completato; consulta i dettagli.")
-            return
-        preview = candidate["preview"]
-        _save_download(
-            title=preview["title"],
-            artist=preview["artist"],
-            album=preview["album"],
-            kind=candidate["kind"],
-            service=service,
-            files=new_files,
-            artwork_url=candidate["item"].get("artwork_url", ""),
-        )
-        job.update(status="complete", files=new_files, error=None)
-    except Exception as exc:
-        _invalidate_on_session_error(exc)
-        job.update(status="error", error=str(exc))
-    finally:
-        if client is not None:
-            await client.aclose()
-        if not _access_state["running"]:
-            _access_state.update(cloudflare_required=False, vnc_ready=False)
+            if unassociated:
+                await asyncio.to_thread(mornye_service._recover_unassociated_flacs, unassociated, destination)
+            if validated:
+                task = asyncio.create_task(asyncio.to_thread(
+                    mornye_service._publish_audio_files, list(validated.values()), target,
+                    reporter.begin_publication, reporter.check_cancelled, suffix=".flac",
+                    publication=publication, identities={path: identities[n] for n, path in validated.items()},
+                ))
+                try:
+                    saved = await asyncio.shield(task)
+                except asyncio.CancelledError:
+                    await asyncio.gather(task, return_exceptions=True)
+                    raise
+                published = await asyncio.to_thread(publication.existing,
+                                                    {n: identities[n] for n in validated}, ".flac", target)
+                reporter.note_published(published)
+                for number in published:
+                    reporter.finish(str(number), True, "Pubblicata")
+    reporter.note_published(found)
+    for number in found:
+        reporter.finish(str(number), True, "File già pubblicato")
+    new_files = [*map(str, found.values()), *saved]
+    files = list(dict.fromkeys([*job["files"], *new_files]))
+    _invalidate_library_cache(new_files)
+    if files:
+        _save_download(preview["title"], preview["artist"], preview["album"], candidate["kind"],
+                       candidate["service"], files, preview.get("artwork_url", ""), job["id"])
+    missing = _atmos_job_summary(job)["missing"]
+    if not files and provider_limits.until(candidate["service"]):
+        job.update(status="paused", error=None, pause_reason="provider", pause=_lucida_pause())
+        return
+    job.update(files=files, status="partial" if missing and files else "error" if missing else "complete",
+               error="Nessun file FLAC valido associato." if missing and not files else None)
 
 
 def _read_job_pause(job, providers, snapshot=None):
@@ -3287,6 +3778,14 @@ async def confirm_download(
     candidate_id: str, body: DownloadRequest | None = None
 ) -> dict[str, Any]:
     """Queue a download only after the selected result has been previewed."""
+    queue = _download_queue()
+    request_key = hashlib.sha256(encode([
+        candidate_id, sorted(set(body.track_numbers)) if body and body.track_numbers is not None else None,
+        body.format if body else "flac", getattr(body, "storage", None),
+    ]).encode()).hexdigest()
+    if previous := queue.get(request_key, by_request=True):
+        job = _lookup_job(previous[0]["id"]) or previous[0]
+        return {"id": job["id"], "job": _job_status_payload(job)}
     _prune_candidates()
     candidate = _candidates.get(candidate_id)
     if not candidate:
@@ -3305,6 +3804,8 @@ async def confirm_download(
         raise HTTPException(status_code=422, detail="Seleziona almeno una traccia disponibile.")
 
     audio_format = "atmos" if (body is not None and body.format == "atmos") else "flac"
+    if audio_format == "atmos" and candidate["service"] != "proxi-mornye":
+        raise HTTPException(422, "Dolby Atmos richiede Proxi-Mornye.")
     selected_tracks = [
         track for track in candidate["preview"]["tracks"] if track["number"] in requested_numbers
     ]
@@ -3314,13 +3815,32 @@ async def confirm_download(
 
     if candidate["service"] == "proxi-mornye" and mornye_service.suspended_sources(audio_format)["blocked"]:
         raise HTTPException(409, "Tutte le sorgenti per questo formato sono temporaneamente sospese.")
+    settings = _read_settings()
+    chosen = body.storage if body and body.storage else settings["storage"]
+    folder = settings["music_folder"] if chosen == settings["storage"] else ""
+    storage, destination, stamp = _storage_destination(chosen, folder, len(selected_tracks))
+    edition = candidate["preview"]
+    identities = {
+        str(track["number"]): recording_identity(
+            track, intelligence.normalized(edition["artist"]) + "/" + edition["album"]
+        )
+        for track in selected_tracks
+    }
+    selection = hashlib.sha256(encode([audio_format, str(destination), identities]).encode()).hexdigest()
     job_id = uuid.uuid4().hex
     job = {
         "id": job_id,
         "candidate_id": candidate_id,
+        "destination": str(destination),
+        "storage": storage.id,
+        "volume_identity": stamp,
+        "reserved_bytes": _storage_minimum(len(selected_tracks)),
+        "selection": selection,
+        "flac_providers": settings.get("flac_providers"),
         "kind": candidate["kind"],
         "service": candidate["service"],
         "title": candidate["preview"]["title"],
+        "artwork_url": candidate["preview"].get("artwork_url") or "",
         "artist": candidate["preview"]["artist"],
         "album": candidate["preview"]["album"],
         "track_numbers": sorted(requested_numbers),
@@ -3338,14 +3858,18 @@ async def confirm_download(
         "files": [],
         "error": None,
     }
+    payload = {key: candidate[key] for key in (
+        "service", "kind", "item", "preview", "track_urls", "album_edition", "atmos_evidence", "complete_tracklist"
+    ) if key in candidate}
     async with _jobs_lock:
-        if any(other["status"] in _ACTIVE_DOWNLOADS for other in _jobs.values()):
-            raise HTTPException(409, "È già attivo un download.")
-        _jobs[job_id] = job
-        _job_candidates[job_id] = candidate.copy()
-        _job_controls[job_id] = DownloadControl()
-        _job_tasks[job_id] = asyncio.create_task(_run_download(job_id))
-    return {"id": job_id, "job": job}
+        try:
+            job, _ = queue.submit(job, payload, identities, request_key, free_bytes=storage.free())
+        except ReservationConflict as exc:
+            raise HTTPException(409, "Una registrazione è già prenotata o pubblicata.") from exc
+        except (StorageUnavailable, InsufficientSpace) as exc:
+            raise HTTPException(409, "Destinazione offline o spazio già prenotato.") from exc
+        _queue_wakeup.set()
+    return {"id": job["id"], "job": _job_status_payload(job)}
 
 
 def _atmos_job_summary(job):
@@ -3363,16 +3887,21 @@ def _atmos_job_summary(job):
 
 def _job_status_payload(job):
     payload = {key: value for key, value in job.items() if not key.startswith("_")}
+    payload["tracks"] = {
+        number: {key: value for key, value in track.items() if key != "file_stamp"}
+        for number, track in job["tracks"].items()
+    }
     browser = _browser_status()
     browser["verification_browser_status"] = browser.pop("verification_status", None)
     payload.update(browser)
     control = _job_controls.get(job["id"])
     payload["publishing"] = bool(control and control.committing and job["status"] == "downloading")
     payload["can_cancel"] = bool(
-        control and job["status"] in ("queued", "downloading", "paused") and not control.committing
+        job["status"] in ("queued", "downloading", "paused") and not (control and control.committing)
     )
     if job["status"] == "paused":
-        payload["pause"] = {**job["pause"], "server_time": time.time()}
+        pause = _current_pause(job) if job.get("pause_reason") else job["pause"]
+        payload["pause"] = {**pause, "server_time": time.time()}
     if job["status"] == "downloading" and job.get("format") == "flac" and job.get("_circuit_waits"):
         now, server_time = time.monotonic(), time.time()
         waits = []
@@ -3386,62 +3915,218 @@ def _job_status_payload(job):
                 waits.append({"providers": providers, "until": server_time + remaining})
         if waits:
             payload["circuit_wait"] = {"server_time": server_time, "waits": waits}
-    if job.get("format") == "atmos" or job.get("service") == "proxi-mornye":
-        payload["summary"] = _atmos_job_summary(job)
+    payload["summary"] = _atmos_job_summary(job)
     return payload
+
+
+_push_origin = None
+_push_transport = None
+_push_task = None
+
+
+@app.on_event("startup")
+async def _start_push():
+    global _push_origin, _push_transport, _push_task
+    try:
+        _push_origin, _push_transport = notifications.configuration()
+    except Exception:
+        _push_origin = _push_transport = None
+        logger.error("Configurazione Web Push non valida.")
+        return
+    if _push_transport:
+        _push_task = asyncio.create_task(notifications.worker(notifications.Notifications(DATABASE_FILE), _push_transport))
+
+
+@app.on_event("shutdown")
+async def _stop_push():
+    if _push_task:
+        _push_task.cancel()
+        await asyncio.gather(_push_task, return_exceptions=True)
+
+
+class PushEndpoint(BaseModel):
+    endpoint: str = Field(max_length=2048)
+
+
+class PushPreferences(PushEndpoint):
+    keys: dict[Literal["p256dh", "auth"], str]
+    downloads: bool
+    artists: bool
+
+
+def _push_store(request):
+    if not _push_transport:
+        raise HTTPException(503, "Web Push non configurato.")
+    if request.headers.get("origin") != _push_origin:
+        raise HTTPException(403, "Origine non autorizzata per Web Push.")
+    return notifications.Notifications(DATABASE_FILE)
+
+
+@app.get("/service-worker.js")
+async def push_service_worker():
+    return FileResponse(APP_DIR / "static" / "service-worker.js", media_type="text/javascript",
+                        headers={"Cache-Control": "no-cache", "Service-Worker-Allowed": "/"})
+
+
+@app.get("/api/notifications/config")
+async def push_settings():
+    return {"origin": _push_origin, "public_key": _push_transport.public_key if _push_transport else None}
+
+
+@app.post("/api/notifications/preferences")
+async def push_preferences(request: Request, body: PushEndpoint):
+    try:
+        return {"preferences": _push_store(request).preferences(body.endpoint)}
+    except ValueError as exc:
+        raise HTTPException(422, "Endpoint push non valido.") from exc
+
+
+@app.put("/api/notifications/subscription", status_code=204)
+async def push_subscribe(request: Request, body: PushPreferences):
+    try:
+        _push_store(request).subscribe({"endpoint": body.endpoint, "keys": body.keys}, body.downloads, body.artists)
+    except ValueError as exc:
+        raise HTTPException(422, "Sottoscrizione push non valida.") from exc
+    return Response(status_code=204)
+
+
+@app.delete("/api/notifications/subscription", status_code=204)
+async def push_unsubscribe(request: Request, body: PushEndpoint):
+    try:
+        _push_store(request).unsubscribe(body.endpoint)
+    except ValueError as exc:
+        raise HTTPException(422, "Endpoint push non valido.") from exc
+    return Response(status_code=204)
+
+
+@app.get("/api/jobs")
+async def list_jobs():
+    revision, jobs = _download_queue().snapshot()
+    return {"revision": revision, "jobs": [_job_status_payload(_jobs.get(job["id"], job)) for job in jobs]}
+
+
+@app.get("/api/jobs/events")
+async def job_events(request: Request):
+    async def stream():
+        previous = request.headers.get("last-event-id")
+        deadline = time.monotonic() + 25
+        while time.monotonic() < deadline and not await request.is_disconnected():
+            revision = str(_download_queue().revision())
+            if revision != previous:
+                snapshot = await list_jobs()
+                revision = previous = str(snapshot["revision"])
+                yield f"id: {revision}\ndata: {json.dumps(snapshot, ensure_ascii=False)}\n\n"
+            else:
+                yield ": keepalive\n\n"
+            await asyncio.sleep(1.2)
+
+    return StreamingResponse(stream(), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
+
+
+@app.post("/api/jobs/{job_id}/move/{direction}", status_code=204)
+async def move_download(job_id: str, direction: Literal["up", "down"]):
+    async with _jobs_lock:
+        if job_id in _job_tasks or not _download_queue().move(job_id, -1 if direction == "up" else 1):
+            raise HTTPException(409, "Il download non è più in coda.")
+        _queue_wakeup.set()
+    return Response(status_code=204)
 
 
 @app.get("/api/jobs/{job_id}")
 async def get_job(job_id: str) -> dict[str, Any]:
     """Return the live status, track progress, and logs for one job."""
-    job = _jobs.get(job_id)
+    job = _lookup_job(job_id)
     if not job:
         raise HTTPException(status_code=404, detail="Download non trovato.")
     return _job_status_payload(job)
 
 
+def _lucida_pause():
+    deadline = provider_limits.until("amazon")
+    return {"sources": [{"provider": "ext:amazon", "until": deadline}] if deadline else [],
+            "can_retry": not deadline, "server_time": time.time()}
+
+
+def _current_pause(job):
+    reason = job.get("pause_reason")
+    if reason == "storage":
+        return _storage_pause(job)
+    if reason == "provider":
+        return _lucida_pause()
+    return _read_job_pause(job, job["pause_providers"])
+
+
+def _storage_pause(job):
+    try:
+        _check_job_storage(job, len(job.get("retry_track_numbers") or job["track_numbers"]))
+        ready = True
+    except StorageUnavailable:
+        ready = False
+    return {"sources": [], "can_retry": ready, "server_time": time.time(),
+            "reason": "storage"}
+
+
 @app.get("/api/jobs/{job_id}/pause")
 async def job_pause(job_id: str) -> dict[str, Any]:
-    job = _jobs.get(job_id)
+    job = _lookup_job(job_id)
     if not job or job["status"] != "paused":
         raise HTTPException(409, "Il download non è in pausa.")
+    if job.get("pause_reason"):
+        return _current_pause(job)
     snapshot = mornye_service.suspended_sources(job["format"])
     if not job["pause_providers"]:
         job["pause_providers"] = [entry["provider"] for entry in snapshot["sources"]]
     job["pause"] = _read_job_pause(job, job["pause_providers"], snapshot)
+    _download_queue().save(job)
     return job["pause"]
 
 
 @app.post("/api/jobs/{job_id}/retry", status_code=202)
 async def retry_download(job_id: str) -> dict[str, Any]:
     async with _jobs_lock:
-        job = _jobs.get(job_id)
+        job = _lookup_job(job_id)
         if not job or job["status"] not in {"paused", "partial"}:
             raise HTTPException(409, "Il download non è in pausa o parziale.")
         if job["status"] == "partial":
             return await _retry_partial_download(job)
-        job["pause"] = _read_job_pause(job, job["pause_providers"])
-        if not job["pause"]["can_retry"] or any(other["status"] in _ACTIVE_DOWNLOADS for other in _jobs.values()):
-            raise HTTPException(409, "Riprova quando la pausa è terminata e la coda è libera.")
-        for field in ("pause", "pause_providers", "pause_observed", "verification_status", "browser_error", "browser_viewer_reason"):
+        job["pause"] = _current_pause(job)
+        if not job["pause"]["can_retry"]:
+            raise HTTPException(409, "Riprova quando la pausa è terminata.")
+        for field in ("pause", "pause_reason", "pause_providers", "pause_observed", "verification_status", "browser_error", "browser_viewer_reason"):
             job.pop(field, None)
         for track in job["tracks"].values():
-            track.update(status="In attesa", phase="queued", progress=None)
+            if track["phase"] not in {"owned", "complete"}:
+                track.update(status="In attesa", phase="queued", progress=None)
         job.pop("atmos_outcome", None)
         job.update(status="queued", error=None)
-        _job_controls[job_id] = DownloadControl()
-        _job_tasks[job_id] = asyncio.create_task(_run_download(job_id))
+        _reserve_retry(job)
+        _queue_wakeup.set()
         return {"id": job_id, "job": job}
+
+
+def _reserve_retry(job):
+    try:
+        free_bytes = None
+        if "storage" in job:
+            count = len(job.get("retry_track_numbers") or job["track_numbers"])
+            _check_job_storage(job, count)
+            job["reserved_bytes"] = _storage_minimum(count)
+            free_bytes = _storages()[job["storage"]].free()
+        _download_queue().save(job, reserve=True, free_bytes=free_bytes)
+    except ReservationConflict as exc:
+        raise HTTPException(409, "Una registrazione è già prenotata o pubblicata.") from exc
+    except (StorageUnavailable, InsufficientSpace) as exc:
+        raise HTTPException(409, "Destinazione offline o spazio già prenotato.") from exc
 
 
 async def _retry_partial_download(job):
     """Recheck the original edition while holding the job queue lock."""
     job_id = job["id"]
-    candidate = _job_candidates.get(job_id)
-    if not candidate or candidate["service"] != "proxi-mornye":
+    record = _download_queue().get(job_id)
+    candidate = record[1] if record else None
+    if not candidate:
         raise HTTPException(409, "Edizione originale non più disponibile.")
-    if any(other["status"] in _ACTIVE_DOWNLOADS for other in _jobs.values()):
-        raise HTTPException(409, "È già attivo un download.")
     tracks = candidate["preview"]["tracks"]
     missing = [
         track for track in tracks
@@ -3455,9 +4140,13 @@ async def _retry_partial_download(job):
                else mornye_service.flac_individual_sources(tracks))
     pending = [track["number"] for track in missing if track["number"] not in owned]
     requested = [number for number in pending if number in sources]
+    if candidate["service"] != "proxi-mornye":
+        requested = [number for number in pending if number in candidate["track_urls"]]
     if pending and not requested:
         raise HTTPException(409, "Nessun riferimento individuale univoco per i brani mancanti.")
-    if requested and mornye_service.suspended_sources(audio_format)["blocked"]:
+    if requested and candidate["service"] == "amazon" and provider_limits.until("amazon"):
+        raise HTTPException(409, "Amazon temporaneamente sospeso.")
+    if requested and candidate["service"] == "proxi-mornye" and mornye_service.suspended_sources(audio_format)["blocked"]:
         raise HTTPException(409, "Tutte le sorgenti per questo formato sono temporaneamente sospese.")
 
     for track in missing:
@@ -3469,24 +4158,23 @@ async def _retry_partial_download(job):
                   "verification_backoff", "manual_verification_requested", "verification_request_id", "_verification_profile"):
         job.pop(field, None)
     if requested:
-        control = DownloadControl()
-        control.retry_track_numbers = requested
+        job["retry_track_numbers"] = requested
         job.pop("atmos_outcome", None)
         job.update(status="queued", error=None)
-        _job_controls[job_id] = control
-        _job_tasks[job_id] = asyncio.create_task(_run_download(job_id))
+        _reserve_retry(job)
+        _queue_wakeup.set()
     else:
         job.pop("atmos_outcome", None)
         job.update(status="complete", error=None)
         job["logs"].append("Tutti i brani mancanti sono già presenti in libreria.")
-        _job_candidates.pop(job_id, None)
+        _download_queue().save(job)
     return {"id": job_id, "job": _job_status_payload(job)}
 
 
 @app.post("/api/jobs/{job_id}/cancel", status_code=202)
 async def cancel_download(job_id: str) -> dict[str, Any]:
     async with _jobs_lock:
-        job = _jobs.get(job_id)
+        job = _lookup_job(job_id)
         if not job:
             raise HTTPException(404, "Download non trovato.")
         status = job["status"]
@@ -3494,7 +4182,8 @@ async def cancel_download(job_id: str) -> dict[str, Any]:
             return _job_status_payload(job)
         if status in _FINISHED_DOWNLOADS:
             raise HTTPException(409, "Il download è già terminato.")
-        if not _job_controls[job_id].request_cancel():
+        control = _job_controls.get(job_id)
+        if control and not control.request_cancel():
             raise HTTPException(409, "Pubblicazione finale in corso. Attendi il completamento.")
         if status in ("paused", "queued"):
             task = _job_tasks.pop(job_id, None)
@@ -3503,24 +4192,26 @@ async def cancel_download(job_id: str) -> dict[str, Any]:
             _mark_cancelled(job)
             _job_controls.pop(job_id, None)
             _job_candidates.pop(job_id, None)
+            _jobs.pop(job_id, None)
         else:
             job["status"] = "cancelling"
             job.pop("manual_verification_requested", None)
             if job is _mornye_browser_job:
                 _job_tasks[job_id].cancel()
+        _download_queue().save(job)
+        _queue_wakeup.set()
         return _job_status_payload(job)
 
 
 @app.delete("/api/jobs/{job_id}", status_code=204)
 async def remove_download(job_id: str) -> Response:
     async with _jobs_lock:
-        job = _jobs.get(job_id)
+        job = _lookup_job(job_id)
         if not job:
             return Response(status_code=204)
         if job["status"] not in _FINISHED_DOWNLOADS:
             raise HTTPException(409, "Annulla prima il download.")
-        _jobs.pop(job_id)
-        _job_candidates.pop(job_id, None)
+        _download_queue().remove(job_id)
     return Response(status_code=204)
 
 

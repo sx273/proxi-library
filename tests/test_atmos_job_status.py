@@ -109,12 +109,16 @@ def test_partial_retry_keeps_progress_edition_and_history(monkeypatch, tmp_path,
     monkeypatch.setattr(main, "_browser_status", lambda: {})
     monkeypatch.setattr(main, "_read_settings", lambda: {"music_folder": ""})
     monkeypatch.setattr(main, "_music_directory", lambda _: tmp_path / "original")
-    monkeypatch.setattr(main, "_jobs", {job["id"]: job})
-    monkeypatch.setattr(main, "_job_candidates", {job["id"]: candidate})
+    monkeypatch.setattr(main, "_jobs", {})
+    monkeypatch.setattr(main, "_job_candidates", {})
     monkeypatch.setattr(main, "_job_controls", {job["id"]: main.DownloadControl()})
     monkeypatch.setattr(main, "_job_tasks", {})
     monkeypatch.setattr(main, "_jobs_lock", asyncio.Lock())
-    monkeypatch.setattr(main, "_download_lock", asyncio.Lock())
+    monkeypatch.setattr(main, "_queue_wakeup", asyncio.Event())
+    queue = main._download_queue()
+    queue.initialize()
+    job.update(destination=str(tmp_path / "original"), status="queued", selection="test")
+    queue.submit(job, candidate, {}, "test")
     async def inline(callback, *args):
         return callback(*args)
 
@@ -156,8 +160,9 @@ def test_partial_retry_keeps_progress_edition_and_history(monkeypatch, tmp_path,
     monkeypatch.setattr(main.mornye_service, "download_mornye", download)
 
     async def run():
-        await main._run_download(job["id"])
-        assert job["status"] == "partial"
+        main._schedule_job(job["id"], job, candidate)
+        await main._job_tasks[job["id"]]
+        assert queue.get(job["id"])[0]["status"] == "partial"
         monkeypatch.setattr(main, "_music_directory", lambda _: tmp_path / "changed")
         result = await main.retry_download(job["id"])
         if retry_outcome == "owned":
@@ -165,9 +170,11 @@ def test_partial_retry_keeps_progress_edition_and_history(monkeypatch, tmp_path,
         else:
             assert result["job"]["status"] == "queued"
             assert result["job"]["summary"]["transferred"] == 2
+            main._schedule_job(job["id"])
             await main._job_tasks[job["id"]]
 
     asyncio.run(run())
+    job = queue.get(job["id"])[0]
     assert checked == [2, 3]
     assert calls == [([1, 2, 3], False)] + ([] if retry_outcome == "owned" else [([3], True)])
     assert job["status"] == {"published": "complete", "owned": "complete",

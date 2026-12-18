@@ -298,13 +298,13 @@ def album_coverage(tracks, complete):
 
 
 class LibraryIndex:
-    def __init__(self, path, roots, path_hints, reader=inspect_audio):
+    def __init__(self, path, roots, path_hints, reader=inspect_audio, root_identity=None):
         self.path = path
         self.roots = roots
         self.path_hints = path_hints
         self.reader = reader
         self.stop = threading.Event()
-        self.configured_roots = set()
+        self.root_identity = root_identity or self._root_identity
         self.revision = uuid4().hex
         self.scan_progress = {"state": "idle"}
 
@@ -345,6 +345,18 @@ class LibraryIndex:
     def signature(stat):
         return stat.st_size, stat.st_mtime_ns, stat.st_dev, stat.st_ino
 
+    @staticmethod
+    def _root_identity(root):
+        state = root.stat()
+        return state.st_dev, state.st_ino
+
+    def _available(self, root, expected=None):
+        try:
+            identity = tuple(self.root_identity(root))
+            return expected is None or identity == tuple(expected)
+        except OSError:
+            return False
+
     def update_file(self, db, root, path):
         if path.suffix.lower() not in EXTENSIONS:
             return False
@@ -352,8 +364,8 @@ class LibraryIndex:
         if not stat.S_ISREG(state.st_mode):
             return False
         signature = self.signature(state)
-        row = db.execute("SELECT size,mtime,dev,inode,status FROM files WHERE path=?", (str(path),)).fetchone()
-        if row and tuple(row)[:4] == signature and row["status"] != "retry":
+        row = db.execute("SELECT size,mtime,dev,inode,status,root FROM files WHERE path=?", (str(path),)).fetchone()
+        if row and tuple(row)[:4] == signature and row["status"] != "retry" and row["root"] == str(root):
             return True
         moved = db.execute(
             "SELECT path,data,status FROM files WHERE root=? AND size=? AND mtime=? AND dev=? AND inode=? LIMIT 2",
@@ -396,7 +408,6 @@ class LibraryIndex:
     def _reconcile(self, paths, started):
         self.initialize()
         roots = self.roots()
-        self.configured_roots = set(map(str, roots))
         with closing(self.connect(write=True)) as db:
             if paths is not None:
                 for path in paths:
@@ -404,22 +415,28 @@ class LibraryIndex:
                     try:
                         root = next((r for r in roots if path.is_relative_to(r) and path.resolve() == path), None)
                         if root and not any(p.startswith(".") or p in SKIP for p in path.relative_to(root).parts):
+                            previous = db.execute(
+                                "SELECT dev,inode FROM scan_state WHERE root=?", (str(root),)
+                            ).fetchone()
+                            identity = tuple(self.root_identity(root))
+                            if previous is not None and tuple(previous) != identity:
+                                continue
                             with db:
                                 self.update_file(db, root, path)
+                                if not self._available(root, identity):
+                                    db.rollback()
                     except OSError:
                         continue
                 self.revision = uuid4().hex
                 return
-            seen_roots = set()
             processed = 0
             ready = bool(roots)
             for root in roots:
                 if self.stop.is_set():
                     break
-                count, root_ready = self.scan_root(db, root, seen_roots, processed, len(roots) == 1)
+                count, root_ready = self.scan_root(db, root, set(roots) - {root}, processed, len(roots) == 1)
                 processed += count
                 ready = ready and root_ready
-                seen_roots.add(root)
             if not self.stop.is_set():
                 counts = db.execute(
                     "SELECT COUNT(*), COUNT(NULLIF(json_extract(data,'$.title'),'')),"
@@ -448,16 +465,17 @@ class LibraryIndex:
         db.commit()
         previous = db.execute("SELECT dev,inode FROM scan_state WHERE root=?", (str(root),)).fetchone()
         try:
-            root_stat = root.stat()
+            fingerprint = tuple(self.root_identity(root))
         except OSError:
             with db:
                 db.execute("UPDATE scan_state SET ready=0 WHERE root=?", (str(root),))
             logger.warning("Library index: root unavailable: %s", root)
             return 0, False
-        fingerprint = (root_stat.st_dev, root_stat.st_ino)
         db.execute("INSERT OR IGNORE INTO scan_state VALUES (?,2,unixepoch(),?,?)", (str(root), *fingerprint))
         if previous is not None and tuple(previous) != fingerprint:
             db.execute("UPDATE scan_state SET ready=0 WHERE root=?", (str(root),))
+            db.commit()
+            return 0, False
         db.commit()
         directory_errors = 0
         file_errors = 0
@@ -485,7 +503,7 @@ class LibraryIndex:
         self.scan_progress = {**progress, "processed": processed}
         paths = db.execute("SELECT path FROM scan_queue")
         for number, (path,) in enumerate(paths, 1):
-            if self.stop.is_set():
+            if self.stop.is_set() or (number % 64 == 1 and not self._available(root, fingerprint)):
                 db.rollback()
                 return number - 1, False
             try:
@@ -498,18 +516,18 @@ class LibraryIndex:
                 file_errors += 1
                 db.execute("UPDATE files SET status='retry' WHERE path=?", (path,))
             if number % 64 == 0:
+                if not self._available(root, fingerprint):
+                    db.rollback()
+                    return number, False
                 db.commit()
             self.scan_progress = {**progress, "processed": processed + number}
+        if not self._available(root, fingerprint):
+            db.rollback()
+            return count, False
         with db:
-            try:
-                current = root.stat()
-                same_mount = (current.st_dev, current.st_ino) == fingerprint
-            except OSError:
-                same_mount = False
             has_files = db.execute("SELECT 1 FROM seen LIMIT 1").fetchone()
-            accessible = same_mount and (has_files is not None or previous is None or tuple(previous) == fingerprint)
-            ready = accessible and not directory_errors and not file_errors
-            state = 1 if ready else 3 if accessible and has_files else 0
+            ready = not directory_errors and not file_errors
+            state = 1 if ready else 3 if has_files else 0
             if state == 3:
                 # A partially enumerated root can still verify files that were seen.
                 db.execute("UPDATE files SET status='retry' WHERE root=? AND path NOT IN (SELECT path FROM seen)",
@@ -528,10 +546,12 @@ class LibraryIndex:
     def summary(self):
         try:
             with closing(self.connect()) as db:
+                roots = tuple(map(str, self.roots()))
+                marks = ",".join("?" for _ in roots)
                 rows = db.execute("SELECT artist, json_extract(data, '$.display_artist') AS name,"
-                                  " COUNT(*) AS count FROM files WHERE artist <> '' GROUP BY artist"
-                                  " ORDER BY count DESC, name COLLATE NOCASE").fetchall()
-                count = db.execute("SELECT COUNT(*) FROM files").fetchone()[0]
+                                  f" COUNT(*) AS count FROM files WHERE root IN ({marks}) AND artist <> '' GROUP BY artist"
+                                  " ORDER BY count DESC, name COLLATE NOCASE", roots).fetchall()
+                count = db.execute(f"SELECT COUNT(*) FROM files WHERE root IN ({marks})", roots).fetchone()[0]
             return {"artists": [{"norm": row["artist"], "name": row["name"], "count": row["count"]} for row in rows],
                     "artist_names": [row["name"] for row in rows], "scanned_files": count}
         except sqlite3.Error:
@@ -541,11 +561,11 @@ class LibraryIndex:
         try:
             with closing(self.connect()) as db:
                 db.execute("BEGIN")
-                states = dict(db.execute("SELECT root, ready FROM scan_state"))
-                configured = self.configured_roots
-                active = configured or set(states)
-                verified = {root for root in active if states.get(root) in (1, 2, 3)}
-                ready = bool(configured) and all(states.get(root) == 1 for root in configured)
+                states = {row["root"]: row for row in db.execute("SELECT * FROM scan_state")}
+                configured = set(map(str, self.roots()))
+                verified = {root for root in configured if root in states and states[root]["ready"] in (1, 2, 3)
+                            and self._available(Path(root), (states[root]["dev"], states[root]["inode"]))}
+                ready = bool(configured) and all(root in verified and states[root]["ready"] == 1 for root in configured)
                 return [self.match(db, describe(item, kind), kind, verified, ready)
                         for item, kind in items]
         except sqlite3.Error:

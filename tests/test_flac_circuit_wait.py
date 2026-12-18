@@ -49,6 +49,7 @@ def test_observes_only_actual_wait_for_current_attempt(monkeypatch):
 
 
 def test_flac_fallback_waits_for_upstream_report_and_keeps_provider_order(monkeypatch, tmp_path):
+    monkeypatch.setenv("MORNYE_DATA_DIR", str(tmp_path / "mornye"))
     reporter = make_reporter()
     tracks = [{"number": n, "title": f"Track {n}", "artist": "Fixture",
                "url": f"https://open.spotify.com/track/{n:022d}"} for n in range(1, 8)]
@@ -67,7 +68,7 @@ def test_flac_fallback_waits_for_upstream_report_and_keeps_provider_order(monkey
                 pass
 
             def application_config(self):
-                return None
+                return SimpleNamespace(download=SimpleNamespace(max_concurrent=2))
 
             async def download_request(self, _):
                 if len(calls) == 1:
@@ -102,4 +103,5 @@ def test_flac_fallback_waits_for_upstream_report_and_keeps_provider_order(monkey
 
     asyncio.run(run())
     assert [tier for tier, *_ in calls] == ["HI_RES_LOSSLESS", "LOSSLESS"]
-    assert calls[0][2] == calls[1][2] == [QOBUZ, "apple", "ext:deezer", "ext:tidal-web"]
+    assert calls[0][2] == [QOBUZ, "apple", "ext:deezer", "ext:tidal-web"]
+    assert calls[1][2] == ["apple", "ext:deezer", "ext:tidal-web"]

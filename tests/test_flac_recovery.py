@@ -81,7 +81,7 @@ def test_flac_publication_rolls_back_without_overwriting(monkeypatch, tmp_path):
     monkeypatch.setattr(ms.os, "link", fail_second)
     with pytest.raises(OSError, match="publication failed"):
         ms._publish_audio_files(paths, target, suffix=".flac")
-    assert list(target.iterdir()) == [existing]
+    assert sorted(path for path in target.iterdir() if not path.name.startswith(".")) == [existing]
     assert existing.read_bytes() == b"existing"
     assert all(path.exists() for path in paths)
 
@@ -169,7 +169,7 @@ def test_single_flac_matches_report_with_secondary_tag_differences(tmp_path, tit
     uncertain = []
     finalized = ms._finalize_flac_results([path], tmp_path, [track], {1}, None, reporter, "LOSSLESS", direct, uncertain)
     assert bool(finalized) is accepted
-    assert uncertain == ([] if accepted else [path])
+    assert uncertain == ([path] if not source_ok else [])
     if uncertain:
         assert FLAC(path)["title"] == [title]
         assert FLAC(path)["artist"] == [credits]
@@ -180,3 +180,87 @@ def test_single_report_does_not_accept_a_corrupt_file(tmp_path):
     path.write_bytes(b"fLaC truncated")
     track = {"number": 1, "title": "Bad Boy", "artist": "Finesse"}
     assert ms._finalize_flac_results([path], tmp_path, [track], {1}, None, MagicMock(), "LOSSLESS", path) == {}
+
+
+@pytest.mark.parametrize("certain_count", [0, 5, 10])
+def test_album_fallback_publishes_only_one_file_per_track(monkeypatch, tmp_path, certain_count):
+    tracks = [dict(number=n, track_number=n, disc_number=1, title=f"Track {n}",
+                   artist="Fixture, Guest", url=f"https://listen.tidal.com/track/{n}")
+              for n in range(1, 11)]
+    candidate = dict(kind="album", item={"url": "https://listen.tidal.com/album/1"},
+                     preview=dict(title="Album", artist="Fixture", tracks=tracks))
+    calls = []
+
+    async def download(**kwargs):
+        quality = kwargs["quality"]
+        calls.append((quality, [track["number"] for track in kwargs["selected_tracks"]]))
+        files = []
+        for track in kwargs["selected_tracks"]:
+            rate = 96000 if quality == "HI_RES_LOSSLESS" else 44100
+            path = kwargs["tmp_path"] / f'{track["number"]}.flac'
+            artist = ("Fixture" if track["number"] <= certain_count else "") if rate == 96000 else track["artist"]
+            subprocess.run(
+                ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", f"anullsrc=r={rate}", "-t", "0.05",
+                 "-metadata", f'title={track["title"]}', "-metadata", f"artist={artist}", str(path)], check=True,
+            )
+            files.append(path)
+        return SimpleNamespace(failed=[]), files
+
+    library = tmp_path / "music"
+    recovery = tmp_path / "data"
+    monkeypatch.setenv("DASHBOARD_DATA", str(recovery))
+    monkeypatch.setattr(ms, "_ensure_valid_registry_settings", lambda: None)
+    monkeypatch.setattr(ms, "_run_mornye_download_request", download)
+    monkeypatch.setattr(ms, "suspended_sources", lambda *_: {"sources": []})
+    saved = asyncio.run(ms.download_mornye(candidate, list(range(1, 11)), library, "flac", MagicMock()))
+    assert len(saved) == len(list(library.rglob("*.flac"))) == 10
+    expected_calls = [("HI_RES_LOSSLESS", list(range(1, 11)))]
+    if certain_count < 10:
+        expected_calls.append(("LOSSLESS", list(range(certain_count + 1, 11))))
+    assert calls == expected_calls
+    assert len(list(recovery.rglob("*.flac"))) == 10 - certain_count
+
+    # A subsequent overlapping selection reuses a published file. Only a
+    # newly selected track is sent to the engine, using its individual URL.
+    track = dict(number=11, track_number=1, disc_number=2, title="Bonus",
+                 artist="Fixture", url="https://listen.tidal.com/track/11")
+    tracks.append(track)
+    calls.clear()
+    overlapping = asyncio.run(ms.download_mornye(candidate, [1, 11], library, "flac", MagicMock()))
+    assert set(overlapping) & set(saved) == {saved[0]}
+    assert calls == [("HI_RES_LOSSLESS", [11]), ("LOSSLESS", [11])]
+    assert len(list(library.rglob("*.flac"))) == 11
+
+
+def test_album_report_only_identifies_unique_track_and_file_pairs(tmp_path):
+    tracks = [dict(number=n, url=f"https://listen.tidal.com/track/{n}") for n in (1, 2, 3)]
+    files = [tmp_path / f"{n}.flac" for n in (1, 2, 3)]
+    results = [SimpleNamespace(success=True, file_path=str(path), source=track["url"])
+               for path, track in zip(files, tracks)]
+    report = SimpleNamespace(succeeded=[*results, results[1],
+        SimpleNamespace(success=True, file_path=str(files[2]), source=tracks[1]["url"])])
+    assert ms._flac_report_tracks(report, files, tmp_path, tracks) == {files[0]: tracks[0]}
+
+
+def test_preexisting_tagged_flac_is_reused_without_provider_request(monkeypatch, tmp_path):
+    library = tmp_path / "music"
+    album = library / "Artists/Fixture/Album"
+    album.mkdir(parents=True)
+    file = album / "old file name.flac"
+    subprocess.run(
+        ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "anullsrc", "-t", "0.05",
+         "-metadata", "title=Track", "-metadata", "artist=Fixture",
+         "-metadata", "track=1", str(file)], check=True)
+    contents = file.read_bytes()
+    track = dict(number=1, title="Track", artist="Fixture",
+                 url="https://listen.tidal.com/track/1")
+    candidate = dict(kind="track", item={"url": track["url"]},
+                     preview=dict(title="Track", album="Album", artist="Fixture", tracks=[track]))
+    monkeypatch.setattr(ms, "_ensure_valid_registry_settings", lambda: None)
+
+    async def download(**kwargs):
+        pytest.fail("A valid tagged FLAC already exists")
+
+    monkeypatch.setattr(ms, "_run_mornye_download_request", download)
+    assert asyncio.run(ms.download_mornye(candidate, [1], library, "flac", MagicMock())) == [str(file)]
+    assert file.read_bytes() == contents

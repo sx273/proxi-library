@@ -1,0 +1,8 @@
+# Istruzioni per Proxi Library
+
+- Parti da [PROJECT_STATE.md](docs/PROJECT_STATE.md) e dalla sezione della fase autorizzata nel [piano operativo](docs/REVISION_PLAN.md). Consulta soltanto le sezioni pertinenti. Evita letture integrali ripetute e analisi già svolte. Verifica lo stato Git e preserva le modifiche locali e i file dell’utente.
+- Rispetta il perimetro autorizzato. Mantieni Mornye-Python 2.3.6 e valuta il riuso dei servizi nativi. Per la coda mantieni una sola fonte autorevole. Preserva le correzioni già accettate e la compatibilità iOS Safari e PWA, Android Chrome e PWA, e desktop. Usa API web standard e verifica la disponibilità delle funzionalità.
+- Preserva integrità FLAC, JOC, dec3, associazione delle registrazioni e pubblicazione atomica senza duplicati. Ritenta solo le tracce mancanti e rispetta integralmente Retry-After, anche nei retry interni. Mantieni fsguard, netguard, autenticazione e protezioni dei provider. Tieni credenziali e sessioni fuori da log e artefatti.
+- Usa fixture e Docker locale isolato per le verifiche autorizzate. Distingui benchmark sintetici e risultati reali. Download musicali reali, modifiche a ZimaOS o alla libreria reale, commit e push richiedono autorizzazione esplicita. Evita dipendenze superflue e l’installazione di Everything Claude Code. Mantieni il rapporto in `docs/private/`, escluso da Git e Docker.
+- Aggiorna lo stato e le voci pertinenti del [registro bug](docs/BUG_TRIAGE.md) al termine di ogni fase autorizzata. Registra evidenze, decisioni e verifiche effettive.
+- Consulta all’occorrenza [decisioni](docs/DECISIONS.md), [baseline runtime](docs/RUNTIME_BASELINE.md), [Docker locale](docs/docker-locale.md), [benchmark](docs/BENCHMARKS.md) e [casi di regressione](docs/REGRESSION_CASES.md).

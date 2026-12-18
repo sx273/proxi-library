@@ -13,9 +13,13 @@ services:
       MORNYE_DATA_DIR: /data/mornye
       DASHBOARD_DATA: /data/dashboard
       MUSIC_ROOT: /music
+      # Compilare origine HTTPS di Tailscale Serve e contatto VAPID per attivare Web Push.
+      PROXI_PUSH_ORIGIN: ""
+      PROXI_VAPID_SUBJECT: ""
+      PROXI_VAPID_KEY_FILE: "/data/vapid/private.pem"
     volumes:
       - /DATA/Media/Music:/music
-      # Prima del primo avvio, arrestare il container stabile e copiare la sua AppData nella directory UI.
+      # Mantenere questa AppData anche quando si ricrea il container.
       - /DATA/AppData/proxi-library-mornye-ui:/data
 
 x-casaos:

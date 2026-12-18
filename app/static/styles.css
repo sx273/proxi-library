@@ -63,28 +63,22 @@
 html,
 body {
   margin: 0;
-  min-height: 100vh;
-  min-height: 100dvh;
-  background-color: var(--viewport-bg);
   color: var(--ink);
-  overflow-x: hidden;
-  touch-action: manipulation;
   overscroll-behavior-y: none;
 }
 
-/* WebKit can use a solid canvas color when tinting areas outside the scrollport.
- * Keep the page gradient on the body while matching the active musical surface.
- */
+/* Keep one document scrollport and stable edge-to-edge canvas across screens. */
+html {
+  min-height: 100%;
+  overflow-x: hidden;
+  overflow-x: clip;
+  background-color: var(--viewport-bg);
+}
 body {
-  background-image: linear-gradient(180deg, var(--bg) 0%, var(--bg-tint) 100%);
-}
-
-:root:has(body[data-screen="artist-page"]) {
-  --viewport-bg: var(--artist-viewport-bg, #2a1726);
-}
-
-:root:has(#confirmDialog[open]) {
-  --viewport-bg: var(--album-viewport-bg, #382432);
+  min-height: 100vh;
+  min-height: 100lvh;
+  touch-action: manipulation;
+  background: linear-gradient(180deg, var(--bg) 0%, var(--bg-tint) 100%);
 }
 
 button,
@@ -1788,14 +1782,6 @@ p {
   box-shadow: 0 28px 90px rgba(0, 0, 0, 0.35);
 }
 
-body.modal-scroll-lock {
-  overflow: hidden;
-  position: fixed;
-  width: 100%;
-  left: 0;
-  right: 0;
-}
-
 #confirmDialog,
 .confirm-dialog {
   --sheet-bg: #1c1c1e;
@@ -3420,10 +3406,9 @@ body:has(#settingsDialog[open], #cloudflare-modal[open]) #confirmDialog .shimmer
 @media (max-width: 767px), (pointer: coarse) and (max-height: 550px), (display-mode: standalone) and (pointer: coarse) {
   #confirmDialog[open] {
     inset: 0;
-    width: 100%;
+    width: auto;
     max-width: none;
-    height: 100vh;
-    height: 100dvh;
+    height: auto;
     max-height: none;
     margin: 0;
     border-radius: 0;
@@ -3431,8 +3416,8 @@ body:has(#settingsDialog[open], #cloudflare-modal[open]) #confirmDialog .shimmer
   #confirmDialog .sheet-scroll {
     position: absolute;
     inset: 0;
-    width: 100%;
-    height: 100%;
+    width: auto;
+    height: auto;
   }
   #confirmDialog .sheet-toolbar {
     padding-top: calc(env(safe-area-inset-top, 0px) + 10px);

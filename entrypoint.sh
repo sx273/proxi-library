@@ -21,7 +21,7 @@ else
 fi
 
 # Ensure data directories exist and clean stale Chromium profile locks
-mkdir -p "${DASHBOARD_DATA:-/data/dashboard}" "${MUSIC_ROOT:-/music}" "${LUCIDADL_HOME:-/data/lucidadl}/profile"
+mkdir -p "${DASHBOARD_DATA:-/data/dashboard}" "${LUCIDADL_HOME:-/data/lucidadl}/profile"
 rm -f \
     "${LUCIDADL_HOME:-/data/lucidadl}/profile/SingletonLock" \
     "${LUCIDADL_HOME:-/data/lucidadl}/profile/SingletonSocket" \

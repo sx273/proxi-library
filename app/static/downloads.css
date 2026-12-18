@@ -1,0 +1,38 @@
+.download-activity { display: grid; gap: 14px; }
+.download-activity h2 { font-size: clamp(1.05rem, 3vw, 1.35rem); margin: 0; }
+.download-active { display: grid; gap: 12px; }
+.download-active:empty { display: none; }
+.download-active .job-row {
+  border-radius: 24px;
+  padding: clamp(14px, 3vw, 22px);
+  border: 1px solid var(--glass-border);
+  background: linear-gradient(135deg, var(--accent-soft), transparent 70%), var(--glass-bg);
+  box-shadow: var(--glass-shadow);
+  contain: layout style;
+}
+.download-list { padding: clamp(15px, 3vw, 25px); min-width: 0; }
+.download-list > h2 { margin-bottom: 5px; }
+.download-list .job-row[data-state="queued"] .job-active-card { box-shadow: none; }
+.download-tracks { margin-block-start: 10px; }
+.download-tracks summary { min-height: 44px; align-content: center; cursor: pointer; }
+.download-tracks ol { list-style: none; margin: 0; padding: 0; }
+.download-tracks li {
+  display: grid; gap: 4px; padding: 10px 0;
+  border-top: 1px solid var(--glass-border);
+}
+.download-tracks strong { font-size: .88rem; overflow-wrap: anywhere; }
+.download-tracks span { color: var(--muted); font-size: .8rem; }
+.download-tracks progress { width: 100%; height: 6px; accent-color: var(--accent); }
+.queue-order { min-width: 44px; min-height: 44px; }
+.queue-order[aria-disabled="true"] { opacity: .46; }
+#activitySection :focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+#activitySection [hidden] { display: none; }
+@media (min-width: 820px) {
+  .download-active { grid-template-columns: repeat(auto-fit, minmax(270px, 1fr)); }
+}
+@media (prefers-reduced-motion: reduce) {
+  #activitySection *, #activitySection *::before { animation-duration: .01ms !important; transition-duration: .01ms !important; }
+}
+.notification-settings { border: 1px solid var(--glass-border); border-radius: 14px; padding: 10px 12px; }
+.notification-settings label { display: block; min-height: 36px; align-content: center; }
+.notification-settings input { accent-color: var(--accent); }

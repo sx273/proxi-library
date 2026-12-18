@@ -73,7 +73,7 @@ def test_provider_resolution_is_separate_from_atmos_marker(client, monkeypatch, 
 
         def _call(self, method, *args):
             calls.append(method)
-            return {"tracks": [{"id": "B0D968D6LQ", "audio_modes": ["ATMOS"]}]} if marker == "search" else {}
+            return {"tracks": [{"id": "B0D968D6LQ", "title": "Bad Boy", "artist": "Finesse", "audio_modes": ["ATMOS"]}]} if marker == "search" else {}
 
         def close(self):
             pass
@@ -99,3 +99,68 @@ def test_provider_resolution_is_separate_from_atmos_marker(client, monkeypatch, 
     assert "private" not in str(evidence)
     if marker == "search":
         assert entries[1]["method"] == "customSearch" and entries[1]["result"]["id"] == "B0D968D6LQ"
+
+
+def test_deferred_preview_shared_between_panels(client, monkeypatch):
+    item = {"title": "Fixture", "artist": "Test", "url": "https://listen.tidal.com/album/456"}
+    candidates = {key: {"item": item, "service": "proxi-mornye", "kind": "album"}
+                  for key in ("first", "second")}
+    monkeypatch.setattr(main, "_candidates", candidates)
+    monkeypatch.setattr(main, "_metadata_cache", {})
+    monkeypatch.setattr(main, "_prune_candidates", lambda: None)
+    monkeypatch.setattr(main, "_track_ownership", lambda tracks: [
+        {**track, "ownership": {"status": "missing", "formats": []}} for track in tracks])
+    client.get_playlist.return_value = ({"name": "Fixture"}, [
+        {"title": "Song", "artist": "Test", "url": "https://listen.tidal.com/track/1"}])
+    probe = AsyncMock(return_value=True)
+    monkeypatch.setattr(ms, "_probe_atmos_availability", probe)
+
+    async def run():
+        previews = await asyncio.gather(*(main._load_candidate_preview(k) for k in candidates))
+        assert all(p["tracks"] and p["atmos_pending"] for p in previews)
+        probe.assert_not_awaited()
+        results = await asyncio.gather(*(main.candidate_atmos(k) for k in candidates))
+        assert all(r["dolby_atmos"] for r in results)
+        assert not (await main._load_candidate_preview("first"))["atmos_pending"]
+        client.get_playlist.assert_awaited_once()
+        probe.assert_awaited_once()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("value", ["false", "0", "no", False])
+def test_negative_marker(value):
+    assert not ms._has_atmos_marker({"atmos": value})
+    assert not ms._has_atmos_marker("NO_ATMOS")
+    assert not ms._has_atmos_marker("ATMOSPHERE")
+    assert ms._has_atmos_marker("EAC3_JOC")
+
+
+def test_reference_albums_and_getting_older(client, monkeypatch):
+    class Provider:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def check_availability(self, **kwargs):
+            return {"quality": "ATMOS", "title": "Original", "artist": "Lazza"}
+
+        def _call(self, *args):
+            return {"albums": [{"name": "LOCURA", "artist": "Lazza", "quality": "ATMOS"}]}
+
+        def close(self):
+            pass
+
+    monkeypatch.setitem(sys.modules, "mornye.extensions.provider", SimpleNamespace(JSExtensionProvider=Provider))
+    assert not ms._probe_extension_atmos_sync("amazon", "LOCURA (Jam)", "Lazza", "", "album")
+    client.get_playlist.return_value = ({"name": "FERITE"}, [
+        {"title": f"Track {n}", "artist": "Capo Plaza", "audio_modes": ["ATMOS"] if n == 1 else []}
+        for n in (1, 2, 3)])
+    preview = asyncio.run(ms.preview_mornye({"title": "FERITE", "artist": "Capo Plaza",
+                                           "url": "https://fixture.invalid/album"}, "album"))
+    assert [t["atmos_hint"] for t in preview["tracks"]] == [True, False, False]
+    url = "https://music.amazon.it/tracks/B093JBJWDW"
+    client.get_track_metadata.return_value = {"title": "Getting Older", "artists": "Billie Eilish",
+                                            "external_url": url, "audio_modes": ["ATMOS"]}
+    single = asyncio.run(ms.preview_mornye({"url": "https://open.spotify.com/track/4HOryCnbme0zBnF8LWij3f",
+                                           "title": "Getting Older"}, "track"))
+    assert single["dolby_atmos"] and single["tracks"][0]["external_url"] == url

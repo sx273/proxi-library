@@ -13,12 +13,7 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt ./requirements.txt
-ARG MORNYE_VERSION=""
-RUN if [ -n "$MORNYE_VERSION" ]; then \
-      pip install --no-cache-dir -r requirements.txt "mornye==$MORNYE_VERSION"; \
-    else \
-      pip install --no-cache-dir -r requirements.txt; \
-    fi
+RUN pip install --no-cache-dir -r requirements.txt
 
 RUN apt-get update \
  && python -m playwright install-deps chromium \

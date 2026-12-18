@@ -9,7 +9,7 @@
     <meta name="theme-color" content="#050506" media="(prefers-color-scheme: dark)" />
     <title>Proxy-Library</title>
     <link rel="icon" type="image/png" href="/static/app-icon.png" />
-    <link rel="manifest" href="/static/manifest.webmanifest?v=2" />
+    <link rel="manifest" href="/static/manifest.webmanifest?v=3" />
     <link rel="apple-touch-icon" sizes="180x180" href="/static/app-icon.png" />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -18,8 +18,9 @@
       rel="stylesheet"
     />
     <link rel="preload" href="/static/note_home.png" as="image" media="(prefers-reduced-motion: no-preference)">
-    <link rel="stylesheet" href="/static/styles.css?v=29" />
-    <link rel="stylesheet" href="/static/artist.css?v=2" />
+    <link rel="stylesheet" href="/static/styles.css?v=30" />
+    <link rel="stylesheet" href="/static/artist.css?v=3" />
+    <link rel="stylesheet" href="/static/downloads.css?v=1" />
   </head>
   <body data-screen="home">
     <div id="splashOverlay" class="splash-overlay" aria-hidden="true" inert>
@@ -181,6 +182,11 @@
         </div>
       </section>
 
+      <section id="followedReleases" class="glass-card followed-releases" aria-labelledby="followedReleasesTitle" hidden>
+        <h2 id="followedReleasesTitle">Dagli artisti che segui</h2>
+        <div class="follow-release-list"></div>
+      </section>
+
       <section class="store-section" id="recommendedSection" aria-label="Consigliati per te">
         <div class="section-heading">
           <div>
@@ -229,14 +235,13 @@
     </div>
     <div class="layout" id="downloads" hidden>
       <h1>Download</h1>
-      <section class="activity-section glass-card" id="activitySection" aria-live="polite">
-        <div class="section-heading">
-          <div>
-            <h2>Attività</h2>
-          </div>
-        </div>
-        <div class="job-list" id="jobList">
-          <p class="empty-state">Tutto vuoto qui!</p>
+      <section class="download-activity" id="activitySection" aria-label="Attività download">
+        <h2 id="activeDownloadsHeading" hidden>In corso</h2>
+        <div class="job-list download-active" id="activeJobList"></div>
+        <div class="glass-card download-list">
+          <h2>Coda e risultati</h2>
+          <div class="job-list" id="jobList"></div>
+          <p class="empty-state" id="emptyJobs">Nessun download in coda.</p>
         </div>
       </section>
 
@@ -322,12 +327,24 @@
           <option value="amazon">Amazon (Lucida)</option>
           <option value="proxi-mornye">Proxi-Mornye</option>
         </select>
+        <label class="field-label" for="storageDefault">Destinazione predefinita</label>
+        <select id="storageDefault" name="storage"></select>
         <label class="field-label" for="musicFolder">Cartella nella libreria</label>
         <div class="path-field">
           <span id="musicRootLabel">/music</span>
           <input id="musicFolder" name="music_folder" type="text" placeholder="Es. Rock/Jazz (vuoto = principale)" maxlength="400" />
         </div>
         <p class="field-hint">La cartella deve trovarsi nel volume musicale montato su Docker. Le sottocartelle artista/album vengono create automaticamente.</p>
+        <fieldset class="notification-settings">
+          <legend>Notifiche su questo dispositivo</legend>
+          <label><input id="pushDownloads" type="checkbox" checked /> Esiti dei download</label>
+          <label><input id="pushArtists" type="checkbox" checked /> Uscite degli artisti seguiti</label>
+          <div class="job-actions">
+            <button type="button" class="text-button" id="pushEnable" disabled>Attiva notifiche</button>
+            <button type="button" class="text-button" id="pushDisable" hidden>Disattiva</button>
+          </div>
+          <p class="field-hint" id="pushStatus" role="status"></p>
+        </fieldset>
         <div class="session-box">
           <div class="session-copy">
             <span class="session-icon">↗</span>
@@ -406,7 +423,9 @@
     </dialog>
 
     <div class="toast" id="toast" role="status" aria-live="polite"></div>
-    <script src="/static/artist.js?v=3" defer></script>
-    <script src="/static/app.js?v=41" defer></script>
+    <script src="/static/artist.js?v=4" defer></script>
+    <script src="/static/follow.js?v=1" defer></script>
+    <script src="/static/notifications.js?v=2" defer></script>
+    <script src="/static/app.js?v=44" defer></script>
   </body>
 </html>

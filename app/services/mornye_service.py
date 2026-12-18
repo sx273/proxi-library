@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 from contextvars import ContextVar
-import errno
 import hashlib
 import math
 import json
@@ -22,7 +21,11 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+from app.services import download_limits
+from app.services.timing import timed
+from app.services import provider_limits
 from app.services import amazon_edition, atmos_outcomes, library_intelligence as intelligence, tidal_edition
+from app.services.audio_publication import Publication, recording_identity, title_variant
 from app.services.album_tags import apply_album_tags, edition_fields, match_edition_tracks
 from app.services.atmos_container import audio_packet_hash, finalize_container
 from app.services.atmos_validation import _run as _run_audio_tool, validate_atmos_file
@@ -205,16 +208,13 @@ def _has_atmos_marker(obj: Any) -> bool:
         return False
     if isinstance(obj, str):
         upper = obj.upper()
-        return "ATMOS" in upper or "JOC" in upper
+        return bool(re.search(r"(?<![A-Z0-9])(?:ATMOS|JOC)(?![A-Z0-9])", upper)
+                    and not re.search(r"\b(?:NO|NOT|WITHOUT|NON|SENZA)[ _-]+(?:DOLBY[ _-]+)?(?:ATMOS|JOC)|UNAVAILABLE", upper))
     if isinstance(obj, (list, tuple, set)):
         return any(_has_atmos_marker(item) for item in obj)
     if isinstance(obj, dict):
-        if (
-            obj.get("dolby_atmos")
-            or obj.get("atmos")
-            or obj.get("is_atmos")
-            or obj.get("has_atmos")
-        ):
+        if any(str(obj.get(key)).strip().casefold() in {"true", "1", "yes", "atmos"}
+               for key in ("dolby_atmos", "atmos", "is_atmos", "has_atmos")):
             return True
         for key in (
             "quality",
@@ -247,7 +247,7 @@ def _has_atmos_marker(obj: Any) -> bool:
                 return True
         return False
 
-    if _extract_attr(obj, "dolby_atmos", "atmos", "is_atmos", "has_atmos", default=False):
+    if str(_extract_attr(obj, "dolby_atmos", "atmos", "is_atmos", "has_atmos", default=False)).lower() in {"true", "1"}:
         return True
     for attr_name in (
         "status",
@@ -475,6 +475,7 @@ async def ensure_extensions_installed() -> dict[str, Any]:
         return {"ok": False, "installed": [], "newly_installed": [], "failed": {"startup": str(exc)}}
 
 
+@timed("mornye_client_open")
 async def _open_mornye(
     output_dir: str | None = None,
     services: list[str] | None = None,
@@ -506,6 +507,7 @@ async def _open_mornye(
         use_album_track_numbers=use_album_track_numbers,
         filename_format=filename_format,
         dolby_to_ac3=dolby_to_ac3,
+        track_max_retries=0,
         sync_extensions=False,
         registries=[MORNYE_REGISTRY_URL],
     )
@@ -667,6 +669,29 @@ def _probe_extension_atmos_sync(
     """Inspect ext:apple-music / ext:tidal-web / ext:amazon metadata synchronously for Dolby Atmos support."""
     from mornye.extensions.provider import JSExtensionProvider
 
+    def compatible(row, *, direct=False):
+        if not isinstance(row, dict):
+            return False
+        name = row.get("title") or row.get("name")
+        credited = _format_artists(row.get("artist") or row.get("artists") or row.get("artist_name"))
+        native_album = row.get("album_name") or row.get("album")
+        if isinstance(native_album, dict):
+            native_album = native_album.get("name") or native_album.get("title")
+        if album and native_album and title_variant(str(native_album)) != title_variant(album):
+            return False
+        if kind == "track" and title_variant(album) and not native_album and not title_variant(title):
+            return False
+        if isrc and row.get("isrc") and kind == "track" and str(row["isrc"]).upper() != isrc.upper():
+            return False
+        if not name:
+            return direct and bool(isrc)
+        requested = intelligence.describe({"title": title, "artist": artist}, kind)
+        found = intelligence.describe({"title": name, "artist": credited}, kind)
+        if found["title"] != requested["title"] or title_variant(str(name)) != title_variant(title):
+            return False
+        return bool((found["artist"] and found["artist"] == requested["artist"])
+                    or (not credited and kind == "track" and isrc and (direct or row.get("isrc"))))
+
     def observe(method, response, marker, candidate=None):
         if observations is None or not isinstance(response, dict):
             return
@@ -696,6 +721,7 @@ def _probe_extension_atmos_sync(
                     or _has_atmos_marker(avail.get("quality"))
                     or _has_atmos_marker(avail.get("audio_modes"))
                 )
+                marker = marker and compatible(avail, direct=True)
                 observe("checkAvailability", avail, marker)
                 if marker:
                     return True
@@ -742,13 +768,14 @@ def _probe_extension_atmos_sync(
                         or _has_atmos_marker(cand.get("audioModes"))
                     )
                 )
+                marker = marker and compatible(cand)
                 observe("customSearch", cand, marker)
                 if marker:
                     return True
 
             if kind == "track":
                 for cand in candidates[:3]:
-                    if not isinstance(cand, dict):
+                    if not compatible(cand):
                         continue
                     tid = str(cand.get("tidal_id") or cand.get("id") or "").split(":")[-1].strip()
                     opts = (
@@ -768,6 +795,8 @@ def _probe_extension_atmos_sync(
                             or _has_atmos_marker(avail.get("quality"))
                             or _has_atmos_marker(avail.get("audio_modes"))
                         )
+                        if marker and (avail.get("title") or avail.get("name") or avail.get("isrc")):
+                            marker = compatible(avail, direct=True)
                         observe("checkAvailability", avail, marker, cand)
                         if marker:
                             return True
@@ -780,6 +809,7 @@ def _probe_extension_atmos_sync(
             provider.close()
 
 
+@timed("atmos_catalog_probe")
 async def _probe_atmos_availability(item: dict[str, Any], kind: str, observations: list[dict] | None = None) -> bool:
     """Check whether Dolby Atmos is available via metadata and apple-music / tidal-web / amazon with a safe timeout."""
     if observations is None:
@@ -805,6 +835,8 @@ async def _probe_atmos_availability(item: dict[str, Any], kind: str, observation
         probe_album: str,
         number: int | None = None,
     ) -> bool:
+        if provider_limits.until(ext_id):
+            return False
         # A timed-out worker can finish after the preview has been cached.
         local: list[dict] = []
         try:
@@ -870,7 +902,8 @@ def _positive_int(value: Any) -> int:
         return 0
 
 
-async def preview_mornye(item: dict[str, Any], kind: str) -> dict[str, Any]:
+@timed("mornye_preview")
+async def preview_mornye(item: dict[str, Any], kind: str, *, defer_probe=False) -> dict[str, Any]:
     """Resolve full track list and Dolby Atmos availability for a Mornye candidate."""
     _ensure_valid_registry_settings()
     title = str(item.get("title") or "Titolo sconosciuto").strip()
@@ -1007,6 +1040,7 @@ async def preview_mornye(item: dict[str, Any], kind: str) -> dict[str, Any]:
                 {
                     "ownership_metadata": _ownership_track_metadata(tr),
                     "number": idx,
+                    "atmos_hint": bool(track_evidence.get("atmos_marker")),
                     "title": tr_title,
                     "artist": tr_artist,
                     "url": tr_url,
@@ -1087,7 +1121,9 @@ async def preview_mornye(item: dict[str, Any], kind: str) -> dict[str, Any]:
         ),
         "sample_tracks": tracks_out[:3],
     }
-    dolby_atmos = atmos_from_tracks or await _probe_atmos_availability(probe_item, kind, observations)
+    dolby_atmos = atmos_from_tracks or _has_atmos_marker(item)
+    if not dolby_atmos and not defer_probe:
+        dolby_atmos = await _probe_atmos_availability(probe_item, kind, observations)
 
     return {
         "title": title,
@@ -1097,6 +1133,7 @@ async def preview_mornye(item: dict[str, Any], kind: str) -> dict[str, Any]:
         "tracks": tracks_out,
         "dolby_atmos": bool(dolby_atmos),
         "atmos_evidence": evidence,
+        "pending_probe": probe_item if defer_probe and not dolby_atmos else None,
         "album_edition": edition,
         "complete_tracklist": bool(edition and complete_tracklist and len(source_tracks) == len(resolved_tracks)
                                    and all(_extract_attr(tr, "title", "name", default="") for tr in source_tracks)),
@@ -1246,6 +1283,11 @@ def _unique_destination(target_dir: Path, filename: str, *, reserve_lrc: bool = 
     return dest
 
 
+class AtmosFinalizationError(ValueError):
+    """Failure after source validation during MP4 or tag finalization."""
+
+
+@timed("atmos_validation_and_container")
 def _finalize_atmos_track(src: Path, album_tags: dict | None = None, track: dict | None = None) -> Path:
     started = perf_counter()
     path = validate_atmos_file(src)
@@ -1258,7 +1300,10 @@ def _finalize_atmos_track(src: Path, album_tags: dict | None = None, track: dict
         audio = _prepare_audio_tags(source, strict=True, album_tags=album_tags, track=track)
         return audio.save if audio is not None else None
 
-    result = finalize_container(path, prepare_tags=prepare_tags, reference=reference)
+    try:
+        result = finalize_container(path, prepare_tags=prepare_tags, reference=reference)
+    except (OSError, ValueError, RuntimeError) as exc:
+        raise AtmosFinalizationError(str(exc)) from exc
     logger.info(
         "Atmos %s: verifica e hash sorgente %.2fs, finalizzazione e verifica MP4 %.2fs",
         src.name, decoded - started, perf_counter() - decoded,
@@ -1272,11 +1317,12 @@ async def _finalize_atmos_files(
     started = perf_counter()
     downloaded = list(matched)
     validated = {}
-    for offset in range(0, len(downloaded), 2):
-        paths = downloaded[offset:offset + 2]
+    width = download_limits.setting("PROXI_DOWNLOAD_VALIDATION", 2, 8)
+    for offset in range(0, len(downloaded), width):
+        paths = downloaded[offset:offset + width]
         workers = asyncio.gather(*(
-            asyncio.to_thread(_finalize_atmos_track, src, edition["tags"], matched[src])
-            if edition else asyncio.to_thread(_finalize_atmos_track, src)
+            download_limits.validate(_finalize_atmos_track, src, edition["tags"], matched[src])
+            if edition else download_limits.validate(_finalize_atmos_track, src)
             for src in paths
         ), return_exceptions=True)
         try:
@@ -1290,6 +1336,8 @@ async def _finalize_atmos_files(
                     code = "invalid_joc" if re.search(
                         r"JOC|Codec non conforme|AC-4 rilevato|multicanale non confermato", str(result), re.I,
                     ) else "validation"
+                    if isinstance(result, AtmosFinalizationError):
+                        code = "finalization"
                     issues.append({"code": code, "http": None})
                 reporter.status(str(matched[src]["number"]), "Validazione non riuscita")
                 reporter.log(f"{provider}: {src.name} — {result}")
@@ -1371,7 +1419,7 @@ def atmos_individual_sources(tracks: list[dict]) -> dict[int, str]:
 
 
 async def _await_flac_finalization(*args):
-    task = asyncio.create_task(asyncio.to_thread(_finalize_flac_results, *args))
+    task = asyncio.create_task(download_limits.validate(_finalize_flac_results, *args))
     try:
         return await asyncio.shield(task)
     except asyncio.CancelledError:
@@ -1395,8 +1443,37 @@ def _flac_single_result_path(report, sources, files, root):
     return path if path == files[0].resolve() and path.is_relative_to(root.resolve()) else None
 
 
-def _check_flac_single_identity(path, track, stream):
-    """Reject clear contradictions while allowing tag variations on an identified file."""
+def _flac_report_tracks(report, files, root, tracks):
+    by_reference = {}
+    for track in tracks:
+        url = track.get("external_url") or track.get("url") or ""
+        if ref := _atmos_track_reference(url):
+            by_reference.setdefault(ref, []).append(track)
+    reported = {}
+    paths = {path.resolve() for path in files}
+    for result in getattr(report, "succeeded", None) or []:
+        source = _atmos_track_reference(getattr(result, "source", None) or "")
+        matches = by_reference.get(source, [])
+        filename = getattr(result, "file_path", None)
+        if (len(matches) != 1 or not filename or getattr(result, "success", None) is not True
+                or getattr(result, "skipped", False)):
+            continue
+        path = Path(filename).resolve()
+        if path in paths and path.is_relative_to(root.resolve()):
+            reported.setdefault(path, []).append(matches[0])
+    counts = {}
+    for matches in reported.values():
+        for track in matches:
+            counts[track["number"]] = counts.get(track["number"], 0) + 1
+    return {path: matches[0] for path, matches in reported.items()
+            if len(matches) == 1 and counts[matches[0]["number"]] == 1}
+
+
+class FlacIdentityConflict(ValueError):
+    """The delivered audio contradicts the requested recording."""
+
+
+def _flac_file_identity(path, stream):
     import mutagen
     from mutagen.mp4 import MP4
 
@@ -1404,47 +1481,97 @@ def _check_flac_single_identity(path, track, stream):
     tags = audio.tags if audio is not None and audio.tags is not None else {}
     mp4 = isinstance(audio, MP4)
 
-    def tag_values(mp4_key, vorbis_key):
-        values = tags.get(mp4_key if mp4 else vorbis_key) or []
-        if not isinstance(values, (tuple, list)):
-            values = [values]
-        return [v.decode("utf-8", "replace") if isinstance(v, bytes) else str(v) for v in values]
+    def values(mp4_key, vorbis_key):
+        return [v.decode("utf-8", "replace") if isinstance(v, bytes) else str(v)
+                for v in tags.get(mp4_key if mp4 else vorbis_key, [])]
 
-    title = next(iter(tag_values("©nam", "title")), "")
-    artist = ", ".join(tag_values("©ART", "artist"))
-    isrc = next(iter(tag_values("----:com.apple.iTunes:ISRC", "isrc")), "")
-    delivered = {"title": title, "artist": artist, "isrc": isrc}
-    requested = intelligence.describe(track)
+    return {"title": next(iter(values("©nam", "title")), ""),
+            "artist": ", ".join(values("©ART", "artist")),
+            "isrc": next(iter(values("----:com.apple.iTunes:ISRC", "isrc")), ""),
+            "album": next(iter(values("©alb", "album")), ""),
+            "duration_seconds": stream.get("duration")}
+
+
+def _version_markers(title):
+    # A version suffix can follow an unbracketed featuring credit.
+    title = intelligence.normalized(title)
+    return ({word for word in intelligence.VARIANT.findall(title) if word != "explicit"}
+            | set(re.findall(r"\bjam\b", title)))
+
+
+def _flac_identity_score(delivered, track, *, direct=False):
+    requested, found = map(intelligence.describe, (track, delivered))
+    title = delivered["title"]
+    left, _, credits, _ = amazon_edition._track_identity(track, track["title"])
+    right, _, received, _ = amazon_edition._track_identity(delivered, title)
+    same_isrc = bool(requested["isrc"] and requested["isrc"] == found["isrc"])
+    if title and ((left["title"], left["version"]) != (right["title"], right["version"])
+                  or title_variant(track["title"]) != title_variant(title)
+                  or _version_markers(track["title"]) != _version_markers(title)):
+        raise FlacIdentityConflict("Titolo o versione diversa dalla traccia richiesta")
+    album = track.get("album")
+    if (isinstance(album, str) and album and delivered["album"] and
+            title_variant(album) != title_variant(delivered["album"])):
+        raise FlacIdentityConflict("Variante dell’album incompatibile con la registrazione richiesta")
+    if requested["isrc"] and found["isrc"] and not same_isrc:
+        raise FlacIdentityConflict("ISRC del file diverso dalla traccia richiesta")
+    if credits and received and set(credits).isdisjoint(received):
+        raise FlacIdentityConflict("Artisti del file incompatibili con la traccia richiesta")
+    if requested["duration"] and found["duration"]:
+        if abs(found["duration"] - requested["duration"]) > max(3000, requested["duration"] * .02):
+            raise FlacIdentityConflict("Durata incompatibile con la traccia richiesta")
+    if direct:
+        return 3
+    if same_isrc:
+        return 2
+    if title and requested["artist"] and found["artist"] and credits and received and credits[0] == received[0]:
+        return 1
+    return 0
+
+
+def _match_flac_identity(path, stream, tracks, direct):
+    delivered = _flac_file_identity(path, stream)
+    if direct:
+        _flac_identity_score(delivered, direct, direct=True)
+        return direct, 3
+
+    matches = []
     found = intelligence.describe(delivered)
-    if requested["isrc"] and found["isrc"] and requested["isrc"] != found["isrc"]:
-        raise ValueError("ISRC del file diverso dalla traccia richiesta")
-    if title:
-        left, _, credits, _ = amazon_edition._track_identity(track, track["title"])
-        right, _, received, _ = amazon_edition._track_identity(delivered, title)
-        # Keep a version suffix even if it follows an unbracketed featuring credit.
-        def variants(text):
-            return {match for match in intelligence.VARIANT.findall(intelligence.normalized(text))
-                    if match != "explicit"} | set(re.findall(r"\bjam\b", intelligence.normalized(text)))
+    for track in tracks:
+        # A conflicting title cannot be rescued by matching credits.
+        requested = intelligence.describe(track)
+        if (found["title"] and requested["title"] != found["title"]
+                and not (found["isrc"] and found["isrc"] == requested["isrc"])
+                and not re.search(r"feat|ft\.|explicit", delivered["title"] + track["title"], re.I)):
+            continue
+        try:
+            score = _flac_identity_score(delivered, track)
+        except FlacIdentityConflict:
+            # Reject an explicitly contradictory file if its ISRC or its
+            # title and artist identify the conflicting catalogue entry.
+            if ((requested["isrc"] and requested["isrc"] == found["isrc"]) or
+                    (requested["title"] == found["title"] and requested["artist"] and
+                     requested["artist"] == found["artist"])):
+                matches.append((-1, track))
+        else:
+            if score:
+                matches.append((score, track))
+    highest = max((score for score, _ in matches), default=0)
+    if highest < 0:
+        raise FlacIdentityConflict("Metadati incompatibili con la registrazione richiesta")
+    best = [track for score, track in matches if score == highest]
+    if len(best) != 1:
+        raise ValueError("Identità della traccia non determinabile")
+    return best[0], highest
 
-        if ((left["title"], left["version"]) != (right["title"], right["version"])
-                or variants(track["title"]) != variants(title)):
-            raise ValueError("Titolo o versione diversa dalla traccia richiesta")
-    else:
-        credits, received = requested["credits"], found["credits"]
-    if artist and credits and received and set(credits).isdisjoint(received):
-        raise ValueError("Artisti del file incompatibili con la traccia richiesta")
-    length = stream.get("duration")
-    if requested["duration"] and length and length != "N/A":
-        if abs(float(length) * 1000 - requested["duration"]) > max(3000, requested["duration"] * .02):
-            raise ValueError("Durata incompatibile con la traccia richiesta")
 
-
+@timed("flac_validation_and_tags")
 def _finalize_flac_results(downloaded, root, tracks, selected_numbers, edition, reporter, tier, direct_path=None, unassociated=None):
     """Match and validate each FLAC independently before any library write."""
     from mutagen.flac import FLAC
 
     matched = {}
-    ambiguous = set()
+
     def preserve(path, reason):
         if unassociated is not None:
             unassociated.append(path)
@@ -1481,7 +1608,7 @@ def _finalize_flac_results(downloaded, root, tracks, selected_numbers, edition, 
                 if output_info.sample_rate != rate or output_info.bits_per_sample < bits:
                     raise ValueError("Conversione ALAC con perdita di risoluzione")
                 lrc = path.with_suffix(".lrc")
-                if lrc.is_file() and lrc != converted.with_suffix(".lrc"):
+                if lrc.is_file() and not lrc.is_symlink() and lrc != converted.with_suffix(".lrc"):
                     shutil.copyfile(lrc, converted.with_suffix(".lrc"))
                 path = converted
             elif path.suffix.lower() != ".flac":
@@ -1489,40 +1616,35 @@ def _finalize_flac_results(downloaded, root, tracks, selected_numbers, edition, 
             if FLAC(path).info.length <= 0:
                 raise ValueError("Durata FLAC non valida")
             try:
-                if direct_path is not None and identity_path.resolve() == direct_path and len(tracks) == 1:
-                    track = tracks[0]
-                    _check_flac_single_identity(identity_path, track, stream)
+                if isinstance(direct_path, dict):
+                    direct = direct_path.get(identity_path.resolve())
                 else:
-                    track = match_edition_tracks([identity_path], tracks, strict_identity=True)[identity_path]
+                    direct = tracks[0] if len(tracks) == 1 and identity_path.resolve() == direct_path else None
+                track, score = _match_flac_identity(identity_path, stream, tracks, direct)
+            except FlacIdentityConflict:
+                raise
             except ValueError as exc:
                 preserve(path, exc)
                 continue
             number = track["number"]
             if number not in selected_numbers:
                 continue
-            if number in ambiguous:
-                preserve(path, "più risultati per la stessa traccia")
-                continue
-            if previous := matched.get(number):
-                if audio_packet_hash(previous[0]) != audio_packet_hash(path):
-                    matched.pop(number)
-                    ambiguous.add(number)
-                    preserve(previous[0], "più risultati per la stessa traccia")
-                    preserve(path, "più risultati per la stessa traccia")
-                continue
-            matched[number] = (path, track)
+            matched.setdefault(number, []).append((score, path, track))
             if os.environ.get("PROXI_FLAC_TRACE") == "1":
                 logger.info("FLAC trace stage=validated codec=%s bits=%s rate=%s", codec, bits, rate)
         except Exception as exc:
             reporter.log(f"Risultato FLAC ignorato ({path.name}): {exc or type(exc).__name__}")
     validated = {}
-    for number, (path, track) in matched.items():
-        try:
-            _clean_audio_file_lyrics(path, strict=True,
-                                     album_tags=edition["tags"] if edition else None, track=track)
+    for number, choices in matched.items():
+        for _, path, track in sorted(choices, key=lambda row: -row[0]):
+            try:
+                _clean_audio_file_lyrics(path, strict=True,
+                                         album_tags=edition["tags"] if edition else None, track=track)
+            except Exception as exc:
+                reporter.log(f"Risultato FLAC ignorato ({path.name}): {exc or type(exc).__name__}")
+                continue
             validated[number] = path
-        except Exception as exc:
-            reporter.log(f"Risultato FLAC ignorato ({path.name}): {exc or type(exc).__name__}")
+            break
     return validated
 
 
@@ -1531,7 +1653,7 @@ def flac_individual_sources(tracks: list[dict]) -> dict[int, str]:
     counts: dict[str, int] = {}
     for track in tracks:
         url = str(track.get("external_url") or track.get("url") or "").strip()
-        if url:
+        if url and not (intelligence.reference(url, "album") and not _atmos_track_reference(url)):
             ref = _atmos_track_reference(url) or url
             sources[track["number"]] = (url, ref)
             counts[ref] = counts.get(ref, 0) + 1
@@ -1544,49 +1666,37 @@ def _publish_atmos_files(
     return _publish_audio_files(downloaded, target_dir, begin_commit, check_cancelled, suffix=".m4a")
 
 
+@timed("publish_audio")
 def _publish_audio_files(
-    downloaded: list[Path], target_dir: Path, begin_commit=None, check_cancelled=None, *, suffix: str
+    downloaded: list[Path], target_dir: Path, begin_commit=None, check_cancelled=None, *,
+    suffix: str, publication=None, identities=None,
 ) -> list[str]:
-    """Stage complete files on the library filesystem and roll back failed publication."""
-    saved: list[str] = []
-    published: list[Path] = []
-    with tempfile.TemporaryDirectory(prefix=".proxi-audio-", dir=target_dir) as directory:
-        staged = []
-        for index, src in enumerate(downloaded):
-            if check_cancelled is not None:
-                check_cancelled()
-            audio = Path(directory) / str(index)
-            try:
-                os.link(src.resolve(strict=True), audio)
-            except OSError as exc:
-                if exc.errno not in (errno.EXDEV, errno.EPERM, errno.EACCES, errno.EMLINK, errno.ENOTSUP, errno.ENOSYS):
-                    raise
-                shutil.copy2(src, audio)
-            lrc = src.with_suffix(".lrc")
-            lyrics = None
-            if lrc.is_file():
-                lyrics = audio.with_suffix(".lrc")
-                shutil.copyfile(lrc, lyrics)
-                _clean_lrc_file(lyrics)
-            staged.append((audio, lyrics, _safe_filename(src.stem, "Track") + suffix))
-        if begin_commit is not None:
-            begin_commit()
-        try:
-            publish = os.link if suffix == ".flac" else os.replace
-            for audio, lyrics, name in staged:
-                destination = _unique_destination(target_dir, name, reserve_lrc=True)
-                if lyrics is not None:
-                    sidecar = destination.with_suffix(".lrc")
-                    publish(lyrics, sidecar)
-                    published.append(sidecar)
-                publish(audio, destination)
-                published.append(destination)
-                saved.append(str(destination))
-        except OSError:
-            for path in reversed(published):
-                path.unlink(missing_ok=True)
-            raise
-    return saved
+    target_dir = target_dir.resolve()
+    publisher = publication or Publication(target_dir)
+    identities = identities or {}
+    return publisher.publish(
+        [(path, identities.get(path)) for path in downloaded],
+        target_dir, suffix, lambda path: _safe_filename(path.stem, "Track"),
+        _clean_lrc_file, begin_commit, check_cancelled,
+    )
+
+
+def _recover_unassociated_flacs(paths, destination):
+    """Retain technically valid, unidentified files outside the indexed roots."""
+    data = Path(os.environ.get("DASHBOARD_DATA", "/data/dashboard")).resolve()
+    root = data / ".flac-recovery"
+    if root.resolve().is_relative_to(destination.resolve()):
+        raise ValueError("Area di recupero FLAC interna alla libreria")
+    root.mkdir(parents=True, exist_ok=True)
+    recovery = Path(tempfile.mkdtemp(prefix="flac-", dir=root))
+    for path in paths:
+        target = _unique_destination(recovery, _safe_filename(path.stem, "Track") + ".flac",
+                                     reserve_lrc=True)
+        shutil.copy2(path, target)
+        lyrics = path.with_suffix(".lrc")
+        if lyrics.is_file() and not lyrics.is_symlink():
+            shutil.copyfile(lyrics, target.with_suffix(".lrc"))
+    return recovery.name
 
 
 async def _relay_mornye_progress(
@@ -1636,13 +1746,11 @@ async def _relay_mornye_progress(
                 total_mb = float(entry.get("total_size") or 0.0)
                 if status_val == "downloading":
                     reporter.status(key, "Download in corso...")
-                    if total_mb > 0:
-                        reporter.progress(key, progress_mb, total_mb)
+                    reporter.progress(key, progress_mb * 1024**2, total_mb * 1024**2 or None)
                 elif status_val == "completed":
                     ended = entry.get("end_time")
                     if isinstance(ended, (int, float)) and ended < started:
                         continue
-                    reporter.progress(key, 100, 100)
                     reporter.status(key, "Trasferimento completato")
     finally:
         await broadcaster.unsubscribe(queue)
@@ -1856,8 +1964,10 @@ def suspended_sources(audio_format: str, flac_providers=None) -> dict[str, Any]:
         from mornye.core.signed_session_status import list_signed_sessions
 
         rows = list_signed_sessions(directory=root / "signed_sessions", ext_dir=root / "extensions", now=now)
-    except (ImportError, OSError, ValueError, TypeError):
-        return {"sources": [], "blocked": False, "known": False, "available": []}
+        known = True
+    except (ImportError, OSError, ValueError, TypeError, RuntimeError):
+        rows = []
+        known = False
     by_provider = {
         f"ext:{ext}": row for row in rows if row.get("kind") == "gateway"
         for ext in row.get("extensions", [])
@@ -1896,9 +2006,18 @@ def suspended_sources(audio_format: str, flac_providers=None) -> dict[str, Any]:
                 sources.append({"provider": provider, "until": until})
             else:
                 available.append(provider)
+    deadlines = {row["provider"]: row["until"] for row in sources}
+    for provider in providers:
+        deadline = provider_limits.until(provider)
+        circuit = mornye_circuit_remaining(provider)
+        if circuit and circuit > 0:
+            deadline = max(deadline, now.timestamp() + circuit)
+        if deadline > now.timestamp():
+            deadlines[provider] = max(deadlines.get(provider, 0), deadline)
     return {
-        "sources": sources, "blocked": bool(relevant) and len(sources) == len(relevant),
-        "known": True, "available": available,
+        "sources": [{"provider": provider, "until": deadline} for provider, deadline in deadlines.items()],
+        "blocked": all(provider in deadlines for provider in (relevant or providers)),
+        "known": known, "available": [p for p in available if p not in deadlines],
     }
 
 
@@ -2436,7 +2555,27 @@ def _observe_flac_circuit(reporter, enabled):
                     engine.removeFilter(_circuit_wait_filter)
 
 
-async def _run_mornye_download_request(
+@timed("mornye_attempt_total")
+async def _run_mornye_download_request(**kwargs):
+    reporter = kwargs["reporter"]
+    services = kwargs["services"]
+    # The broadcaster, extension bridge and diagnostic observers are global.
+    # Transfer scopes serialize their use while validation can overlap.
+    async with download_limits.pool("mornye-native", 1), contextlib.AsyncExitStack() as slots:
+        acquired = set()
+        for provider in sorted(set(services)):
+            if not provider_limits.until(provider):
+                await slots.enter_async_context(download_limits.provider_slot(provider))
+                acquired.add(provider)
+        available = [service for service in services if service in acquired and not provider_limits.until(service)]
+        if not available:
+            raise VerificationPaused("Sorgenti temporaneamente sospese.", services)
+        scope = getattr(reporter, "mornye_transfer_scope", contextlib.nullcontext)
+        with scope():
+            return await _execute_mornye_download_request(**{**kwargs, "services": available})
+
+
+async def _execute_mornye_download_request(
     *,
     urls: list[str],
     tmp_path: Path,
@@ -2461,6 +2600,9 @@ async def _run_mornye_download_request(
             begin_attempt([track["number"] for track in selected_tracks])
         else:
             begin_attempt()
+    if len(services) == 1 and (provider := getattr(reporter, "provider", None)):
+        for track in selected_tracks:
+            provider(str(track["number"]), services[0])
     apple_atmos = services == ["ext:apple-music"] and quality == "DOLBY_ATMOS"
     flac = quality in ("HI_RES_LOSSLESS", "LOSSLESS")
     client_services = (
@@ -2473,7 +2615,10 @@ async def _run_mornye_download_request(
     with _observe_apple_atmos(tmp_path, urls, apple_atmos or flac or tidal,
                              flac_quality=quality if flac else None, tidal=tidal, tidal_paths=tidal_paths) as trace:
         try:
-            client = await _open_mornye(
+            amazon = services == ["ext:amazon"] and quality == "DOLBY_ATMOS"
+            if amazon:
+                configure_mornye_env()
+            client = contextlib.nullcontext() if amazon else await _open_mornye(
                 output_dir=str(tmp_path),
                 services=client_services,
                 quality=quality,
@@ -2499,7 +2644,7 @@ async def _run_mornye_download_request(
         try:
             async with client:
                 reporter.log(log_label)
-                if services == ["ext:amazon"] and quality == "DOLBY_ATMOS":
+                if amazon:
                     from mornye import DownloadOptions, MornyeConfig
                     from mornye.application import DownloadService
 
@@ -2507,6 +2652,7 @@ async def _run_mornye_download_request(
                         output_dir=str(tmp_path), services=services, quality=quality,
                         extension_quality={"amazon": "eac3"}, allow_fallback=False,
                         fallback_services=False, dolby_to_ac3=False, transcode_to=None,
+                        max_concurrent_downloads=min(download_limits.tracks(service) for service in services),
                         filename_format="{title}", use_track_numbers=True,
                         use_album_track_numbers=True, create_playlist_subfolders=False,
                     )
@@ -2519,7 +2665,9 @@ async def _run_mornye_download_request(
                                     for failure in report.failed:
                                         trace.failure(failure.reason)
                 else:
-                    req = DownloadRequest(sources=urls, config=client.application_config())
+                    config = client.application_config()
+                    config.download.max_concurrent = min(download_limits.tracks(service) for service in services)
+                    req = DownloadRequest(sources=urls, config=config)
                     with _observe_flac_circuit(reporter, flac):
                         report = await client.download_request(req)
                     if trace:
@@ -2532,6 +2680,12 @@ async def _run_mornye_download_request(
 
     if check_cancelled is not None:
         check_cancelled()
+    for failure in getattr(report, "failed", []) or []:
+        source = getattr(failure, "provider", "") or ""
+        if len(services) == 1:
+            source = services[0]
+        if source and re.fullmatch(r"(?:ext:)?[a-zA-Z0-9_-]+", source):
+            provider_limits.observe(source, failure)
     _log_mornye_report_details(
         report,
         services=services,
@@ -2541,13 +2695,16 @@ async def _run_mornye_download_request(
         reporter=reporter,
     )
 
+    # Atmos accepts only individually reported results under the attempt root.
+    if not flac:
+        return report, []
     downloaded = _collect_audio_files(tmp_path)
     if report is not None:
         seen_paths = {p.resolve() for p in downloaded}
         for res in report.succeeded:
             if res.file_path:
                 p = Path(res.file_path)
-                if p.is_file() and p.resolve() not in seen_paths:
+                if p.is_file() and p.resolve().is_relative_to(tmp_path.resolve()) and p.resolve() not in seen_paths:
                     downloaded.append(p)
                     seen_paths.add(p.resolve())
 
@@ -2662,6 +2819,15 @@ async def _amazon_atmos_sources(candidate, tracks, original, use_album_source):
             }, sort_keys=True))
 
 
+def download_publication(destination, preview, tracks, check_storage=None):
+    artist = _safe_filename(preview.get("artist") or "Unknown Artist", "Unknown Artist")
+    album = _safe_filename(preview.get("album") or preview.get("title") or "Singles", "Singles")
+    target = destination / "Artists" / artist / album
+    publication = Publication(destination, check_storage)
+    identities = {track["number"]: recording_identity(track, target.relative_to(destination)) for track in tracks}
+    return publication, target, identities
+
+
 async def download_mornye(
     candidate: dict[str, Any],
     selected_numbers: list[int],
@@ -2701,6 +2867,23 @@ async def download_mornye(
         reporter.start(key, f"{tr['number']:02d}. {tr['title']}")
         reporter.status(key, "In attesa")
 
+    suffix = ".m4a" if fmt == "atmos" else ".flac"
+    publication, target_dir, identities = download_publication(
+        destination, preview, selected_tracks, getattr(reporter, "check_storage", None),
+    )
+    already = await asyncio.to_thread(publication.existing, identities, suffix, target_dir)
+    note_published = getattr(reporter, "note_published", None)
+    if note_published and already:
+        note_published(already)
+    for number in already:
+        reporter.finish(str(number), True, "File già pubblicato")
+    if already:
+        selected_tracks = [tr for tr in selected_tracks if tr["number"] not in already]
+        selected_set = {tr["number"] for tr in selected_tracks}
+        if not selected_tracks:
+            return list(dict.fromkeys(map(str, already.values())))
+        individual_only = True
+
     album_url = str(
         item.get("album_url") or item.get("external_url") or item.get("url") or ""
     ).strip()
@@ -2710,7 +2893,7 @@ async def download_mornye(
         and len(selected_tracks) == len(preview["tracks"])
         and bool(album_url)
     )
-    if individual_only:
+    if individual_only or (fmt == "flac" and kind == "album" and not download_all_album):
         individual_sources = (atmos_individual_sources(preview["tracks"]) if fmt == "atmos"
                               else flac_individual_sources(preview["tracks"]))
         if any(tr["number"] not in individual_sources for tr in selected_tracks):
@@ -2752,8 +2935,9 @@ async def download_mornye(
                 tidal = provider == "ext:tidal-web"
                 outcome = {"provider": provider, "issues": [], "confirmed": False}
                 attempts.append(outcome)
-                if scope in suspended_scopes or (tidal and _tidal_is_suspended()):
-                    reason = f"{provider}: sospensione della verifica sul gateway condiviso"
+                suspended = {row["provider"] for row in suspended_sources("atmos")["sources"]}
+                if provider in suspended or scope in suspended_scopes or (tidal and _tidal_is_suspended()):
+                    reason = f"{provider}: sospensione temporanea del provider"
                     failures.append(reason)
                     outcome["issues"].append({"code": "suspended", "http": None})
                     paused_providers.append(provider)
@@ -2869,11 +3053,13 @@ async def download_mornye(
                     if check_cancelled is not None:
                         check_cancelled()
                     if not outcome["issues"]:
+                        provider_limits.observe(provider, exc)
                         outcome["issues"].append(atmos_outcomes.classify(exc))
                     failures.append(f"{provider}: {exc}")
                     reporter.log(f"{provider} ({label}): {exc}")
                     paused = getattr(reporter, "mornye_verification_paused", None)
-                    if (tidal and (isinstance(exc, VerificationPaused) or _tidal_is_suspended())
+                    if (provider_limits.until(provider)
+                        or tidal and (isinstance(exc, VerificationPaused) or _tidal_is_suspended())
                         or "verification paused after a failed attempt" in str(exc).lower() or (
                         scope and paused is not None and paused(scope[0])
                     )):
@@ -2897,7 +3083,6 @@ async def download_mornye(
                 for tr in selected_tracks:
                     reporter.finish(str(tr["number"]), False, failure_reasons)
                 raise RuntimeError(failure_reasons)
-            downloaded = [validated[tr["number"]] for tr in selected_tracks if tr["number"] in validated]
             if pending and paused_providers:
                 note_suspension = getattr(reporter, "note_mornye_suspension", None)
                 if note_suspension is not None:
@@ -2910,7 +3095,9 @@ async def download_mornye(
             pending = set(selected_set)
             diagnostics = []
             all_tracks = [
-                {**tr, **edition["tracks"].get(tr["number"], {})} if edition else tr for tr in preview["tracks"]
+                {"album": preview.get("album") or preview["title"], **tr,
+                 **(edition["tracks"].get(tr["number"], {}) if edition else {})}
+                for tr in preview["tracks"]
             ]
             references = flac_individual_sources(preview["tracks"])
             saw_files = False
@@ -2938,6 +3125,8 @@ async def download_mornye(
                     check = getattr(reporter, "check_cancelled", None)
                     if check is not None:
                         check()
+                    if len(services) == 1:
+                        provider_limits.observe(services[0], exc)
                     diagnostics.append(str(exc))
                     continue
                 diagnostics.append(_format_mornye_failures(report, ""))
@@ -2949,19 +3138,38 @@ async def download_mornye(
                     for tr in wanted:
                         reporter.status(str(tr["number"]), "Finalizzazione e validazione")
                     args = (files, attempt, all_tracks, pending, edition, reporter, tier)
-                    direct = _flac_single_result_path(report, sources, files, attempt) if kind == "track" else None
+                    if kind == "track":
+                        direct = _flac_single_result_path(report, sources, files, attempt)
+                    else:
+                        direct = _flac_report_tracks(report, files, attempt, all_tracks)
                     uncertain = []
                     verified = await _await_flac_finalization(*args, direct, uncertain)
                     unassociated.extend(uncertain)
                     validated.update(verified)
                     pending.difference_update(verified)
-                    for number in verified:
+                    note_provider = getattr(reporter, "provider", None)
+                    reported_providers = {
+                        Path(result.file_path).resolve(): getattr(result, "provider", None)
+                        for result in (getattr(report, "succeeded", None) or ())
+                        if getattr(result, "file_path", None)
+                    } if note_provider else {}
+                    for number, path in verified.items():
                         reporter.status(str(number), "Validata")
+                        if note_provider and (provider := reported_providers.get(path.resolve())):
+                            note_provider(str(number), provider)
                 if not pending:
                     break
             suspended = {row["provider"] for row in suspended_sources("flac", ordered)["sources"]}
             paused = [provider for provider in ordered if provider in suspended]
-            if not validated and not unassociated:
+            if unassociated:
+                recovery_id = await asyncio.to_thread(_recover_unassociated_flacs, unassociated, destination)
+                reporter.log(f"{len(unassociated)} FLAC con identità incerta conservati nell’area di recupero ({recovery_id}).")
+            if not validated and not already:
+                if unassociated:
+                    reason = f"Nessun FLAC associato. File da verificare nell’area di recupero ({recovery_id})."
+                    for tr in selected_tracks:
+                        reporter.finish(str(tr["number"]), False, reason)
+                    raise ValueError(reason)
                 details = "; ".join(filter(None, diagnostics))
                 if paused and not saw_files:
                     raise VerificationPaused(details or "Sorgenti FLAC sospese.", paused)
@@ -2972,57 +3180,36 @@ async def download_mornye(
             note_suspension = getattr(reporter, "note_mornye_suspension", None)
             if pending and paused and note_suspension is not None:
                 note_suspension(paused)
-            downloaded = [validated[tr["number"]] for tr in selected_tracks if tr["number"] in validated]
-            if unassociated:
-                hashes = {audio_packet_hash(path) for path in downloaded}
-                for path in unassociated:
-                    digest = audio_packet_hash(path)
-                    if digest not in hashes:
-                        downloaded.append(path)
-                        hashes.add(digest)
-        completed_numbers = set(validated)
-
-        artist_dir = _safe_filename(preview.get("artist") or "Unknown Artist", "Unknown Artist")
-        album_dir = _safe_filename(
-            preview.get("album") or preview.get("title") or "Singles",
-            "Singles",
-        )
-        target_dir = destination / "Artists" / artist_dir / album_dir
-        target_dir.mkdir(parents=True, exist_ok=True)
-
         begin_commit = getattr(reporter, "begin_publication", None)
-        if fmt == "atmos":
+        if validated:
+            paths = [validated[tr["number"]] for tr in selected_tracks if tr["number"] in validated]
+            files = {path: identities[number] for number, path in validated.items()}
             started = perf_counter()
-            publication = asyncio.create_task(asyncio.to_thread(
-                _publish_atmos_files, downloaded, target_dir, begin_commit,
+            task = asyncio.create_task(asyncio.to_thread(
+                _publish_audio_files, paths, target_dir, begin_commit,
                 getattr(reporter, "check_cancelled", None),
+                suffix=suffix, publication=publication, identities=files,
             ))
             try:
-                saved_files = await asyncio.shield(publication)
+                saved_files = await asyncio.shield(task)
+                if note_published:
+                    published = await asyncio.to_thread(
+                        publication.existing, {n: identities[n] for n in validated}, suffix, target_dir,
+                    )
+                    note_published(published)
             except asyncio.CancelledError:
-                await asyncio.gather(publication, return_exceptions=True)
+                await asyncio.gather(task, return_exceptions=True)
                 raise
-            reporter.log(f"Pubblicazione Atmos: {perf_counter() - started:.2f} s")
-        else:
-            publication = asyncio.create_task(asyncio.to_thread(
-                _publish_audio_files, downloaded, target_dir, begin_commit,
-                getattr(reporter, "check_cancelled", None), suffix=".flac",
-            ))
-            try:
-                saved_files = await asyncio.shield(publication)
-            except asyncio.CancelledError:
-                await asyncio.gather(publication, return_exceptions=True)
-                raise
+            if fmt == "atmos":
+                reporter.log(f"Pubblicazione Atmos: {perf_counter() - started:.2f} s")
 
         for tr in selected_tracks:
             key = str(tr["number"])
-            if tr["number"] in completed_numbers:
+            if tr["number"] in validated:
                 reporter.finish(key, True, f"Completata: {tr['title']}")
-            elif fmt == "flac" and unassociated:
-                reporter.status(key, "Associazione non confermata")
             else:
                 reporter.finish(key, False, f"File non pubblicato: {tr['title']}")
 
     if fmt == "atmos":
-            reporter.log(f"{len(saved_files)} M4A, Dolby Atmos E-AC-3 JOC verificato")
-    return saved_files
+        reporter.log(f"{len(saved_files)} M4A, Dolby Atmos E-AC-3 JOC verificato")
+    return list(dict.fromkeys([*map(str, already.values()), *saved_files]))

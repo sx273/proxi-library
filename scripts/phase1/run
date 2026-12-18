@@ -1,0 +1,92 @@
+#!/usr/bin/env bash
+# Run with the existing local image. No provider network or library mounts.
+set -euo pipefail
+cd "$(git rev-parse --show-toplevel)"
+image=${PROXI_PHASE1_IMAGE:-proxi-library-local:newengine-ui}
+mode=${1:-benchmark}
+case "$mode" in benchmark|fixture|test|smoke|guards|deferred|publication) ;; *) echo "Usage: $0 [benchmark|fixture|test|smoke|guards|deferred|publication]" >&2; exit 2;; esac
+scratch=$(mktemp -d)
+trap 'rm -rf -- "$scratch"' EXIT
+mkdir "$scratch/newEngine" "$scratch/newEngine-ui" "$scratch/tools"
+git archive 2b2b5b6 app | tar -xf - -C "$scratch/newEngine"
+if [[ "${PROXI_PHASE1_BASELINE:-0}" == 1 ]]; then
+    git archive d2481f4 app tests | tar -xf - -C "$scratch/newEngine-ui"
+else
+    cp -r app tests "$scratch/newEngine-ui/"
+fi
+cp scripts/phase1/*.py "$scratch/tools/"
+if [[ "$mode" == test ]]; then
+    if [[ "${PROXI_PHASE1_UTILITIES:-0}" == 1 ]]; then
+        mkdir "$scratch/extensions"
+        # Only the public extension source and manifest. No storage or sessions.
+        docker cp proxi-library-local:/data/mornye/extensions/utilities - |
+            tar -xf - -C "$scratch/extensions" --wildcards 'utilities/*.py' 'utilities/manifest.json'
+        printf '%s  %s\n' \
+            4b88b8649770250546748bf8465841a9930b0d8141fc0d40bf36a181375d5fe4 \
+            "$scratch/extensions/utilities/manifest.json" | sha256sum --check
+    fi
+    # Pure-Python test dependencies from the host, copied into the isolated run.
+    python3 - "$scratch" <<'PY'
+import importlib.util
+import shutil
+import sys
+from pathlib import Path
+
+target = Path(sys.argv[1]) / "testdeps"
+target.mkdir()
+for name in ("pytest", "_pytest", "pluggy", "iniconfig", "packaging", "pygments", "py"):
+    spec = importlib.util.find_spec(name)
+    if spec is None:
+        raise SystemExit(f"Missing host test package: {name}")
+    if spec.submodule_search_locations:
+        shutil.copytree(spec.submodule_search_locations[0], target / name,
+                        ignore=shutil.ignore_patterns("__pycache__"))
+    else:
+        shutil.copy2(spec.origin, target)
+PY
+fi
+
+run_isolated() {
+    docker run --rm --network none \
+        --tmpfs /data --tmpfs /music \
+        --mount "type=bind,source=$scratch,target=/phase1,readonly" \
+        -e PYTHONDONTWRITEBYTECODE=1 -e PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 \
+        -e "PROXI_TIMING=${PROXI_TIMING:-0}" \
+        -e HOME=/data -e XDG_CONFIG_HOME=/data/config -e XDG_CACHE_HOME=/data/cache \
+        -e NAVIDROME_MUSIC_ROOT= \
+        -w "$1" --entrypoint "$2" "$image" "${@:3}"
+}
+
+case "$mode" in
+    test)
+        status=0
+        run_isolated /phase1/newEngine-ui python -c '
+import os
+import shutil
+import sys
+from pathlib import Path
+utilities = Path("/phase1/extensions/utilities")
+if utilities.is_dir():
+    shutil.copytree(utilities, Path(os.environ["MORNYE_DATA_DIR"]) / "extensions/utilities")
+sys.path.append("/phase1/testdeps")
+import pytest
+raise SystemExit(pytest.main(["-q", "-p", "no:cacheprovider", "tests", *sys.argv[1:]]))
+' "${@:2}" || status=$?
+        run_isolated /phase1/newEngine-ui sh -c 'node --test tests/*.js' || status=$?
+        exit "$status"
+        ;;
+    guards) run_isolated /phase1/tools python guards.py ;;
+    deferred) run_isolated /phase1/newEngine-ui python /phase1/tools/deferred.py ;;
+    publication) run_isolated /phase1/newEngine-ui python /phase1/tools/publication.py ;;
+    smoke|benchmark|fixture)
+        for variant in newEngine newEngine-ui mornye-web; do
+            directory="/phase1/$variant"
+            if [[ "$variant" == mornye-web ]]; then directory=/phase1/tools; fi
+            if [[ "$mode" == fixture ]]; then
+                run_isolated "$directory" python /phase1/tools/fixture.py "$variant"
+            else
+                run_isolated "$directory" python /phase1/tools/benchmark.py "$variant" "$mode"
+            fi
+        done
+        ;;
+esac

@@ -56,8 +56,8 @@ def _install_fake_mornye(monkeypatch: pytest.MonkeyPatch, calls: list[dict], beh
         async def __aexit__(self, exc_type, exc, tb) -> None:
             return None
 
-        def application_config(self) -> dict:
-            return {"quality": self.kwargs["quality"]}
+        def application_config(self):
+            return SimpleNamespace(download=SimpleNamespace(max_concurrent=2))
 
         async def download_request(self, req: FakeDownloadRequest):
             idx = len(calls)
@@ -552,15 +552,37 @@ def test_atmos_publication_rolls_back_if_later_track_fails(monkeypatch, tmp_path
     for path in paths:
         path.write_bytes(b"audio")
         path.with_suffix(".lrc").write_text("[00:10.99]<00:10.99>Parola")
-    replace = ms.os.replace
+    link = ms.os.link
 
     def fail_second(src, dest):
-        if dest.name == "02.m4a":
+        if Path(dest) == library / "02.m4a":
             raise OSError("filesystem failure")
-        replace(src, dest)
+        return link(src, dest)
 
-    monkeypatch.setattr(ms.os, "replace", fail_second)
+    monkeypatch.setattr(ms.os, "link", fail_second)
     with pytest.raises(OSError, match="filesystem failure"):
         ms._publish_atmos_files(paths, library)
-    assert list(library.iterdir()) == [existing]
+    assert sorted(path for path in library.iterdir() if not path.name.startswith(".")) == [existing]
     assert existing.read_bytes() == b"existing"
+
+
+def test_pink_floyd_all_ten_reported_files_reach_publication(tmp_path, monkeypatch):
+    candidate = _sample_candidate()
+    candidate["kind"] = "album"
+    candidate["preview"].update(album="The Dark Side of the Moon", artist="Pink Floyd",
+                                tracks=[dict(number=n, title=f"Track {n}", artist="Pink Floyd",
+                                             url=f"https://tidal.com/track/{n}") for n in range(1, 11)])
+
+    async def download(**kwargs):
+        results = []
+        for n in range(1, 11):
+            path = kwargs["tmp_path"] / f"{n}.m4a"
+            path.write_bytes(b"fixture")
+            results.append(SimpleNamespace(file_path=str(path)))
+        return SimpleNamespace(succeeded=results, failed=[]), []
+
+    monkeypatch.setattr(ms, "_run_mornye_download_request", download)
+    monkeypatch.setattr(ms, "match_edition_tracks",
+                        lambda paths, tracks, **kw: {paths[0]: tracks[int(paths[0].stem)-1]})
+    saved = asyncio.run(ms.download_mornye(candidate, list(range(1, 11)), tmp_path, "atmos", _DummyReporter()))
+    assert len(set(saved)) == 10 and all(Path(path).exists() for path in saved)
