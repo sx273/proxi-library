@@ -1,4 +1,5 @@
 name: proxi-library-mornye-ui
+
 services:
   proxi-library-mornye-ui:
     image: ghcr.io/sx273/proxi-library:newengine-ui
@@ -6,6 +7,8 @@ services:
     restart: unless-stopped
     network_mode: bridge
     shm_size: "512m"
+    labels:
+      icon: https://cdn-icons-png.flaticon.com/512/465/465596.png
     ports:
       - "6070:6067"
     environment:
@@ -13,16 +16,25 @@ services:
       MORNYE_DATA_DIR: /data/mornye
       DASHBOARD_DATA: /data/dashboard
       MUSIC_ROOT: /music
-      # Compilare origine HTTPS di Tailscale Serve e contatto VAPID per attivare Web Push.
+
+      # Optional additional storage
+      PROXI_LIBRARY_STORAGES: '[]'
+
+      # Optional Web Push configuration
       PROXI_PUSH_ORIGIN: ""
       PROXI_VAPID_SUBJECT: ""
-      PROXI_VAPID_KEY_FILE: "/data/vapid/private.pem"
+      PROXI_VAPID_KEY_FILE: /data/vapid/private.pem
+
     volumes:
       - /DATA/Media/Music:/music
-      # Mantenere questa AppData anche quando si ricrea il container.
       - /DATA/AppData/proxi-library-mornye-ui:/data
 
+      # Optional additional storage
+      # - /path/to/second/disk/Music:/music2
+
 x-casaos:
+  id: com.proxilibrary.ui
+  version: "1.0.0"
   architectures:
     - amd64
     - arm64
