@@ -207,7 +207,7 @@ function applySettings(settings) {
   currentSettings = settings;
   document.querySelector("#musicFolder").value = settings.music_folder;
   const storage = document.querySelector("#storageDefault");
-  fillStorageOptions(storage, false);
+  fillStorageOptions(storage);
   storage.value = settings.storage || "music";
   const selected = settings.storages?.find(item => item.id === storage.value);
   document.querySelector("#musicRootLabel").textContent = selected?.path || settings.music_root;
@@ -215,13 +215,11 @@ function applySettings(settings) {
   syncSourceUI(settings.service);
 }
 
-function fillStorageOptions(select, forDownload) {
+function fillStorageOptions(select) {
   const options = [];
-  if (forDownload) options.push(new Option("Destinazione predefinita", ""));
   for (const storage of currentSettings.storages || []) {
     if (!storage.writable) continue;
     const option = new Option(storage.online ? storage.id : `${storage.id} (offline)`, storage.id);
-    option.disabled = forDownload && !storage.online;
     options.push(option);
   }
   options.push(new Option("Automatico · più spazio libero", "auto"));
@@ -1551,7 +1549,7 @@ function renderConfirmSheet({
           <h2 id="confirmTitle"></h2>
           <p class="sheet-artist"></p>
           <div class="album-formats">
-            <span id="confirmSubtitle" class="sheet-meta"></span><span id="confirmOwnership" class="inline-ownership"></span>
+            <span id="confirmSubtitle" class="sheet-meta"></span><span id="confirmOwnership" class="inline-ownership"></span><span id="confirmAtmosBadge" class="sheet-meta" hidden>Dolby Atmos</span>
           </div>
           <div class="sheet-cta-row">
             <button type="button" id="acceptDownload" data-choose-format="flac" disabled>
@@ -1562,9 +1560,6 @@ function renderConfirmSheet({
               <img src="/static/dolby_logo.png?v=2" alt="" class="sheet-dolby-logo">
             </button>
           </div>
-          <label class="field-label" for="downloadStorage" id="downloadStorageLabel" hidden>Destinazione
-            <select id="downloadStorage"></select>
-          </label>
           <p id="downloadPauseNotice" class="job-warning" hidden></p>
         </div>
         <div class="sheet-tracks-wrap"><div id="confirmTracks" class="sheet-tracks"></div></div>
@@ -1600,10 +1595,6 @@ function renderConfirmSheet({
   upgradeCover(hero, artworkUrl);
   confirmDialog.querySelector("#confirmTitle").textContent = title;
   confirmDialog.querySelector(".sheet-toolbar strong").textContent = title;
-  const storagePicker = confirmDialog.querySelector("#downloadStorage");
-  fillStorageOptions(storagePicker, true);
-  confirmDialog.querySelector("#downloadStorageLabel").hidden =
-    (currentSettings.storages || []).filter(storage => storage.writable).length < 2;
   confirmDialog.querySelector(".sheet-artist").innerHTML = musicArtistsMarkup({ artist, navigation });
   const subtitle = [meta, tracks && "Lossless"].filter(Boolean).map(escapeHtml);
   const albumLink = navigation?.album;
@@ -1615,6 +1606,7 @@ function renderConfirmSheet({
   confirmDialog.querySelector("#confirmSubtitle").innerHTML = subtitle.join("  ·  ");
   confirmDialog.querySelector("#confirmOwnership").innerHTML = ownershipMark({ ownership });
   confirmDialog.dataset.dolbyAtmos = String(dual);
+  confirmDialog.querySelector("#confirmAtmosBadge").hidden = !dual;
   const atmosButton = confirmDialog.querySelector('[data-choose-format="atmos"]');
   atmosButton.setAttribute("aria-hidden", String(!dual));
   const list = confirmDialog.querySelector("#confirmTracks");
@@ -1695,12 +1687,19 @@ async function openStoreAlbumModal(item, origin, loadedPreview = null, snapshot 
       dolbyAtmos: preview.dolby_atmos,
     });
     const markAtmosTracks = numbers => {
+      confirmDialog.querySelector("[data-atmos-coverage]")?.remove();
       if (preview.tracks.length < 2 || !numbers.length) return;
       const subtitle = confirmDialog.querySelector("#confirmSubtitle");
-      subtitle.append(` · Atmos segnalato per ${numbers.length} di ${preview.tracks.length}`);
+      const coverage = document.createElement("span");
+      coverage.dataset.atmosCoverage = "";
+      coverage.textContent = ` · Atmos segnalato per ${numbers.length} di ${preview.tracks.length}`;
+      subtitle.append(coverage);
       for (const number of numbers) {
         const row = confirmDialog.querySelector(`[data-track-number="${number}"] .track-artist`);
-        if (row) row.append(" · Atmos");
+        if (row && !row.hasAttribute("data-atmos-marked")) {
+          row.dataset.atmosMarked = "";
+          row.append(" · Atmos");
+        }
       }
     };
     markAtmosTracks(preview.tracks.filter(track => track.atmos_hint).map(track => track.number));
@@ -1712,15 +1711,22 @@ async function openStoreAlbumModal(item, origin, loadedPreview = null, snapshot 
         method: "POST", signal: controller.signal,
       }).then(result => {
         if (!isCurrent() || result.id !== item.id) return;
-        status.remove();
+        const message = {
+          suspended: " · Verifica Atmos sospesa",
+          timeout: " · Verifica Atmos scaduta",
+          unknown: " · Atmos da verificare",
+        }[result.atmos_status];
+        if (message) status.textContent = message;
+        else status.remove();
         const hinted = result.hinted_tracks || [];
         for (const track of confirmSheetItem.tracks) {
           if (hinted.includes(track.number)) track.atmos_hint = true;
         }
-        markAtmosTracks(hinted);
+        markAtmosTracks(confirmSheetItem.tracks.filter(track => track.atmos_hint).map(track => track.number));
         confirmSheetItem.atmos_pending = false;
         confirmSheetItem.dolby_atmos = confirmDolbyAtmos = Boolean(result.dolby_atmos);
         confirmDialog.dataset.dolbyAtmos = String(confirmDolbyAtmos);
+        confirmDialog.querySelector("#confirmAtmosBadge").hidden = !confirmDolbyAtmos;
         confirmDialog.querySelector('[data-choose-format="atmos"]').setAttribute("aria-hidden", String(!confirmDolbyAtmos));
         renderMenuSuspensions();
         if (confirmDolbyAtmos) void refreshMenuSuspension("atmos");
@@ -2351,7 +2357,6 @@ async function startDownload(audioFormat = "flac") {
       body: JSON.stringify({
         track_numbers: confirmTrackNumbers,
         format: audioFormat === "atmos" ? "atmos" : "flac",
-        storage: confirmDialog.querySelector("#downloadStorage")?.value || null,
       }),
     });
     showToast("Download avviato sul server.");

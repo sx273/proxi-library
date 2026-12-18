@@ -194,3 +194,13 @@ def test_tidal_trace_correlates_native_id_and_sanitizes_gateway_errors(monkeypat
     assert any("bad_gateway" in line for line in events)
     assert all("private" not in line and "429" not in line for line in events)
     assert (provider.level, signed.level) == original_levels
+
+
+def test_historical_apple_audio_modes_alone_are_enough_for_direct_bad_boy(monkeypatch):
+    from mornye.extensions import provider
+
+    extension = MagicMock()
+    extension.check_availability.return_value = {"audio_modes": TRACK["audio_modes"]}
+    monkeypatch.setattr(provider, "JSExtensionProvider", lambda *_args, **_kwargs: extension)
+    assert ms._probe_extension_atmos_sync("apple-music", TRACK["name"], TRACK["artists"], "", "track")
+    extension._call.assert_not_called()

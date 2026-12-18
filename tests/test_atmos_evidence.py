@@ -164,3 +164,59 @@ def test_reference_albums_and_getting_older(client, monkeypatch):
     single = asyncio.run(ms.preview_mornye({"url": "https://open.spotify.com/track/4HOryCnbme0zBnF8LWij3f",
                                            "title": "Getting Older"}, "track"))
     assert single["dolby_atmos"] and single["tracks"][0]["external_url"] == url
+
+
+@pytest.mark.parametrize(("title", "artist", "kind", "metadata"), [
+    # Historical reference identifiers from REGRESSION_CASES.md and the Apple fixture.
+    ("Getting Older", "Billie Eilish", "track", {"track_id": "B093JBJWDW", "atmos": ["DOLBY_ATMOS"]}),
+    ("Bad Boy", "Finesse", "track", {"track_id": "B0D968D6LQ", "has_atmos": "Dolby Atmos"}),
+    ("The Dark Side of the Moon", "Pink Floyd", "album", {"audio_modes": ["DOLBY_ATMOS"]}),
+])
+def test_legacy_atmos_reference_without_optional_ids(monkeypatch, title, artist, kind, metadata):
+    class Provider:
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+        def check_availability(self, **kwargs):
+            assert not kwargs["isrc"]
+            return {"available": True, **metadata}
+
+        def _call(self, *_args):
+            return {"albums": [{"name": title, "artist": artist, **metadata}]}
+
+        def close(self):
+            pass
+
+    monkeypatch.setitem(sys.modules, "mornye.extensions.provider", SimpleNamespace(JSExtensionProvider=Provider))
+    assert ms._probe_extension_atmos_sync("amazon", title, artist, "", kind)
+
+
+@pytest.mark.parametrize("outcome", ["suspended", "timeout", "unknown", "unavailable"])
+def test_probe_outcomes_remain_distinct(monkeypatch, outcome):
+    monkeypatch.setattr(ms, "ATMOS_SERVICES", ["ext:amazon"])
+    monkeypatch.setattr(ms.provider_limits, "until", lambda _: int(outcome == "suspended"))
+
+    def probe(*args):
+        if outcome == "timeout":
+            raise TimeoutError
+        if outcome == "unavailable":
+            args[-1].append({"available": False})
+        return False
+
+    monkeypatch.setattr(ms, "_probe_extension_atmos_sync", probe)
+    observations = []
+    detected = asyncio.run(ms._probe_atmos_availability({"title": "Bad Boy", "artist": "Finesse"},
+                                                        "track", observations))
+    assert not detected
+    assert ms.atmos_probe_status(detected, observations) == outcome
+
+
+def test_resolved_original_album_does_not_label_jam(client):
+    client.get_playlist.return_value = ({"name": "LOCURA", "quality": "ATMOS"},
+                                        [{"title": "CERTE COSE", "quality": "ATMOS"}])
+    preview = asyncio.run(ms.preview_mornye({"title": "LOCURA (Jam)", "artist": "Lazza",
+                                           "url": "https://open.spotify.com/album/1xcWRxlgPGOEhzSeDUB0pS"},
+                                          "album", defer_probe=True))
+    assert not preview["dolby_atmos"]
+    assert preview["pending_probe"]["title"] == "LOCURA (Jam)"
+    assert not any(track["atmos_hint"] for track in preview["tracks"])

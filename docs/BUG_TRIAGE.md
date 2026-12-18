@@ -70,7 +70,7 @@ Stati ammessi: da verificare, confermato, parziale, corretto, falso positivo, su
 | 62 | Alti | Servizi | da verificare |  |
 | 63 | Alti | Servizi | da verificare |  |
 | 64 | Alti | Servizi | da verificare |  |
-| 65 | Alti | Servizi | parziale | F5/F8 · Scadenze persistenti, rivalutazione allo slot provider e guardia HTTP. |
+| 65 | Alti | Servizi | parziale | F5/F8 · Scadenze persistenti, rivalutazione allo slot e guardia HTTP. Corretto il timeout RPC riprodotto nel preload con scrittura della scadenza rifiutata. Trigger ZimaOS da confermare. |
 | 66 | Alti | Servizi | parziale | F5 · Controlli sui trasporti senza dipendere da ContextVar |
 | 67 | Alti | Servizi | da verificare |  |
 | 68 | Alti | Servizi | da verificare |  |
@@ -166,7 +166,7 @@ Stati ammessi: da verificare, confermato, parziale, corretto, falso positivo, su
 | 158 | Medi | Backend/Deployment | da verificare |  |
 | 159 | Medi | Backend/Deployment | da verificare |  |
 | 160 | Medi | Backend/Deployment | da verificare |  |
-| 161 | Medi | Backend/Deployment | corretto | F3 · preview condivisa e test_deferred_preview_shared_between_panels |
+| 161 | Medi | Backend/Deployment | corretto | F3 · Preview condivisa. Ripristinati i marker Atmos diretti e verificato l’aggiornamento asincrono del pannello in Chromium. |
 | 162 | Medi | Backend/Deployment | da verificare |  |
 | 163 | Medi | Backend/Deployment | da verificare |  |
 | 164 | Medi | Backend/Deployment | da verificare |  |

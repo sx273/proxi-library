@@ -25,6 +25,7 @@ function install(transport, directory) {
   const request = transport.request;
   const limits = path.resolve(directory, "../../.proxi-limits");
   let local = 0;
+  let warned = false;
   transport.request = function (...args) {
     const until = Math.max(local, deadline(directory), deadline(path.join(limits, "global")),
       deadline(path.join(limits, path.basename(directory))));
@@ -43,7 +44,12 @@ function install(transport, directory) {
       try {
         fs.writeFileSync(path.join(directory, prefix + expiry), "", {flag: "wx"});
       } catch (error) {
-        if (error.code !== "EEXIST") throw error;
+        // A thrown response listener prevents the bridge from settling its
+        // metadata RPC. Keep the in-process deadline and deliver the response.
+        if (error.code !== "EEXIST" && !warned) {
+          warned = true;
+          process.stderr.write("[proxi-limits] Could not persist provider suspension\n");
+        }
       }
     });
     return req;

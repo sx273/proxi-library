@@ -180,6 +180,8 @@ def test_artist_navigation_and_edge_to_edge_panels():
             assert await page.locator("#previewAudio").get_attribute("src") == source
             await page.go_back()
             await page.locator("#confirmTitle").get_by_text("Disco Uno").wait_for()
+            await dialog.locator("#confirmAtmosBadge").wait_for(state="visible")
+            assert await dialog.locator("#downloadStorage").count() == 0
             await dialog.locator('[data-choose-format="atmos"]').click()
             await dialog.locator("#formatSheetOverlay").wait_for()
             overlay = await dialog.locator("#formatSheetOverlay").bounding_box()

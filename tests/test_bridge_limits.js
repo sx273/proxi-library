@@ -45,3 +45,22 @@ test("preload in a bridge child persists a 503 date before its callback retries"
   assert.equal(result.status, 0, String(result.stderr));
   assert.ok(fs.readdirSync(dir).some(name => name.startsWith(".proxi-until-")));
 });
+
+test("failed persistence leaves the native response callback and local cooldown intact", t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "limits-write-"));
+  t.after(() => fs.rmSync(dir, {recursive: true, force: true}));
+  const transport = {request: () => new EventEmitter()};
+  install(transport, dir);
+  const request = transport.request();
+  let received = false;
+  request.on("response", () => { received = true; });
+  const original = fs.writeFileSync;
+  fs.writeFileSync = () => { throw Object.assign(new Error("fixture"), {code: "EACCES"}); };
+  try {
+    request.emit("response", {statusCode: 429, headers: {"retry-after": "10700"}});
+  } finally {
+    fs.writeFileSync = original;
+  }
+  assert.ok(received);
+  assert.throws(() => transport.request(), /suspended/);
+});

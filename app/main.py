@@ -362,7 +362,6 @@ class DownloadRequest(BaseModel):
 
     track_numbers: list[int] | None = None
     format: Literal["flac", "atmos"] = "flac"
-    storage: str | None = Field(default=None, max_length=40)
 
 
 def _ensure_storage() -> None:
@@ -1042,20 +1041,18 @@ async def _fetch_deezer_artist_info(artist_name: str, *, portrait_only: bool = F
             )
             search_resp.raise_for_status()
             artists = search_resp.json().get("data", [])
-            chosen = None
-            for entry in artists if isinstance(artists, list) else []:
-                entry_name = _normalized_text(str(entry.get("name") or ""))
-                if entry_name == norm_key or difflib.SequenceMatcher(None, norm_key, entry_name).ratio() >= 0.8:
-                    chosen = entry
-                    break
-            if not chosen and isinstance(artists, list) and artists:
-                chosen = artists[0]
+            artists = [entry for entry in artists if isinstance(entry, dict)] if isinstance(artists, list) else []
+            exact = [entry for entry in artists if _normalized_text(str(entry.get("name") or "")) == norm_key]
+            chosen = next((entry for entry in exact if artist_catalog.identifier(entry.get("id"), "deezer")), None)
+            if chosen is None:
+                chosen = next((entry for entry in artists if difflib.SequenceMatcher(
+                    None, norm_key, _normalized_text(str(entry.get("name") or ""))
+                ).ratio() >= 0.8), artists[0] if artists else None)
             if chosen:
                 artist_id = chosen.get("id")
                 picture = str(chosen.get("picture_xl") or chosen.get("picture_big") or "")
                 info["id"] = artist_id
-                exact_ids = {str(entry.get("id")) for entry in artists if isinstance(entry, dict)
-                             and entry.get("id") and _normalized_text(str(entry.get("name") or "")) == norm_key}
+                exact_ids = {native for entry in exact if (native := artist_catalog.identifier(entry.get("id"), "deezer"))}
                 if len(exact_ids) == 1 and str(artist_id) in exact_ids:
                     info["navigation_id"] = str(artist_id)
                 info["name"] = str(chosen.get("name") or artist_name)
@@ -2615,6 +2612,17 @@ async def store_discover(
     return await _cancel_on_disconnect(request, _store_discover(mode, refresh, artist, section))
 
 
+def _carousel_artist_cards(names, infos, counts):
+    cards = {}
+    for name, info in zip(names, infos):
+        native = artist_catalog.identifier(info.get("navigation_id"), "deezer")
+        if native and _normalized_text(name) == _normalized_text(info.get("name", "")):
+            cards.setdefault(native, {"name": info["name"], "picture_url": info.get("picture_url", ""),
+                                      "catalog": "deezer", "id": native,
+                                      "track_count": counts.get(_normalized_text(name), 0)})
+    return list(cards.values())
+
+
 async def _store_discover(mode: str, refresh: bool, artist: str, section: str) -> dict[str, Any]:
     """Build the Store feed from the Navidrome library and verify items on lucida.to."""
     mode = "random" if mode == "random" else "taste"
@@ -2662,12 +2670,10 @@ async def _store_discover(mode: str, refresh: bool, artist: str, section: str) -
             *(_fetch_deezer_artist_info(name, portrait_only=section == "artists") for name in carousel_names)
         )
         counts = {entry["norm"]: entry["count"] for entry in library["artists"]}
-        artist_cards = [
-            {"name": name, "picture_url": info.get("picture_url", ""),
-             "catalog": "deezer", "id": info.get("navigation_id", ""),
-             "track_count": counts.get(_normalized_text(name), 0)}
-            for name, info in zip(carousel_names, artist_infos)
-        ]
+        artist_cards = _carousel_artist_cards(carousel_names, artist_infos, counts)
+        if artist_cards and not any(_normalized_text(card["name"]) == _normalized_text(active_artist)
+                                    for card in artist_cards):
+            active_artist = artist_cards[0]["name"]
     if section == "artists":
         payload = {
             "service": service, "artists": artist_cards, "active_artist": active_artist,
@@ -3353,14 +3359,18 @@ async def candidate_atmos(candidate_id: str):
         if candidate["preview"] is not preview:
             raise HTTPException(409, "Anteprima aggiornata")
         candidate["atmos_evidence"]["observations"] = observations
-        candidate.pop("_pending_probe", None)
+        status = mornye_service.atmos_probe_status(available, observations)
+        if status in {"available", "unavailable"}:
+            candidate.pop("_pending_probe", None)
         hinted = {o["number"] for o in observations if o.get("atmos_marker") and o.get("number")}
         for track in preview["tracks"]:
             if track["number"] in hinted:
                 track["atmos_hint"] = True
-        preview.update(dolby_atmos=available, atmos_pending=False)
-        preview["availability"]["atmos"] = True if available else None
+        preview.update(dolby_atmos=available, atmos_pending=status in {"unknown", "timeout", "suspended"},
+                       atmos_status=status)
+        preview["availability"]["atmos"] = True if available else False if status == "unavailable" else None
     return {"id": candidate_id, "dolby_atmos": preview["dolby_atmos"],
+            "atmos_status": preview.get("atmos_status", "unknown"),
             "hinted_tracks": [tr["number"] for tr in preview["tracks"] if tr.get("atmos_hint")]}
 
 
@@ -3441,6 +3451,7 @@ async def _load_candidate_preview(candidate_id: str) -> dict[str, Any]:
             "album": preview_album,
             "artwork_url": artwork_url,
             "atmos_pending": bool(mornye_preview.get("pending_probe")),
+            "atmos_status": mornye_preview.get("atmos_status", "unknown"),
             "dolby_atmos": bool(mornye_preview.get("dolby_atmos", False)),
             "availability": {"flac": None, "atmos": True if mornye_preview.get("dolby_atmos") else None},
         }
@@ -3781,7 +3792,7 @@ async def confirm_download(
     queue = _download_queue()
     request_key = hashlib.sha256(encode([
         candidate_id, sorted(set(body.track_numbers)) if body and body.track_numbers is not None else None,
-        body.format if body else "flac", getattr(body, "storage", None),
+        body.format if body else "flac", None,
     ]).encode()).hexdigest()
     if previous := queue.get(request_key, by_request=True):
         job = _lookup_job(previous[0]["id"]) or previous[0]
@@ -3816,9 +3827,9 @@ async def confirm_download(
     if candidate["service"] == "proxi-mornye" and mornye_service.suspended_sources(audio_format)["blocked"]:
         raise HTTPException(409, "Tutte le sorgenti per questo formato sono temporaneamente sospese.")
     settings = _read_settings()
-    chosen = body.storage if body and body.storage else settings["storage"]
-    folder = settings["music_folder"] if chosen == settings["storage"] else ""
-    storage, destination, stamp = _storage_destination(chosen, folder, len(selected_tracks))
+    storage, destination, stamp = _storage_destination(
+        settings["storage"], settings["music_folder"], len(selected_tracks),
+    )
     edition = candidate["preview"]
     identities = {
         str(track["number"]): recording_identity(

@@ -202,19 +202,27 @@ def _format_artists(raw: Any) -> str:
     return str(_extract_attr(raw, "name", "title", default="")).strip()
 
 
+_ATMOS_FLAGS = ("dolby_atmos", "atmos", "is_atmos", "has_atmos", "dolbyAtmos", "isAtmos", "hasAtmos")
+
+
+def _positive_atmos_flag(value):
+    if isinstance(value, (list, tuple, set)):
+        return any(_positive_atmos_flag(entry) for entry in value)
+    return str(value).strip().casefold() in {"true", "1", "yes"} or _has_atmos_marker(value)
+
+
 def _has_atmos_marker(obj: Any) -> bool:
     """Inspect metadata dicts, TrackMetadata, extra_info, and status for Dolby Atmos."""
     if obj is None:
         return False
     if isinstance(obj, str):
-        upper = obj.upper()
+        upper = obj.upper().replace("DOLBYATMOS", "DOLBY_ATMOS")
         return bool(re.search(r"(?<![A-Z0-9])(?:ATMOS|JOC)(?![A-Z0-9])", upper)
-                    and not re.search(r"\b(?:NO|NOT|WITHOUT|NON|SENZA)[ _-]+(?:DOLBY[ _-]+)?(?:ATMOS|JOC)|UNAVAILABLE", upper))
+                    and not re.search(r"\b(?:NO|NOT|WITHOUT|NON|SENZA)[ _-]+(?:DOLBY[ _-]+)?(?:ATMOS|JOC)|UNAVAILABLE|(?:ATMOS|JOC)[ _:=!-]+(?:FALSE|NO|OFF|DISABLED|NOT[ _-]+AVAILABLE)\b", upper))
     if isinstance(obj, (list, tuple, set)):
         return any(_has_atmos_marker(item) for item in obj)
     if isinstance(obj, dict):
-        if any(str(obj.get(key)).strip().casefold() in {"true", "1", "yes", "atmos"}
-               for key in ("dolby_atmos", "atmos", "is_atmos", "has_atmos")):
+        if any(_positive_atmos_flag(obj.get(key)) for key in _ATMOS_FLAGS):
             return True
         for key in (
             "quality",
@@ -247,7 +255,7 @@ def _has_atmos_marker(obj: Any) -> bool:
                 return True
         return False
 
-    if str(_extract_attr(obj, "dolby_atmos", "atmos", "is_atmos", "has_atmos", default=False)).lower() in {"true", "1"}:
+    if any(_positive_atmos_flag(getattr(obj, key, None)) for key in _ATMOS_FLAGS):
         return True
     for attr_name in (
         "status",
@@ -657,6 +665,24 @@ def _catalog_evidence(raw: Any, kind: str) -> dict[str, Any]:
     return data
 
 
+def _atmos_probe_error(error):
+    message = str(error).casefold()
+    if "suspended" in message or "retry-after" in message or "429" in message or "rate_limit" in message or "rate limit" in message:
+        return "suspended"
+    return "timeout" if isinstance(error, TimeoutError) or "timeout" in message else "unknown"
+
+
+def atmos_probe_status(available, observations):
+    if available:
+        return "available"
+    outcomes = {row["probe_status"] for row in observations if "probe_status" in row}
+    if "suspended" in outcomes:
+        return "suspended"
+    if "timeout" in outcomes:
+        return "timeout"
+    return "unavailable" if outcomes == {"unavailable"} else "unknown"
+
+
 def _probe_extension_atmos_sync(
     ext_id: str,
     title: str,
@@ -669,12 +695,14 @@ def _probe_extension_atmos_sync(
     """Inspect ext:apple-music / ext:tidal-web / ext:amazon metadata synchronously for Dolby Atmos support."""
     from mornye.extensions.provider import JSExtensionProvider
 
-    def compatible(row, *, direct=False):
+    def compatible(row, *, direct=False, candidate=None):
         if not isinstance(row, dict):
             return False
         name = row.get("title") or row.get("name")
         credited = _format_artists(row.get("artist") or row.get("artists") or row.get("artist_name"))
         native_album = row.get("album_name") or row.get("album")
+        if not native_album and candidate:
+            native_album = candidate.get("album_name") or candidate.get("album")
         if isinstance(native_album, dict):
             native_album = native_album.get("name") or native_album.get("title")
         if album and native_album and title_variant(str(native_album)) != title_variant(album):
@@ -684,13 +712,15 @@ def _probe_extension_atmos_sync(
         if isrc and row.get("isrc") and kind == "track" and str(row["isrc"]).upper() != isrc.upper():
             return False
         if not name:
-            return direct and bool(isrc)
+            return direct
         requested = intelligence.describe({"title": title, "artist": artist}, kind)
         found = intelligence.describe({"title": name, "artist": credited}, kind)
         if found["title"] != requested["title"] or title_variant(str(name)) != title_variant(title):
             return False
+        if direct:
+            return True
         return bool((found["artist"] and found["artist"] == requested["artist"])
-                    or (not credited and kind == "track" and isrc and (direct or row.get("isrc"))))
+                    or (not credited and kind == "track" and isrc and row.get("isrc")))
 
     def observe(method, response, marker, candidate=None):
         if observations is None or not isinstance(response, dict):
@@ -706,25 +736,35 @@ def _probe_extension_atmos_sync(
             if entry not in observations:
                 observations.append(entry)
 
+    def record_error(error):
+        if observations is not None:
+            observations.append({"provider": ext_id, "kind": kind, "error_status": _atmos_probe_error(error)})
+        provider_limits.observe(ext_id, error)
+
+    def check_direct(*, candidate=None, **request):
+        try:
+            avail = provider.check_availability(**request)
+        except Exception as exc:
+            record_error(exc)
+            return False
+        if isinstance(avail, dict):
+            status = _atmos_probe_error(" ".join(str(avail.get(key, "")) for key in
+                                              ("status", "code", "error", "status_code", "statusCode")))
+            if status != "unknown":
+                if observations is not None:
+                    observations.append({"provider": ext_id, "kind": kind, "error_status": status})
+                return False
+        marker = (isinstance(avail, dict) and avail.get("available") is not False
+                  and _has_atmos_marker(avail) and compatible(avail, direct=True, candidate=candidate))
+        observe("checkAvailability", avail, marker, candidate)
+        return marker
+
     provider = JSExtensionProvider(ext_id, timeout_s=8, signed_requests=False)
     try:
-        if kind == "track":
-            with contextlib.suppress(Exception):
-                avail = provider.check_availability(
-                    isrc=isrc,
-                    track_name=title,
-                    artist_name=artist,
-                    options={},
-                )
-                marker = isinstance(avail, dict) and (
-                    _has_atmos_marker(avail)
-                    or _has_atmos_marker(avail.get("quality"))
-                    or _has_atmos_marker(avail.get("audio_modes"))
-                )
-                marker = marker and compatible(avail, direct=True)
-                observe("checkAvailability", avail, marker)
-                if marker:
-                    return True
+        if kind == "track" and check_direct(isrc=isrc, track_name=title, artist_name=artist, options={}):
+            return True
+        if provider_limits.until(ext_id):
+            return False
 
         queries: list[str] = []
         for q in (
@@ -783,26 +823,19 @@ def _probe_extension_atmos_sync(
                         if (ext_id == "tidal-web" and tid)
                         else ({"id": tid} if tid else {})
                     )
-                    with contextlib.suppress(Exception):
-                        avail = provider.check_availability(
-                            isrc=str(cand.get("isrc") or isrc or ""),
-                            track_name=str(cand.get("name") or cand.get("title") or title or ""),
-                            artist_name=str(cand.get("artists") or cand.get("artist") or artist or ""),
-                            options=opts,
-                        )
-                        marker = isinstance(avail, dict) and (
-                            _has_atmos_marker(avail)
-                            or _has_atmos_marker(avail.get("quality"))
-                            or _has_atmos_marker(avail.get("audio_modes"))
-                        )
-                        if marker and (avail.get("title") or avail.get("name") or avail.get("isrc")):
-                            marker = compatible(avail, direct=True)
-                        observe("checkAvailability", avail, marker, cand)
-                        if marker:
-                            return True
+                    if check_direct(
+                        candidate=cand, isrc=str(cand.get("isrc") or isrc or ""),
+                        track_name=str(cand.get("name") or cand.get("title") or title or ""),
+                        artist_name=_format_artists(cand.get("artists") or cand.get("artist")) or artist,
+                        options=opts,
+                    ):
+                        return True
+                    if provider_limits.until(ext_id):
+                        return False
         return False
     except Exception as exc:
-        logger.debug("Atmos probe failed on %s: %s", ext_id, exc)
+        record_error(exc)
+        logger.debug("Atmos probe failed on %s", ext_id)
         return False
     finally:
         with contextlib.suppress(Exception):
@@ -836,6 +869,7 @@ async def _probe_atmos_availability(item: dict[str, Any], kind: str, observation
         number: int | None = None,
     ) -> bool:
         if provider_limits.until(ext_id):
+            observations.append({"provider": ext_id, "probe_status": "suspended"})
             return False
         # A timed-out worker can finish after the preview has been cached.
         local: list[dict] = []
@@ -857,8 +891,18 @@ async def _probe_atmos_availability(item: dict[str, Any], kind: str, observation
                 if number is not None:
                     entry["number"] = number
                 observations.append(entry)
+            if not result:
+                status = (
+                    "suspended" if provider_limits.until(ext_id) or any(row.get("error_status") == "suspended" for row in local)
+                    else "timeout" if any(row.get("error_status") == "timeout" for row in local)
+                    else "unavailable" if any(row.get("available") is False for row in local)
+                         and not any(row.get("error_status") for row in local)
+                    else "unknown"
+                )
+                observations.append({"provider": ext_id, "probe_status": status})
             return result
-        except Exception:
+        except Exception as exc:
+            observations.append({"provider": ext_id, "probe_status": _atmos_probe_error(exc)})
             return False
 
     for service in ATMOS_SERVICES:
@@ -977,7 +1021,11 @@ async def preview_mornye(item: dict[str, Any], kind: str, *, defer_probe=False) 
         "tracks": {},
         "observations": observations,
     }
-    atmos_from_tracks = _has_atmos_marker(resolved_info) if resolved_info else False
+    requested_album = str(item.get("title") or "") if kind == "album" else ""
+    resolved_album = str(resolved_info.get("name") or resolved_info.get("title") or "")
+    conflicting_album = bool(requested_album and resolved_album
+                             and title_variant(requested_album) != title_variant(resolved_album))
+    atmos_from_tracks = not conflicting_album and _has_atmos_marker(resolved_info)
     probe_isrc = str(item.get("isrc") or "").strip()
 
     edition = None
@@ -1032,7 +1080,9 @@ async def preview_mornye(item: dict[str, Any], kind: str, *, defer_probe=False) 
             tr_status = str(_extract_attr(tr, "status", default="") or "").strip()
             track_evidence = _catalog_evidence(tr, "track")
             evidence["tracks"][idx] = track_evidence
-            if _has_atmos_marker(tr) or _has_atmos_marker(tr_extra) or _has_atmos_marker(tr_status):
+            if conflicting_album:
+                track_evidence["atmos_marker"] = False
+            elif _has_atmos_marker(tr) or _has_atmos_marker(tr_extra) or _has_atmos_marker(tr_status):
                 track_evidence["atmos_marker"] = True
                 atmos_from_tracks = True
             tr_url = tr_ext_url or target_url
@@ -1119,8 +1169,10 @@ async def preview_mornye(item: dict[str, Any], kind: str, *, defer_probe=False) 
         "status": str(
             _extract_attr(resolved_track_meta, "status", default=item.get("status") or "") or ""
         ),
-        "sample_tracks": tracks_out[:3],
+        "sample_tracks": [] if conflicting_album else tracks_out[:3],
     }
+    if conflicting_album:
+        probe_item.update(title=requested_album, album=requested_album, tracks=[])
     dolby_atmos = atmos_from_tracks or _has_atmos_marker(item)
     if not dolby_atmos and not defer_probe:
         dolby_atmos = await _probe_atmos_availability(probe_item, kind, observations)
@@ -1132,6 +1184,7 @@ async def preview_mornye(item: dict[str, Any], kind: str, *, defer_probe=False) 
         "artwork_url": artwork_url,
         "tracks": tracks_out,
         "dolby_atmos": bool(dolby_atmos),
+        "atmos_status": atmos_probe_status(dolby_atmos, observations),
         "atmos_evidence": evidence,
         "pending_probe": probe_item if defer_probe and not dolby_atmos else None,
         "album_edition": edition,
