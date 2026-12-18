@@ -94,6 +94,8 @@ def test_flac_tiers_preserve_priority_and_skip_suspended(monkeypatch, tmp_path):
 
     async def download(**kwargs):
         calls.append((kwargs["quality"], kwargs["services"], kwargs["allow_fallback"], kwargs["transcode_to"]))
+        if kwargs["quality"] == "HI_RES_LOSSLESS":
+            return SimpleNamespace(failed=[SimpleNamespace(provider="apple", reason="quality_unavailable")]), []
         path = kwargs["tmp_path"] / "lossless.flac"
         path.write_bytes(b"fixture")
         return SimpleNamespace(failed=[]), [path]
@@ -105,7 +107,7 @@ def test_flac_tiers_preserve_priority_and_skip_suspended(monkeypatch, tmp_path):
     saved = asyncio.run(ms.download_mornye(candidate, [1], tmp_path, "flac", MagicMock(),
                                           flac_providers=["deezer", "apple", "deezer"]))
     expected = ["ext:deezer", "ext:apple-music", "ext:tidal-web"]
-    assert calls == [("HI_RES_LOSSLESS", expected, True, None)]
+    assert calls == [(tier, expected, False, None) for tier in ("HI_RES_LOSSLESS", "LOSSLESS")]
     assert len(saved) == 1
 
 
@@ -190,6 +192,7 @@ def test_album_fallback_publishes_only_one_file_per_track(monkeypatch, tmp_path,
     calls = []
 
     async def download(**kwargs):
+        assert kwargs["allow_fallback"] is False
         quality = kwargs["quality"]
         calls.append((quality, [track["number"] for track in kwargs["selected_tracks"]]))
         files = []
@@ -262,3 +265,32 @@ def test_preexisting_tagged_flac_is_reused_without_provider_request(monkeypatch,
     monkeypatch.setattr(ms, "_run_mornye_download_request", download)
     assert asyncio.run(ms.download_mornye(candidate, [1], library, "flac", MagicMock())) == [str(file)]
     assert file.read_bytes() == contents
+
+
+def test_flac_reports_actual_downgrade_after_temporary_hires_failure(monkeypatch, tmp_path):
+    track = dict(number=1, title="Track", artist="Fixture", url="https://listen.tidal.com/track/1")
+    candidate = dict(kind="track", item={"url": track["url"]},
+                     preview=dict(title="Track", artist="Fixture", tracks=[track]))
+    reporter = MagicMock()
+    tiers = []
+
+    async def download(**kwargs):
+        assert not kwargs["allow_fallback"]
+        tiers.append(kwargs["quality"])
+        path = kwargs["tmp_path"] / "track.flac"
+        # Even if the provider ignores the requested tier, this CD-quality
+        # fixture must fail the first pass at final validation.
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "anullsrc=r=44100",
+                        "-t", "0.05", "-metadata", "title=Track", "-metadata", "artist=Fixture",
+                        str(path)], check=True)
+        return SimpleNamespace(failed=[SimpleNamespace(provider="ext:qobuz-web", reason="Timeout")]
+                               if tiers[-1] == "HI_RES_LOSSLESS" else []), [path]
+
+    monkeypatch.setattr(ms, "_ensure_valid_registry_settings", lambda: None)
+    monkeypatch.setattr(ms, "_run_mornye_download_request", download)
+    monkeypatch.setattr(ms, "suspended_sources", lambda *_: {"sources": []})
+    saved = asyncio.run(ms.download_mornye(candidate, [1], tmp_path, "flac", reporter))
+    assert tiers == ["HI_RES_LOSSLESS", "LOSSLESS"]
+    assert len(saved) == 1
+    assert "Verifica Hi-Res incompleta" in str(reporter.log.call_args_list)
+    reporter.audio_quality.assert_called_once_with("1", "Lossless · 16 bit / 44.1 kHz · qualità inferiore al tentativo Hi-Res")

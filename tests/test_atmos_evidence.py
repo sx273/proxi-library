@@ -277,3 +277,63 @@ def test_happier_than_ever_deferred_discovery(client, monkeypatch, route):
         client.get_playlist.assert_awaited_once()
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize(("title", "result", "detected"), [
+    ("Happier Than Ever", {"quality": "ATMOS"}, False),
+    ("Happier Than Ever", {"title": "Happier Than Ever (Deluxe Edition)", "artist": "Billie Eilish", "quality": "ATMOS"}, True),
+    ("Happier Than Ever", {"title": "Happier Than Ever (Deluxe Edition)", "artist": "Other", "quality": "ATMOS"}, False),
+    ("Happier Than Ever (2015 Remastered)", {"title": "Happier Than Ever", "artist": "Billie Eilish", "quality": "ATMOS"}, True),
+    ("Happier Than Ever", {"title": "Happier Than Ever (Live)", "artist": "Billie Eilish", "quality": "ATMOS"}, False),
+    ("Happier Than Ever", {"title": "Happier Than Ever (Remix)", "artist": "Billie Eilish", "quality": "ATMOS"}, False),
+])
+def test_atmos_search_requires_recording_evidence(monkeypatch, title, result, detected):
+    provider = SimpleNamespace(_call=lambda *_: {"albums": [result]}, close=lambda: None)
+    monkeypatch.setitem(sys.modules, "mornye.extensions.provider", SimpleNamespace(JSExtensionProvider=lambda *a, **k: provider))
+    monkeypatch.setattr(ms.provider_limits, "until", lambda _: 0)
+    assert ms._probe_extension_atmos_sync("amazon", title, "Billie Eilish", "", "album") is detected
+
+
+@pytest.mark.parametrize("initial", ["timeout", "suspended", "unknown"])
+def test_candidate_atmos_retries_inconclusive_probe(monkeypatch, initial):
+    candidate = {"item": {"title": "Getting Older"}, "service": "proxi-mornye", "kind": "track",
+                 "preview": {"tracks": [{"number": 1}], "availability": {}},
+                 "_pending_probe": {"title": "Getting Older"}, "atmos_evidence": {}}
+    monkeypatch.setattr(main, "_candidates", {"fixture": candidate})
+    monkeypatch.setattr(main, "_metadata_cache", {})
+    monkeypatch.setattr(main, "_prune_candidates", lambda: None)
+    calls = []
+
+    async def probe(_item, _kind, observations):
+        calls.append(None)
+        if len(calls) == 1:
+            observations.append({"probe_status": initial})
+            return False
+        return True
+
+    monkeypatch.setattr(ms, "_probe_atmos_availability", probe)
+
+    async def run():
+        assert (await main.candidate_atmos("fixture"))["atmos_status"] == initial
+        assert not main._metadata_cache
+        assert (await main.candidate_atmos("fixture"))["atmos_status"] == "available"
+        assert main._metadata_cache
+        assert (await main.candidate_atmos("fixture"))["atmos_status"] == "available"
+        assert len(calls) == 2
+
+    asyncio.run(run())
+
+
+def test_atmos_temporary_provider_error_is_not_a_negative(monkeypatch):
+    provider = SimpleNamespace(
+        check_availability=lambda **_: {"available": False, "statusCode": 503},
+        _call=lambda *_: {},
+        close=lambda: None,
+    )
+    monkeypatch.setitem(sys.modules, "mornye.extensions.provider", SimpleNamespace(JSExtensionProvider=lambda *a, **k: provider))
+    monkeypatch.setattr(ms.provider_limits, "until", lambda _: 0)
+    monkeypatch.setattr(ms, "ATMOS_SERVICES", ["ext:amazon"])
+    observed = []
+    detected = asyncio.run(ms._probe_atmos_availability(
+        {"title": "Getting Older", "artist": "Billie Eilish"}, "track", observed))
+    assert ms.atmos_probe_status(detected, observed) == "unknown"

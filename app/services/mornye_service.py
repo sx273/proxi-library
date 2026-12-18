@@ -683,6 +683,17 @@ def atmos_probe_status(available, observations):
     return "unavailable" if outcomes == {"unavailable"} else "unknown"
 
 
+def _atmos_title_identity(value):
+    value = str(value)
+    variant = title_variant(value)
+    suffix = re.search(r"(?:\s*[-–—]\s*|\s*[([])([^()\[\]]+)[])]?\s*$", value)
+    if suffix and re.fullmatch(
+        r"(?:\d{4} )?(?:remaster(?:ed)?|deluxe)(?: (?:edition|version|\d{4}))*",
+        intelligence.normalized(suffix[1]),
+    ):
+        return intelligence.normalized(value[:suffix.start()]), ""
+    return intelligence.normalized(value), variant
+
 def _probe_extension_atmos_sync(
     ext_id: str,
     title: str,
@@ -696,39 +707,45 @@ def _probe_extension_atmos_sync(
     from mornye.extensions.provider import JSExtensionProvider
 
     def relevant(row, *, direct=False, candidate=None):
-        # Discovery follows newEngine: a direct answer is already scoped by
-        # the request. Search hits may omit credits, title, ISRC or album.
-        # Reject explicit conflicts; edition resolution belongs to download.
         if not isinstance(row, dict):
             return False
-        if kind == "track" and isrc and row.get("isrc") and str(row["isrc"]).upper() != isrc.upper():
+        code = str(row.get("isrc") or "").upper()
+        if kind == "track" and isrc and code and code != isrc.upper():
             return False
+        same_isrc = bool(kind == "track" and isrc and code == isrc.upper())
         name = row.get("title") or row.get("name")
         native_album = row.get("album_name") or row.get("album")
         if not native_album and candidate:
             native_album = candidate.get("album_name") or candidate.get("album")
         if isinstance(native_album, dict):
             native_album = native_album.get("name") or native_album.get("title")
+        base, variant = _atmos_title_identity(title)
+        album_variant = _atmos_title_identity(album)[1]
         if kind == "track":
-            if album and native_album and title_variant(str(native_album)) != title_variant(album):
+            if album and native_album and _atmos_title_identity(native_album)[1] != album_variant:
                 return False
-            if title_variant(album) and not native_album and not title_variant(title):
+            if album_variant and not native_album and not variant:
                 return False
-        if name and title_variant(str(name)) != title_variant(title):
-            return False
-        if direct:
-            return True
-        if not name and title_variant(title):
-            return False
-        if name and intelligence.normalized(str(name)) != intelligence.normalized(title):
+        declared_version = intelligence.normalized(row.get("version") or row.get("edition") or "")
+        if re.search(r"\b(live|jam|remix)\b", declared_version):
+            if intelligence.recording_variant(declared_version) != variant:
+                return False
+        if name and _atmos_title_identity(name) != (base, variant):
             return False
         credited = _format_artists(row.get("artist") or row.get("artists") or row.get("artist_name"))
-        if credited and artist:
-            actual = intelligence.normalized(credited).split()
-            requested = intelligence.normalized(artist).split()
-            if actual and requested and not set(actual).intersection(requested):
+        same_artist = bool(
+            credited and artist and
+            intelligence.artist_identity(intelligence.normalized(credited)) ==
+            intelligence.artist_identity(intelligence.normalized(artist))
+        )
+        if credited and artist and not same_artist and not same_isrc:
+            return False
+        if name and intelligence.normalized(str(name)) != intelligence.normalized(title):
+            if not (same_artist or same_isrc or candidate):
                 return False
-        return True
+        if direct:
+            return bool(name or not variant or candidate)
+        return bool(name or (same_isrc and not variant))
 
     def observe(method, response, marker, candidate=None):
         if observations is None or not isinstance(response, dict):
@@ -756,9 +773,12 @@ def _probe_extension_atmos_sync(
             record_error(exc)
             return False
         if isinstance(avail, dict):
-            status = _atmos_probe_error(" ".join(str(avail.get(key, "")) for key in
-                                              ("status", "code", "error", "status_code", "statusCode")))
-            if status != "unknown":
+            error = " ".join(str(avail.get(key, "")) for key in
+                             ("status", "code", "error", "reason", "status_code", "statusCode"))
+            status = _atmos_probe_error(error)
+            if status != "unknown" or re.search(
+                r"temporar|network|gateway|\b5\d\d\b|authenticat|connection", error, re.I
+            ):
                 if observations is not None:
                     observations.append({"provider": ext_id, "kind": kind, "error_status": status})
                 return False
@@ -823,6 +843,8 @@ def _probe_extension_atmos_sync(
                     if not relevant(cand):
                         continue
                     tid = str(cand.get("tidal_id") or cand.get("id") or "").split(":")[-1].strip()
+                    if not tid:
+                        continue
                     opts = (
                         {"tidal_id": tid}
                         if (ext_id == "tidal-web" and tid)
@@ -1029,7 +1051,7 @@ async def preview_mornye(item: dict[str, Any], kind: str, *, defer_probe=False) 
     requested_album = str(item.get("title") or "") if kind == "album" else ""
     resolved_album = str(resolved_info.get("name") or resolved_info.get("title") or "")
     conflicting_album = bool(requested_album and resolved_album
-                             and title_variant(requested_album) != title_variant(resolved_album))
+                             and _atmos_title_identity(requested_album) != _atmos_title_identity(resolved_album))
     atmos_from_tracks = not conflicting_album and _has_atmos_marker(resolved_info)
     probe_isrc = str(item.get("isrc") or "").strip()
 
@@ -1476,7 +1498,8 @@ def atmos_individual_sources(tracks: list[dict]) -> dict[int, str]:
     return {number: url for number, (url, ref) in sources.items() if counts[ref] == 1}
 
 
-async def _await_flac_finalization(files, root, tracks, selected, edition, reporter, tier, direct, uncertain):
+async def _await_flac_finalization(files, root, tracks, selected, edition, reporter, tier, direct, uncertain,
+                                   quality_fallback=False):
     async def finalize():
         # Decode independently within the global validation budget. File names,
         # identity conflicts and sidecars must still be resolved as one batch.
@@ -1485,7 +1508,7 @@ async def _await_flac_finalization(files, root, tracks, selected, edition, repor
         ), return_exceptions=True)
         return await download_limits.validate(
             _finalize_flac_results, files, root, tracks, selected, edition, reporter, tier,
-            direct, uncertain, dict(zip(files, streams)),
+            direct, uncertain, dict(zip(files, streams)), quality_fallback,
         )
 
     task = asyncio.create_task(finalize())
@@ -1656,7 +1679,8 @@ def _validate_lossless(path, root, tier):
 
 
 @timed("flac_conversion_and_tags")
-def _finalize_flac_results(downloaded, root, tracks, selected_numbers, edition, reporter, tier, direct_path=None, unassociated=None, streams=None):
+def _finalize_flac_results(downloaded, root, tracks, selected_numbers, edition, reporter, tier, direct_path=None, unassociated=None,
+                           streams=None, quality_fallback=False):
     """Match and validate each FLAC independently before any library write."""
     from mutagen.flac import FLAC
 
@@ -1729,6 +1753,14 @@ def _finalize_flac_results(downloaded, root, tracks, selected_numbers, edition, 
                 reporter.log(f"Risultato FLAC ignorato ({path.name}): {exc or type(exc).__name__}")
                 continue
             validated[number] = path
+            info = FLAC(path).info
+            hires = info.bits_per_sample > 16 or info.sample_rate > 48000
+            label = f"{'Hi-Res' if hires else 'Lossless'} · {info.bits_per_sample} bit / {info.sample_rate / 1000:g} kHz"
+            if not hires and quality_fallback:
+                label += " · qualità inferiore al tentativo Hi-Res"
+            if note_quality := getattr(reporter, "audio_quality", None):
+                note_quality(str(number), label)
+            reporter.log(f"Traccia {number}: {label}")
             reporter.status(str(number), "Validata")
             break
     return validated
@@ -2993,14 +3025,7 @@ async def download_mornye(
     kind = candidate["kind"]
     fmt = "atmos" if audio_format == "atmos" else "flac"
 
-    if fmt == "atmos":
-        quality = "DOLBY_ATMOS"
-        allow_fallback = False
-        transcode_to = None
-    else:
-        quality = "HI_RES_LOSSLESS"
-        allow_fallback = True
-        transcode_to = None
+    quality = "DOLBY_ATMOS" if fmt == "atmos" else "HI_RES_LOSSLESS"
 
     selected_set = set(selected_numbers)
     selected_tracks = [
@@ -3249,13 +3274,16 @@ async def download_mornye(
             ]
             references = flac_individual_sources(preview["tracks"])
             saw_files = False
-            # Native quality ladder runs per recording in one client. A second
-            # strict pass is reserved for missing or rejected results.
+            # Exhaust the requested tier across the available providers before
+            # asking for Lossless, even when the first tier produced no files.
+            hires_check_incomplete = False
             for tier in (quality, "LOSSLESS"):
                 suspended = {row["provider"] for row in suspended_sources("flac", ordered)["sources"]}
                 services = [provider for provider in ordered if provider not in suspended]
                 if not services:
                     break
+                if tier == quality and suspended:
+                    hires_check_incomplete = True
                 wanted = [tr for tr in selected_tracks if tr["number"] in pending]
                 sources = urls
                 if pending != selected_set:
@@ -3263,12 +3291,16 @@ async def download_mornye(
                     sources = [references[tr["number"]] for tr in wanted]
                 if not sources:
                     break
+                if tier == "LOSSLESS":
+                    reason = ("Verifica Hi-Res incompleta per errori o sospensioni."
+                              if hires_check_incomplete else "Nessun file Hi-Res valido ottenuto per queste tracce.")
+                    reporter.log(f"Passaggio a Lossless per {len(wanted)} tracce mancanti. {reason}")
                 attempt = tmp_path / tier
                 attempt.mkdir()
                 try:
                     report, files = await _run_mornye_download_request(
                         urls=sources, tmp_path=attempt, services=services, quality=tier,
-                        allow_fallback=allow_fallback and tier == quality, transcode_to=transcode_to, selected_tracks=wanted,
+                        allow_fallback=False, transcode_to=None, selected_tracks=wanted,
                         reporter=reporter, log_label=f"Download FLAC {tier}: {preview['title']}",
                     )
                 except Exception as exc:
@@ -3278,8 +3310,15 @@ async def download_mornye(
                     if len(services) == 1:
                         provider_limits.observe(services[0], exc)
                     diagnostics.append(str(exc))
+                    hires_check_incomplete = True
                     continue
                 diagnostics.append(_format_mornye_failures(report, ""))
+                if tier == quality:
+                    hires_check_incomplete |= any(
+                        not re.fullmatch(r"quality_unavailable|track not available|no enabled provider offers.*",
+                                         str(getattr(failure, "reason", "")), re.I)
+                        for failure in getattr(report, "failed", []) or []
+                    ) or any(provider_limits.until(service) for service in services)
                 if files:
                     saw_files = True
                     recovered = getattr(reporter, "mornye_transfer_recovered", None)
@@ -3287,13 +3326,13 @@ async def download_mornye(
                         recovered()
                     for tr in wanted:
                         reporter.status(str(tr["number"]), "Finalizzazione e validazione")
-                    args = (files, attempt, all_tracks, pending, edition, reporter, "LOSSLESS")
+                    args = (files, attempt, all_tracks, pending, edition, reporter, tier)
                     if kind == "track":
                         direct = _flac_single_result_path(report, sources, files, attempt)
                     else:
                         direct = _flac_report_tracks(report, files, attempt, all_tracks)
                     uncertain = []
-                    verified = await _await_flac_finalization(*args, direct, uncertain)
+                    verified = await _await_flac_finalization(*args, direct, uncertain, tier == "LOSSLESS")
                     unassociated.extend(uncertain)
                     validated.update(verified)
                     pending.difference_update(verified)
@@ -3307,10 +3346,6 @@ async def download_mornye(
                         if note_provider and (provider := reported_providers.get(path.resolve())):
                             note_provider(str(number), provider)
                 if not pending:
-                    break
-                if not files and not any(provider_limits.until(service) for service in services):
-                    # An exhausted native ladder already tried Lossless. Do not
-                    # repeat the entire album against the same providers.
                     break
             suspended = {row["provider"] for row in suspended_sources("flac", ordered)["sources"]}
             paused = [provider for provider in ordered if provider in suspended]

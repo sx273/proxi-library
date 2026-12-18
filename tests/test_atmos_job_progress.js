@@ -59,3 +59,24 @@ test("partial album card displays the missing tracks and retry action", () => {
   assert.match(row.innerHTML, /Secondo.*File non pubblicato/);
   assert.match(row.innerHTML, /data-partial-retry>Riprova brani mancanti/);
 });
+
+test("Atmos confirmation explains each probe outcome and partial album coverage", () => {
+  const script = fs.readFileSync("app/static/app.js", "utf8");
+  const start = script.indexOf("function atmosConfirmationText");
+  const end = script.indexOf("function openFormatPickerOverlay", start);
+  const context = vm.createContext({});
+  vm.runInContext(script.slice(start, end), context);
+  const warnings = {
+    available: /rilevato/,
+    unavailable: /probabilmente assente/,
+    unknown: /non verificato.*potrebbe fallire/,
+    timeout: /non verificato.*potrebbe fallire/,
+    suspended: /non verificato.*potrebbe fallire/,
+  };
+  for (const [status, pattern] of Object.entries(warnings)) {
+    const message = context.atmosConfirmationText({ kind: "album", atmos_status: status }, 1);
+    assert.match(message, pattern);
+    assert.match(message, /JOC verificato.*alcune tracce/);
+  }
+  assert.doesNotMatch(context.atmosConfirmationText({ kind: "track" }, 1), /alcune tracce/);
+});

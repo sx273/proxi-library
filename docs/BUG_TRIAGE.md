@@ -556,3 +556,5 @@ Stati ammessi: da verificare, confermato, parziale, corretto, falso positivo, su
 
 - Web Push · parziale. Il 204 conferma solo la registrazione. Eccezioni durante l’invio potevano arrestare il worker e la deduplicazione poteva sopprimere il completamento dopo un esito parziale. Aggiunti test offline, diagnostica e invio di prova al singolo dispositivo. Recapito Apple da verificare.
 - Dashboard ZimaOS · corretto secondo la prova in produzione dell’utente con il Compose remoto 2a91c1e. File mantenuto invariato.
+- Priorità FLAC · corretto localmente. Passaggi Hi-Res e Lossless separati, recupero delle sole tracce mancanti, qualità misurata e downgrade visibile. Fixture con 16 bit / 44,1 kHz e timeout nel passaggio Hi-Res.
+- Conferma Atmos · corretto localmente. Pulsante indipendente dal probe, tre stati informativi, candidati identificabili e cache limitata agli esiti conclusivi. Avvisi e navigazione verificati con fixture e Chromium mobile emulato.

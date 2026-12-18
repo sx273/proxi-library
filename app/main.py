@@ -1336,6 +1336,10 @@ class JobReporter:
         if key in self.job["tracks"] and isinstance(provider, str) and re.fullmatch(r"(?:ext:)?[a-zA-Z0-9_-]{1,32}", provider):
             self.job["tracks"][key]["provider"] = provider
 
+    def audio_quality(self, key, label):
+        if key in self.job["tracks"]:
+            self.job["tracks"][key]["audio_quality"] = label
+
     def _reset_transfer(self, key):
         self._transfer_samples.pop(key, None)
         track = self.job["tracks"][key]
@@ -3342,7 +3346,7 @@ _metadata_cache = {}
 _metadata_pending = {}
 
 
-async def _shared_metadata(key, load, ttl):
+async def _shared_metadata(key, load, ttl, *, cache_if=None):
     now = time.monotonic()
     cached = _metadata_cache.get(key)
     if cached and now < cached[0]:
@@ -3351,9 +3355,10 @@ async def _shared_metadata(key, load, ttl):
     async def resolve():
         try:
             result = await load()
-            if len(_metadata_cache) >= 80:
-                _metadata_cache.pop(next(iter(_metadata_cache)))
-            _metadata_cache[key] = (time.monotonic() + ttl, result)
+            if cache_if is None or cache_if(result):
+                if len(_metadata_cache) >= 80:
+                    _metadata_cache.pop(next(iter(_metadata_cache)))
+                _metadata_cache[key] = (time.monotonic() + ttl, result)
             return result
         finally:
             _metadata_pending.pop(key, None)
@@ -3391,7 +3396,9 @@ async def candidate_atmos(candidate_id: str):
             return available, observations
 
         available, observations = await _shared_metadata(
-            ("atmos", *_metadata_key(candidate_id, candidate)), resolve, 60)
+            ("atmos", *_metadata_key(candidate_id, candidate)), resolve, 60,
+            cache_if=lambda result: mornye_service.atmos_probe_status(*result) in {"available", "unavailable"},
+        )
         if candidate["preview"] is not preview:
             raise HTTPException(409, "Anteprima aggiornata")
         candidate["atmos_evidence"]["observations"] = observations

@@ -72,7 +72,7 @@ def test_artist_navigation_and_edge_to_edge_panels():
                         payload.update(atmos_pending=True, dolby_atmos=False)
                 elif path == "/api/candidates/61/atmos":
                     await release_probe.wait()
-                    payload = {"id": "61", "dolby_atmos": True, "hinted_tracks": [1]}
+                    payload = {"id": "61", "dolby_atmos": True, "atmos_status": "available", "hinted_tracks": [1]}
                 elif path == "/api/search":
                     payload = {"results": [{"id": "62", **TRACK}], "query": "Brano"}
                 elif path == "/api/artists/resolve":
@@ -139,6 +139,11 @@ def test_artist_navigation_and_edge_to_edge_panels():
             assert await page.locator('meta[name="viewport"]').get_attribute("content") == (
                 "width=device-width, initial-scale=1, viewport-fit=cover")
             await dialog.locator("#confirmSubtitle").get_by_text("Verifica Atmos", exact=False).wait_for()
+            assert await dialog.locator("#confirmAtmosBadge").inner_text() == "Atmos non verificato"
+            await dialog.locator('[data-choose-format="atmos"]').click()
+            warning = await dialog.locator("#formatConfirmText").inner_text()
+            assert "potrebbe fallire" in warning and "JOC verificato" in warning and "alcune tracce" in warning
+            await dialog.locator("#formatConfirmNo").click()
             assert await dialog.locator("#acceptDownload").is_enabled()
             await dialog.locator(".sheet-track button[data-music-panel]").click()
             await page.locator("#confirmTitle").get_by_text("Brano Uno").wait_for()
@@ -180,7 +185,7 @@ def test_artist_navigation_and_edge_to_edge_panels():
             assert await page.locator("#previewAudio").get_attribute("src") == source
             await page.go_back()
             await page.locator("#confirmTitle").get_by_text("Disco Uno").wait_for()
-            await dialog.locator("#confirmAtmosBadge").wait_for(state="visible")
+            await dialog.locator("#confirmAtmosBadge").get_by_text("Atmos rilevato").wait_for()
             assert await dialog.locator("#downloadStorage").count() == 0
             await dialog.locator('[data-choose-format="atmos"]').click()
             await dialog.locator("#formatSheetOverlay").wait_for()

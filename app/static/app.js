@@ -41,7 +41,9 @@ let confirmSheetItem = null;
 let confirmPanelGeneration = 0;
 let confirmTrackNumbers = [];
 let confirmIsInteractiveAlbum = false;
-let confirmDolbyAtmos = false;
+function atmosProbeLabel(status) {
+  return { available: "Atmos rilevato", unavailable: "Atmos probabilmente assente" }[status] || "Atmos non verificato";
+}
 let confirmPendingFormat = null;
 let albumPreviewRequest = null;
 let lockedScrollY = 0;
@@ -1503,15 +1505,14 @@ function renderConfirmSheet({
   tracks = null,
   selectedNumbers = null,
   allAlreadyOwned = false,
-  dolbyAtmos = null,
+  atmosStatus = "unknown",
   errorMessage = "",
 }) {
-  confirmDolbyAtmos = Boolean(dolbyAtmos);
   confirmPendingFormat = null;
   confirmDialog.dataset.allOwned = allAlreadyOwned ? "true" : "false";
   confirmSheetTracks = tracks;
   const mornye = currentSettings.service === "proxi-mornye";
-  const dual = mornye && confirmDolbyAtmos;
+  const dual = mornye;
   const heroArt = artworkUrl
     ? `<img class="sheet-cover" src="/api/artwork?url=${encodeURIComponent(artworkUrl)}" alt="${escapeHtml(title)}">`
     : '<div class="sheet-cover sheet-cover-fallback" aria-hidden="true">♫</div>';
@@ -1606,7 +1607,9 @@ function renderConfirmSheet({
   confirmDialog.querySelector("#confirmSubtitle").innerHTML = subtitle.join("  ·  ");
   confirmDialog.querySelector("#confirmOwnership").innerHTML = ownershipMark({ ownership });
   confirmDialog.dataset.dolbyAtmos = String(dual);
-  confirmDialog.querySelector("#confirmAtmosBadge").hidden = !dual;
+  const badge = confirmDialog.querySelector("#confirmAtmosBadge");
+  badge.hidden = !dual;
+  badge.textContent = atmosProbeLabel(atmosStatus);
   const atmosButton = confirmDialog.querySelector('[data-choose-format="atmos"]');
   atmosButton.setAttribute("aria-hidden", String(!dual));
   const list = confirmDialog.querySelector("#confirmTracks");
@@ -1622,7 +1625,7 @@ function renderConfirmSheet({
   }
   if (tracks) {
     syncModalTrackSelection(allAlreadyOwned);
-    if (updating && mornye && confirmDolbyAtmos) refreshMenuSuspension("atmos");
+    if (updating && mornye) refreshMenuSuspension("atmos");
   }
 }
 
@@ -1684,7 +1687,7 @@ async function openStoreAlbumModal(item, origin, loadedPreview = null, snapshot 
       navigation: confirmSheetItem.navigation,
       selectedNumbers: snapshot?.selected || null,
       allAlreadyOwned: Boolean(preview.already_downloaded),
-      dolbyAtmos: preview.dolby_atmos,
+      atmosStatus: preview.atmos_status || (preview.dolby_atmos ? "available" : "unknown"),
     });
     const markAtmosTracks = numbers => {
       confirmDialog.querySelector("[data-atmos-coverage]")?.remove();
@@ -1711,27 +1714,18 @@ async function openStoreAlbumModal(item, origin, loadedPreview = null, snapshot 
         method: "POST", signal: controller.signal,
       }).then(result => {
         if (!isCurrent() || result.id !== item.id) return;
-        const message = {
-          suspended: " · Verifica Atmos sospesa",
-          timeout: " · Verifica Atmos scaduta",
-          unknown: " · Atmos da verificare",
-        }[result.atmos_status];
-        if (message) status.textContent = message;
-        else status.remove();
+        status.remove();
         const hinted = result.hinted_tracks || [];
         for (const track of confirmSheetItem.tracks) {
           if (hinted.includes(track.number)) track.atmos_hint = true;
         }
         markAtmosTracks(confirmSheetItem.tracks.filter(track => track.atmos_hint).map(track => track.number));
-        confirmSheetItem.atmos_pending = false;
-        confirmSheetItem.dolby_atmos = confirmDolbyAtmos = Boolean(result.dolby_atmos);
-        confirmDialog.dataset.dolbyAtmos = String(confirmDolbyAtmos);
-        confirmDialog.querySelector("#confirmAtmosBadge").hidden = !confirmDolbyAtmos;
-        confirmDialog.querySelector('[data-choose-format="atmos"]').setAttribute("aria-hidden", String(!confirmDolbyAtmos));
-        renderMenuSuspensions();
-        if (confirmDolbyAtmos) void refreshMenuSuspension("atmos");
+        confirmSheetItem.atmos_status = result.atmos_status;
+        confirmSheetItem.atmos_pending = !["available", "unavailable"].includes(result.atmos_status);
+        confirmSheetItem.dolby_atmos = Boolean(result.dolby_atmos);
+        confirmDialog.querySelector("#confirmAtmosBadge").textContent = atmosProbeLabel(result.atmos_status);
       }).catch(() => {
-        if (isCurrent()) status.textContent = " · Atmos da verificare";
+        if (isCurrent()) status.remove();
       });
     }
     if (snapshot?.panelScroll) confirmDialog.querySelector(".sheet-scroll").scrollTop = snapshot.panelScroll;
@@ -2072,11 +2066,7 @@ function openConfirmModal() {
   if (!confirmDialog.open) {
     document.activeElement?.blur?.();
     const atmosphereAvailable = confirmDialog.dataset.dolbyAtmos === "true";
-    confirmDialog.dataset.dolbyAtmos = "false";
     confirmDialog.showModal();
-    // Establish the full-width starting point even with already-resolved metadata.
-    confirmDialog.querySelector(".sheet-cta-row").getBoundingClientRect();
-    confirmDialog.dataset.dolbyAtmos = String(atmosphereAvailable);
     menuSuspensions.clear();
     renderMenuSuspensions();
     refreshMenuSuspension("flac");
@@ -2118,7 +2108,7 @@ function openConfirmation(row) {
   confirmCandidate = row.dataset.candidate;
   const preview = JSON.parse(panel.dataset.preview);
   recordMusicPanel({ ...searchResultMap.get(confirmCandidate), ...preview });
-  confirmSheetItem = preview;
+  confirmSheetItem = { ...searchResultMap.get(confirmCandidate), ...preview };
   confirmTrackNumbers = [...panel.querySelectorAll(".track-choice:checked")].map((choice) => Number(choice.value));
   if (!confirmTrackNumbers.length) {
     showToast("Seleziona almeno una traccia.");
@@ -2136,7 +2126,7 @@ function openConfirmation(row) {
     selectedNumbers: confirmTrackNumbers,
     navigation: preview.navigation,
     allAlreadyOwned: Boolean(preview.already_downloaded),
-    dolbyAtmos: preview.dolby_atmos,
+    atmosStatus: preview.atmos_status || (preview.dolby_atmos ? "available" : "unknown"),
   });
   openConfirmModal();
   syncPlayButtonsUI();
@@ -2213,7 +2203,7 @@ function renderMenuSuspensions() {
   for (const button of confirmDialog.querySelectorAll("[data-choose-format]")) {
     const format = button.dataset.chooseFormat;
     button.disabled = downloadSubmitting || !confirmTrackNumbers.length || blocked(format)
-      || (format === "atmos" && !confirmDolbyAtmos);
+      || (format === "atmos" && currentSettings.service !== "proxi-mornye");
   }
   const yes = confirmDialog.querySelector("#formatConfirmYes");
   if (yes) yes.disabled = downloadSubmitting || blocked(confirmPendingFormat || "flac");
@@ -2320,10 +2310,21 @@ for (const event of ["pageshow", "focus", "online"]) {
   window.addEventListener(event, resyncSuspensions);
 }
 
+function atmosConfirmationText(item, selectedCount) {
+  const status = item?.atmos_status || (item?.dolby_atmos ? "available" : "unknown");
+  const hint = {
+    available: "Atmos rilevato. La disponibilità verrà confermata durante il download.",
+    unavailable: "Atmos probabilmente assente. Il tentativo potrebbe non trovare tracce compatibili.",
+  }[status] || "Atmos non verificato. Il download potrebbe fallire.";
+  const partial = item?.kind === "album" || item?.tracks?.length > 1 || selectedCount > 1
+    ? " Potrebbero essere scaricate soltanto alcune tracce dell’album." : "";
+  return `${hint} Saranno salvati solo file con JOC verificato.${partial}`;
+}
+
 function openFormatPickerOverlay(format) {
   confirmPendingFormat = format;
   confirmDialog.querySelector("#formatConfirmText").textContent = format === "atmos"
-    ? "Scaricare in Dolby Atmos? Priorità Amazon E-AC-3, poi Apple Music e TIDAL. Saranno salvati solo file con JOC verificato."
+    ? atmosConfirmationText(confirmSheetItem, confirmTrackNumbers.length)
     : "Sei sicuro di voler scaricare in FLAC?";
   confirmDialog.querySelector("#formatSheetOverlay").hidden = false;
   confirmDialog.querySelector(".sheet-scroll").inert = true;
@@ -2803,7 +2804,7 @@ function renderDownloadTracks(row, job) {
     const [title, status, bar] = list.children[index].children;
     title.textContent = track.label || track.title;
     const transferring = track.phase === "downloading" && job.status === "downloading";
-    status.textContent = [track.status, downloadProvider(track.provider),
+    status.textContent = [track.status, track.audio_quality, downloadProvider(track.provider),
       track.attempt > 1 ? `Tentativo ${track.attempt}` : "",
       transferring && Number.isFinite(track.progress) ? `${track.progress}%` : "",
       transferring && speedLabel(track.bytes_per_second), transferring && etaLabel(track.eta_seconds)
@@ -2885,7 +2886,7 @@ function renderJob(job, artwork) {
     })[phase] || track.status;
     const tick = phase === "complete"
       ? `<span data-complete="${index}" class="job-track-tick${previousTicks.has(String(index)) ? "" : " just-completed"}" aria-hidden="true">✓</span> ` : "";
-    return `<div class="job-track"><div class="job-track-heading"><span>${escapeHtml(track.label)}</span><span class="job-track-status${phase === "error" ? (terminal ? " is-error" : " is-warning") : ""}">${tick}${escapeHtml(label)}</span></div></div>`;
+    return `<div class="job-track"><div class="job-track-heading"><span>${escapeHtml(track.label)}</span><span class="job-track-status${phase === "error" ? (terminal ? " is-error" : " is-warning") : ""}">${tick}${escapeHtml([label, phase === "complete" && track.audio_quality].filter(Boolean).join(" · "))}</span></div></div>`;
   }).join("");
   const verification = jobVerificationMessage(job);
   const logs = escapeHtml(jobLogText(job));
@@ -3145,7 +3146,7 @@ function bindEvents() {
     if (formatButton) {
       if (formatButton.disabled) return;
       const format = formatButton.dataset.chooseFormat;
-      if (currentSettings.service === "proxi-mornye" && confirmDolbyAtmos) {
+      if (currentSettings.service === "proxi-mornye") {
         openFormatPickerOverlay(format);
       } else {
         startDownload("flac");
