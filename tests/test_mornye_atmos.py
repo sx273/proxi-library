@@ -142,10 +142,8 @@ def _stub_postprocess_and_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -
         return ""
     monkeypatch.setattr(ms, "_resolve_apple_music_url", resolve)
 
-    async def _noop_relay(*_args, **_kwargs) -> None:
-        return None
-
-    monkeypatch.setattr(ms, "_relay_mornye_progress", _noop_relay)
+    from contextlib import nullcontext
+    monkeypatch.setattr(ms, "_relay_mornye_progress", lambda *_: nullcontext())
 
 
 def test_atmos_amazon_eac3_success(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -305,7 +303,7 @@ def test_flac_download_success(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) 
     assert len(saved) == 1
     assert calls[0]["services"] == ["ext:qobuz-web", "apple", "ext:deezer", "ext:tidal-web"]
     assert calls[0]["quality"] == "HI_RES_LOSSLESS"
-    assert calls[0]["allow_fallback"] is False
+    assert calls[0]["allow_fallback"] is True
     assert calls[0]["transcode_to"] is None
 
 

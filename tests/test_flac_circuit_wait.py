@@ -88,7 +88,6 @@ def test_flac_fallback_waits_for_upstream_report_and_keeps_provider_order(monkey
 
         monkeypatch.setattr(ms, "_open_mornye", open_client)
         monkeypatch.setattr(ms, "_ensure_valid_registry_settings", lambda: None)
-        monkeypatch.setattr(ms, "_relay_mornye_progress", AsyncMock())
         monkeypatch.setattr(ms, "mornye_circuit_remaining", lambda _: 300)
         monkeypatch.setattr(ms, "suspended_sources", lambda *_: {"sources": []})
         monkeypatch.setattr(ms, "_await_flac_finalization", AsyncMock(side_effect=lambda paths, *_: {1: paths[0]}))

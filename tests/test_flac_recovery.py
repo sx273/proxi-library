@@ -94,8 +94,6 @@ def test_flac_tiers_preserve_priority_and_skip_suspended(monkeypatch, tmp_path):
 
     async def download(**kwargs):
         calls.append((kwargs["quality"], kwargs["services"], kwargs["allow_fallback"], kwargs["transcode_to"]))
-        if kwargs["quality"] == "HI_RES_LOSSLESS":
-            return SimpleNamespace(failed=[SimpleNamespace(provider="apple", reason="quality_unavailable")]), []
         path = kwargs["tmp_path"] / "lossless.flac"
         path.write_bytes(b"fixture")
         return SimpleNamespace(failed=[]), [path]
@@ -107,7 +105,7 @@ def test_flac_tiers_preserve_priority_and_skip_suspended(monkeypatch, tmp_path):
     saved = asyncio.run(ms.download_mornye(candidate, [1], tmp_path, "flac", MagicMock(),
                                           flac_providers=["deezer", "apple", "deezer"]))
     expected = ["ext:deezer", "ext:apple-music", "ext:tidal-web"]
-    assert calls == [(tier, expected, False, None) for tier in ("HI_RES_LOSSLESS", "LOSSLESS")]
+    assert calls == [("HI_RES_LOSSLESS", expected, True, None)]
     assert len(saved) == 1
 
 

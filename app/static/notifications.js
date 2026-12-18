@@ -7,6 +7,7 @@ function notificationElements() {
   return {
     message: document.querySelector("#pushStatus"),
     enable: document.querySelector("#pushEnable"),
+    test: document.querySelector("#pushTest"),
     disable: document.querySelector("#pushDisable"),
     downloads: document.querySelector("#pushDownloads"),
     artists: document.querySelector("#pushArtists"),
@@ -36,20 +37,28 @@ async function prepareNotifications() {
       await navigator.serviceWorker.register("/service-worker.js");
       notificationRegistration = await navigator.serviceWorker.ready;
       const subscription = currentPushSubscription = await notificationRegistration.pushManager.getSubscription();
-      if (subscription) {
+      const existing = subscription?.options?.applicationServerKey;
+      const expected = pushKey(notificationConfig.public_key);
+      const changed = existing && (existing.byteLength !== expected.length ||
+        new Uint8Array(existing).some((value, i) => value !== expected[i]));
+      ui.test.hidden = true;
+      if (subscription && !changed) {
         const { preferences } = await request("/api/notifications/preferences", {
           method: "POST", body: JSON.stringify({ endpoint: subscription.endpoint }),
         });
         if (preferences) {
+          ui.test.hidden = false;
           ui.downloads.checked = preferences.downloads;
           ui.artists.checked = preferences.artists;
         }
       }
-      ui.enable.disabled = Notification.permission === "denied";
+      ui.enable.disabled = Boolean(changed) || Notification.permission === "denied";
       ui.disable.hidden = !subscription;
       ui.enable.textContent = subscription ? "Salva notifiche" : "Attiva notifiche";
-      ui.message.textContent = Notification.permission === "denied"
+      ui.message.textContent = changed ? "Chiave del server cambiata. Disattiva e riattiva le notifiche."
+        : Notification.permission === "denied"
         ? "Consenti le notifiche nelle impostazioni del dispositivo."
+        : subscription && ui.test.hidden ? "Salva di nuovo le notifiche per registrare il dispositivo."
         : subscription ? "Sottoscrizione presente su questo dispositivo." : "";
     } catch {
       ui.message.textContent = "Configurazione delle notifiche non disponibile.";
@@ -78,11 +87,24 @@ function bindNotifications() {
       });
       ui.message.textContent = "Preferenze salvate.";
       ui.enable.textContent = "Salva notifiche";
-      ui.disable.hidden = false;
+      ui.disable.hidden = ui.test.hidden = false;
     } catch {
       ui.message.textContent = "Impossibile attivare le notifiche.";
     } finally {
       ui.enable.disabled = Notification.permission === "denied";
+    }
+  });
+  ui.test.addEventListener("click", async () => {
+    ui.test.disabled = true;
+    try {
+      await request("/api/notifications/test", {
+        method: "POST", body: JSON.stringify({ endpoint: currentPushSubscription.endpoint }),
+      });
+      ui.message.textContent = "Prova in coda per questo dispositivo. Attendi la notifica.";
+    } catch (error) {
+      ui.message.textContent = error.message || "Impossibile inviare la prova.";
+    } finally {
+      ui.test.disabled = false;
     }
   });
   ui.disable.addEventListener("click", async () => {
@@ -96,7 +118,8 @@ function bindNotifications() {
         await subscription.unsubscribe();
       }
       currentPushSubscription = undefined;
-      ui.disable.hidden = true;
+      ui.disable.hidden = ui.test.hidden = true;
+      ui.enable.disabled = Notification.permission === "denied";
       ui.enable.textContent = "Attiva notifiche";
       ui.message.textContent = "Notifiche disattivate.";
     } catch {

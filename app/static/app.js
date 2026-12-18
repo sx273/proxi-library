@@ -2070,6 +2070,7 @@ function openConfirmModal() {
   confirmDialog.classList.remove("is-leaving");
   lockBodyScroll();
   if (!confirmDialog.open) {
+    document.activeElement?.blur?.();
     const atmosphereAvailable = confirmDialog.dataset.dolbyAtmos === "true";
     confirmDialog.dataset.dolbyAtmos = "false";
     confirmDialog.showModal();
@@ -2327,7 +2328,7 @@ function openFormatPickerOverlay(format) {
   confirmDialog.querySelector("#formatSheetOverlay").hidden = false;
   confirmDialog.querySelector(".sheet-scroll").inert = true;
   renderMenuSuspensions();
-  confirmDialog.querySelector("#formatConfirmNo").focus();
+  confirmDialog.querySelector("#formatConfirmNo").focus({ preventScroll: true });
 }
 
 function closeFormatPickerOverlay() {
@@ -2607,19 +2608,24 @@ function currentJobTrack(job, previous) {
   const transferred = ids.filter(id => ["transferred", "complete"].includes(c[id]?.phase)
     || (c[id]?.phase !== "queued" && c[id]?.transferred));
   const downloading = ids.filter(id => c[id]?.phase === "downloading");
-  const validating = ids.find(id => c[id]?.phase === "finalizing");
+  const validating = ids.find(id => ["finalizing", "converting", "publishing"].includes(c[id]?.phase));
+  const pending = ids.find(id => c[id]?.phase === "waiting" || (c[id]?.phase === "queued" && c[id]?.attempt));
   const key = downloading.includes(previous) ? previous : downloading[0]
-    || (job.format === "atmos" ? validating : undefined)
+    || validating || pending
     || (previous && c[previous] && c[previous].phase !== "queued" ? previous : transferred.at(-1));
   const track = c[key];
   const phase = {
     queued: "In coda", paused: "Sospeso", cancelling: "Annullamento…",
   }[job.status] || (job.publishing ? "Pubblicazione dei file"
-    : track?.phase === "downloading" ? "Download in corso" : validating ? "Finalizzazione e verifica"
+    : track?.phase === "downloading" ? "Download in corso"
+    : ["publishing", "converting", "waiting", "queued"].includes(track?.phase) ? track.status
+    : validating ? "Finalizzazione e verifica"
     : track?.phase === "transferred" ? "Trasferita" : "In attesa");
   const transferring = job.status === "downloading" && !job.publishing && track?.phase === "downloading";
   return {
     key: key || "",
+    attempt: track?.attempt || 0,
+    eta: transferring ? etaLabel(track.eta_seconds) : "",
     title: track?.title || track?.label?.replace(/^\d+\.\s+/, "") || (job.kind !== "album" ? job.title : phase),
     total: ids.length,
     album: job.kind === "album" || ids.length > 1,
@@ -2634,7 +2640,9 @@ function currentJobTrack(job, previous) {
 
 function renderActiveTrack(row, frame) {
   const layer = row.querySelector(".job-playing-track");
-  const changed = Boolean(layer.dataset.track) && layer.dataset.track !== frame.key;
+  const changed = Boolean(layer.dataset.track) && (layer.dataset.track !== frame.key ||
+    layer.dataset.attempt !== String(frame.attempt));
+  layer.dataset.attempt = frame.attempt;
   if (changed && typeof layer.getAnimations === "function" && typeof layer.animate === "function") {
     layer.getAnimations().forEach(animation => animation.cancel());
     row.querySelector(".job-outgoing-track")?.remove();
@@ -2665,7 +2673,7 @@ function renderActiveTrack(row, frame) {
   meter.querySelector("span").style.transform = frame.transferring && frame.percent === null
     ? "" : `scaleX(${(frame.percent ?? 0) / 100})`;
   const detail = layer.querySelector(".job-playing-detail");
-  detail.textContent = [frame.provider, frame.speed, frame.percent === null ? "" : `${frame.percent}%`].filter(Boolean).join(" · ");
+  detail.textContent = [frame.provider, frame.speed, frame.eta, frame.percent === null ? "" : `${frame.percent}%`].filter(Boolean).join(" · ");
   row.querySelector(".job-playing-counter").textContent = frame.album
     ? `${frame.transferred}/${frame.total}` : "";
 }
@@ -2693,6 +2701,7 @@ function renderActiveJob(row, job) {
         </div>
         ${album ? '<span class="job-playing-counter" aria-label="Trasferimenti completati"></span>' : '<span class="job-playing-counter" hidden></span>'}
       </div>
+      <label class="album-progress" hidden><span></span><progress max="100"></progress></label>
       <p class="job-warning" hidden>Download sospeso. <span data-job-pause></span></p>
       <p class="job-warning" data-circuit-warning hidden>Provider temporaneamente indisponibile. Mornye è in attesa. <span data-job-circuit></span></p>
       <p class="job-verification" hidden></p>
@@ -2706,6 +2715,20 @@ function renderActiveJob(row, job) {
       <details class="job-details download-logs" hidden><summary>Dettagli</summary><pre class="job-log"></pre></details>`;
   }
   renderActiveTrack(row, currentJobTrack(job, row.querySelector(".job-playing-track").dataset.track));
+  const albumProgress = row.querySelector(".album-progress");
+  albumProgress.hidden = !album;
+  if (album) {
+    const tracks = Object.values(job.tracks);
+    const received = tracks.filter(t => t.transferred || ["transferred", "validated", "publishing", "complete", "owned"].includes(t.phase)).length;
+    const validated = tracks.filter(t => ["validated", "publishing", "complete", "owned"].includes(t.phase)).length;
+    const percent = received && received < tracks.length ? Math.floor(100 * received / tracks.length) : null;
+    const label = received === tracks.length && received
+      ? (validated === received ? "Pubblicazione" : `Verifica · ${validated}/${received} pronte`)
+      : `Trasferite o già presenti · ${received}/${tracks.length}`;
+    albumProgress.firstElementChild.textContent = percent === null ? label : `${label} · ${percent}%`;
+    if (percent === null) albumProgress.lastElementChild.removeAttribute("value");
+    else albumProgress.lastElementChild.value = percent;
+  }
   const paused = pausedJobs.get(job.id);
   const warning = row.querySelector(".job-warning");
   const circuit = activeCircuitWaits.get(job.id);
@@ -2754,6 +2777,11 @@ function jobLogText(job) {
 const isActiveDownload = status => !["queued", "complete", "partial", "error", "cancelled"].includes(status);
 const downloadProvider = provider => provider ? (providerNames[provider] || providerNames[`ext:${provider}`] || provider) : "";
 
+function etaLabel(seconds) {
+  return Number.isFinite(seconds) && seconds > 0
+    ? `≈ ${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}` : "";
+}
+
 function speedLabel(bytes) {
   if (!Number.isFinite(bytes) || bytes <= 0) return "";
   return bytes >= 1024 ** 2 ? `${(bytes / 1024 ** 2).toFixed(1)} MiB/s` : `${Math.round(bytes / 1024)} KiB/s`;
@@ -2774,12 +2802,16 @@ function renderDownloadTracks(row, job) {
   tracks.forEach((track, index) => {
     const [title, status, bar] = list.children[index].children;
     title.textContent = track.label || track.title;
+    const transferring = track.phase === "downloading" && job.status === "downloading";
     status.textContent = [track.status, downloadProvider(track.provider),
-      track.phase === "downloading" ? speedLabel(track.bytes_per_second) : ""].filter(Boolean).join(" · ");
+      track.attempt > 1 ? `Tentativo ${track.attempt}` : "",
+      transferring && Number.isFinite(track.progress) ? `${track.progress}%` : "",
+      transferring && speedLabel(track.bytes_per_second), transferring && etaLabel(track.eta_seconds)
+    ].filter(Boolean).join(" · ");
     bar.setAttribute("aria-label", track.title || track.label || "Traccia");
-    bar.hidden = !["downloading", "transferred"].includes(track.phase) && !Number.isFinite(track.progress);
-    if (track.phase === "transferred") bar.value = 100;
-    else if (Number.isFinite(track.progress)) bar.value = track.progress;
+    bar.hidden = !transferring && !["finalizing", "converting", "publishing", "complete"].includes(track.phase);
+    if (track.phase === "complete") bar.value = 100;
+    else if (transferring && Number.isFinite(track.progress)) bar.value = track.progress;
     else bar.removeAttribute("value");
   });
 }
@@ -2845,7 +2877,6 @@ function renderJob(job, artwork) {
   const previousTicks = new Set([...row.querySelectorAll("[data-complete]")].map(el => el.dataset.complete));
   row.dataset.state = job.status === "complete" && missing ? "partial" : job.status;
   const tracks = allTracks.map((track, index) => {
-    const percent = Number.isFinite(track.progress) ? Math.max(0, Math.min(100, track.progress)) : null;
     const unpublished = ["error", "partial"].includes(job.status) && !["complete", "owned"].includes(track.phase);
     const phase = unpublished ? "error" : track.phase;
     const label = ({
@@ -2854,12 +2885,7 @@ function renderJob(job, artwork) {
     })[phase] || track.status;
     const tick = phase === "complete"
       ? `<span data-complete="${index}" class="job-track-tick${previousTicks.has(String(index)) ? "" : " just-completed"}" aria-hidden="true">✓</span> ` : "";
-    const progress = phase === "transferred" || phase === "downloading"
-      ? `<div class="job-progress">${percent === null
-        ? '<div class="download-meter indeterminate"><span></span></div>'
-        : `<div class="download-meter"><span style="transform:scaleX(${percent/100})"></span></div><span class="download-percent">${percent}%</span>`}</div>`
-      : "";
-    return `<div class="job-track"><div class="job-track-heading"><span>${escapeHtml(track.label)}</span><span class="job-track-status${phase === "error" ? (terminal ? " is-error" : " is-warning") : ""}">${tick}${escapeHtml(label)}</span></div>${progress}</div>`;
+    return `<div class="job-track"><div class="job-track-heading"><span>${escapeHtml(track.label)}</span><span class="job-track-status${phase === "error" ? (terminal ? " is-error" : " is-warning") : ""}">${tick}${escapeHtml(label)}</span></div></div>`;
   }).join("");
   const verification = jobVerificationMessage(job);
   const logs = escapeHtml(jobLogText(job));
@@ -2869,9 +2895,9 @@ function renderJob(job, artwork) {
       <div class="job-identity"><div><strong>${escapeHtml(job.title)}</strong>
         <p>${escapeHtml(job.artist)}${job.format === "atmos" ? " · Dolby Atmos" : job.format === "flac" ? " · FLAC" : ""}</p>
       </div></div>
-      <span class="job-status">${escapeHtml(status + albumProgress)}</span>
+      <span class="job-status">${escapeHtml(status + albumProgress)}${job.status === "complete" && !missing ? " · 100%" : ""}</span>
     </div>
-    ${allTracks.length > 1 ? `<div class="download-meter album-meter"><span style="transform:scaleX(${completed / allTracks.length})"></span></div>` : ""}
+    ${allTracks.length > 1 ? `<div class="download-meter album-meter"><span style="transform:scaleX(${(completed + (job.summary?.owned || 0)) / allTracks.length})"></span></div>` : ""}
     ${paused
       ? `<p class="job-warning">Verifica temporaneamente sospesa. <span data-job-pause>${escapeHtml(paused.can_retry ? "Puoi riprovare il download." : pauseText(paused))}</span></p>`
       : job.status === "partial" && job.suspended_providers?.length
@@ -3561,6 +3587,7 @@ function navigate(next, reset = false) {
     if (reset) window.scrollTo(0, 0);
     return;
   }
+  if (document.activeElement?.matches("input,textarea")) document.activeElement.blur();
   recordMusicScreen(next);
   offsets.set(screen, window.scrollY);
   if (screen === "artist-page") stopArtistRequests();

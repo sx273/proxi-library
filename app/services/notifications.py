@@ -4,6 +4,7 @@ import asyncio
 import base64
 import hashlib
 import json
+import logging
 import os
 import re
 import sqlite3
@@ -18,6 +19,7 @@ import httpx
 
 from app.services.provider_limits import retry_seconds
 
+logger = logging.getLogger("proxi-library.push")
 CATEGORIES = {"downloads", "artists"}
 PUSH_HOSTS = {"fcm.googleapis.com", "updates.push.services.mozilla.com",
               "web.push.apple.com"}
@@ -85,8 +87,9 @@ def enqueue(db, event_id, category, title, body, link):
     payload = json.dumps({"id": event_id, "title": title[:128], "body": body[:300], "url": link}, ensure_ascii=False)
     cursor = db.execute("INSERT OR IGNORE INTO notification_events VALUES (?,?,?,?)", (event_id, category, payload, now))
     if cursor.rowcount:
-        db.execute(f"""INSERT INTO notification_delivery(event_id, subscription_id, next_attempt)
+        deliveries = db.execute(f"""INSERT INTO notification_delivery(event_id, subscription_id, next_attempt)
                        SELECT ?, id, ? FROM push_subscriptions WHERE {category}=1""", (event_id, now))
+        logger.info("push queued category=%s devices=%d", category, deliveries.rowcount)
 
 
 def download_finished(db, job):
@@ -95,7 +98,10 @@ def download_finished(db, job):
     if title:
         published = sum(track["phase"] == "complete" for track in job["tracks"].values())
         body = f"{job.get('title', '')} · {published}/{len(job['tracks'])} tracce pubblicate"
-        enqueue(db, "download:" + job["id"], "downloads", title, body, f"/#downloads?job={job['id']}")
+        event_id = "download:" + job["id"]
+        if job["status"] != "complete":
+            event_id += ":" + job["status"]
+        enqueue(db, event_id, "downloads", title, body, f"/#downloads?job={job['id']}")
 
 
 class Notifications:
@@ -132,25 +138,47 @@ class Notifications:
         db.execute("DELETE FROM push_subscriptions WHERE id=?", (key,))
         db.execute("DELETE FROM notification_delivery WHERE subscription_id=?", (key,))
 
+    def queue_test(self, endpoint):
+        key = subscription_id(endpoint)
+        now = time.time()
+        with closing(self.connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            if not db.execute("SELECT 1 FROM push_subscriptions WHERE id=?", (key,)).fetchone():
+                raise LookupError
+            if db.execute("""SELECT 1 FROM notification_delivery d JOIN notification_events e
+                             ON e.id=d.event_id WHERE d.subscription_id=? AND e.category='test'
+                             AND e.created>?""", (key, now - 30)).fetchone():
+                return False
+            event_id = "test:" + os.urandom(16).hex()
+            payload = json.dumps({"id": event_id, "title": "Proxi Library",
+                                  "body": "Notifica di prova ricevuta.", "url": "/"})
+            db.execute("INSERT INTO notification_events VALUES (?,?,?,?)", (event_id, "test", payload, now))
+            db.execute("INSERT INTO notification_delivery VALUES (?,?,?,0,0)", (event_id, key, now))
+            logger.info("push queued category=test devices=1")
+            return True
+
     async def dispatch(self, transport):
         now = time.time()
         with closing(self.connect()) as db, db:
             db.execute("""DELETE FROM notification_delivery WHERE event_id IN
                           (SELECT id FROM notification_events WHERE created < ?)""", (now - TTL,))
-            rows = db.execute("""SELECT d.event_id, d.subscription_id, d.attempts, e.payload, s.subscription
+            rows = db.execute("""SELECT d.event_id, d.subscription_id, d.attempts, e.payload, s.subscription, e.category
                                  FROM notification_delivery d JOIN notification_events e ON e.id=d.event_id
                                  JOIN push_subscriptions s ON s.id=d.subscription_id
                                  WHERE d.done=0 AND d.next_attempt<=? ORDER BY d.next_attempt LIMIT 24""",
                               (now,)).fetchall()
-        for event_id, key, attempts, payload, subscription in rows:
+        for event_id, key, attempts, payload, subscription, category in rows:
             with closing(self.connect()) as db:
                 if not db.execute("SELECT 1 FROM notification_delivery WHERE event_id=? AND subscription_id=? AND done=0",
                                   (event_id, key)).fetchone():
                     continue
             try:
                 status, retry_after = await transport(json.loads(subscription), payload, b64(hashlib.sha256(event_id.encode()).digest()[:24]))
-            except (httpx.HTTPError, ValueError):
+            except Exception as exc:
+                # WebPusher/VAPID errors can include the endpoint. Never log exception text.
+                logger.warning("push failure category=%s type=%s", category, type(exc).__name__)
                 status, retry_after = 503, None
+            logger.info("push response category=%s attempt=%d status=%d", category, attempts + 1, status)
             with closing(self.connect()) as db, db:
                 if status in {404, 410}:
                     self._remove(db, key)
@@ -184,7 +212,7 @@ class VapidTransport:
         origin = endpoint_origin(endpoint)
         data = WebPusher(subscription).encode(payload, content_encoding="aes128gcm")["body"]
         headers = self.vapid.sign({"aud": origin, "sub": self.subject})
-        headers.update({"Content-Encoding": "aes128gcm", "TTL": str(TTL), "Topic": topic})
+        headers.update({"Content-Type": "application/octet-stream", "Content-Encoding": "aes128gcm", "TTL": str(TTL), "Topic": topic})
         request = httpx.Request("POST", endpoint, content=data, headers=headers,
                                 extensions={"timeout": httpx.Timeout(10).as_dict()})
         # Use the transport directly to avoid logging secret endpoints and following redirects.
@@ -198,7 +226,10 @@ class VapidTransport:
 
 async def worker(store, transport):
     while True:
-        await store.dispatch(transport)
+        try:
+            await store.dispatch(transport)
+        except Exception as exc:
+            logger.error("push worker failure type=%s", type(exc).__name__)
         await asyncio.sleep(10)
 
 

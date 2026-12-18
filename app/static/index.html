@@ -18,9 +18,9 @@
       rel="stylesheet"
     />
     <link rel="preload" href="/static/note_home.png" as="image" media="(prefers-reduced-motion: no-preference)">
-    <link rel="stylesheet" href="/static/styles.css?v=30" />
+    <link rel="stylesheet" href="/static/styles.css?v=31" />
     <link rel="stylesheet" href="/static/artist.css?v=3" />
-    <link rel="stylesheet" href="/static/downloads.css?v=1" />
+    <link rel="stylesheet" href="/static/downloads.css?v=2" />
   </head>
   <body data-screen="home">
     <div id="splashOverlay" class="splash-overlay" aria-hidden="true" inert>
@@ -341,6 +341,7 @@
           <label><input id="pushArtists" type="checkbox" checked /> Uscite degli artisti seguiti</label>
           <div class="job-actions">
             <button type="button" class="text-button" id="pushEnable" disabled>Attiva notifiche</button>
+            <button type="button" class="text-button" id="pushTest" hidden>Invia notifica di prova</button>
             <button type="button" class="text-button" id="pushDisable" hidden>Disattiva</button>
           </div>
           <p class="field-hint" id="pushStatus" role="status"></p>
@@ -423,9 +424,9 @@
     </dialog>
 
     <div class="toast" id="toast" role="status" aria-live="polite"></div>
-    <script src="/static/artist.js?v=4" defer></script>
+    <script src="/static/artist.js?v=5" defer></script>
     <script src="/static/follow.js?v=1" defer></script>
-    <script src="/static/notifications.js?v=2" defer></script>
-    <script src="/static/app.js?v=45" defer></script>
+    <script src="/static/notifications.js?v=3" defer></script>
+    <script src="/static/app.js?v=46" defer></script>
   </body>
 </html>

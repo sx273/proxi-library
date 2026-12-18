@@ -7,7 +7,7 @@ Stati ammessi: da verificare, confermato, parziale, corretto, falso positivo, su
 | ID | Gravità originale | Componente | Stato | Note |
 |---:|---|---|---|---|
 | 1 | Critici | Backend/Deployment | corretto | F6 · Cancellazione persistente e test della soglia di pubblicazione. |
-| 2 | Critici | Servizi | parziale | F4 · verifica titolo, artista, edizione nelle ricerche supplementari |
+| 2 | Critici | Servizi | parziale | F4 · Ripristinata ricerca Atmos anche con crediti incompleti e verifica tramite ID. Happier Than Ever e Getting Older in fixture, da confermare sui cataloghi reali. |
 | 3 | Critici | Servizi | parziale | F4 · marker negativi e booleani testati |
 | 4 | Critici | Servizi | da verificare |  |
 | 5 | Critici | Servizi | da verificare |  |
@@ -542,7 +542,7 @@ Stati ammessi: da verificare, confermato, parziale, corretto, falso positivo, su
 | 534 | Bassi | Frontend | da verificare |  |
 | 535 | Bassi | Frontend | da verificare |  |
 | 536 | Bassi | Frontend | parziale | F9 · Album attivi con superficie Liquid Glass e layout adattivo. |
-| 537 | Bassi | Frontend | parziale | F9 · Tracce espandibili con stato, progresso e velocità quando disponibili. |
+| 537 | Bassi | Frontend | parziale | F9 · Callback condiviso Mornye isolato per tentativo. Test paralleli, fallback, ETA, riepilogo album e riconnessione SSE superati offline. Verificare su trasferimenti reali. |
 | 538 | Bassi | Frontend | parziale | F9 · Provider e countdown mantenuti nei job sospesi. |
 | 539 | Bassi | Frontend | parziale | F9 · Riordino persistente e controlli da tastiera/touch. |
 | 540 | Bassi | Frontend | parziale | F9 · Dialog e navigazione con canvas comune. Richiesta prova iPhone fisico. |
@@ -550,4 +550,9 @@ Stati ammessi: da verificare, confermato, parziale, corretto, falso positivo, su
 | 542 | Bassi | Test | da verificare |  |
 | 543 | Bassi | Test | da verificare |  |
 | 544 | Bassi | Test | da verificare |  |
-| 545 | Bassi | Test | parziale | F9 · Geometria emulata e prova finale iPhone fisico da effettuare. |
+| 545 | Bassi | Test | parziale | F9 · Corretti focus e dimensioni standalone, rimosso offset body. Chromium mobile emulato, restano bande e Dynamic Island da verificare su iPhone fisico. |
+
+## Regressioni successive al rapporto
+
+- Web Push · parziale. Il 204 conferma solo la registrazione. Eccezioni durante l’invio potevano arrestare il worker e la deduplicazione poteva sopprimere il completamento dopo un esito parziale. Aggiunti test offline, diagnostica e invio di prova al singolo dispositivo. Recapito Apple da verificare.
+- Dashboard ZimaOS · corretto secondo la prova in produzione dell’utente con il Compose remoto 2a91c1e. File mantenuto invariato.

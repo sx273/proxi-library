@@ -220,3 +220,60 @@ def test_resolved_original_album_does_not_label_jam(client):
     assert not preview["dolby_atmos"]
     assert preview["pending_probe"]["title"] == "LOCURA (Jam)"
     assert not any(track["atmos_hint"] for track in preview["tracks"])
+
+
+@pytest.mark.parametrize("route", ["album", "direct", "candidate"])
+def test_happier_than_ever_deferred_discovery(client, monkeypatch, route):
+    """Exercise the legacy album search, sample and candidate-ID paths offline."""
+    title = "Happier Than Ever"
+    track = "Getting Older"
+    artist = "Billie Eilish"
+    item = {"title": title, "artist": artist, "url": "https://listen.tidal.com/album/456"}
+    candidate = {"item": item, "service": "proxi-mornye", "kind": "album"}
+    monkeypatch.setattr(main, "_candidates", {"fixture": candidate})
+    monkeypatch.setattr(main, "_metadata_cache", {})
+    monkeypatch.setattr(main, "_prune_candidates", lambda: None)
+    monkeypatch.setattr(main, "_track_ownership", lambda tracks: [
+        {**row, "ownership": {"status": "missing", "formats": []}} for row in tracks])
+    client.get_playlist.return_value = ({"name": title}, [
+        {"title": track, "artist": artist, "url": "https://listen.tidal.com/track/123"}])
+    calls = []
+
+    class Provider:
+        def __init__(self, ext_id, **kwargs):
+            self.ext = ext_id
+
+        def _call(self, method, query, options):
+            calls.append((self.ext, method, query))
+            if options["filter"] in {"albums", "album"}:
+                if route == "album":
+                    return {"albums": [{"name": title, "audioModes": ["DOLBY_ATMOS"]}]}
+                return {}
+            return {"tracks": [{"id": "123", "title": track}]}
+
+        def check_availability(self, **kwargs):
+            calls.append((self.ext, "checkAvailability", kwargs["options"]))
+            assert kwargs["track_name"] == track
+            if route == "direct" or kwargs["options"] == {"id": "123"}:
+                return {"quality": {"has_atmos": True}}
+            return {"available": False}
+
+        def close(self):
+            pass
+
+    monkeypatch.setitem(sys.modules, "mornye.extensions.provider", SimpleNamespace(JSExtensionProvider=Provider))
+    monkeypatch.setattr(ms.provider_limits, "until", lambda _: 0)
+
+    async def run():
+        preview = await main._load_candidate_preview("fixture")
+        assert preview["atmos_pending"] and not calls
+        result = await main.candidate_atmos("fixture")
+        assert result["dolby_atmos"] and result["atmos_status"] == "available"
+        assert result["hinted_tracks"] == ([] if route == "album" else [1])
+        assert calls[0] == ("amazon", "customSearch", f"{artist} {title}")
+        if route == "candidate":
+            assert calls[-1] == ("amazon", "checkAvailability", {"id": "123"})
+        assert (await main._load_candidate_preview("fixture"))["dolby_atmos"]
+        client.get_playlist.assert_awaited_once()
+
+    asyncio.run(run())

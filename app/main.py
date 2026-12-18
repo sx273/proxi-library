@@ -20,6 +20,7 @@ import sys
 import tempfile
 from contextlib import closing, contextmanager
 import threading
+import math
 import time
 import uuid
 from pathlib import Path
@@ -218,6 +219,10 @@ async def _dispatch_downloads():
         for job_id, job in _jobs.items():
             job["publishing"] = _job_controls[job_id].committing and job["status"] == "downloading"
             job["circuit_wait_active"] = bool(job.get("_circuit_waits"))
+            for track in job["tracks"].values():
+                if time.time() - track.get("sample_time", 0) > 4:
+                    track.pop("bytes_per_second", None)
+                    track.pop("eta_seconds", None)
             queue.save(job)
         if not _queue_stopping:
             slots = download_limits.albums() - len(_job_tasks)
@@ -249,6 +254,7 @@ async def _start_download_queue():
                 _mark_cancelled(job)
             else:
                 job.update(status="queued", error=None)
+                JobReporter(job).begin_mornye_attempt()
             job["publishing"] = False
             for field in ("verification_status", "verification_backoff", "browser_viewer_reason"):
                 job.pop(field, None)
@@ -1304,14 +1310,13 @@ class JobReporter:
         self.job.pop("browser_error", None)
         self.job.pop("verification_backoff", None)
         self.job.pop("browser_viewer_reason", None)
-        if track_numbers is None:
-            for track in self.job["tracks"].values():
-                track.update(status="In attesa", phase="queued", progress=None, transferred=False)
-        else:
-            for number in track_numbers:
-                track = self.job["tracks"].get(str(number))
-                if track is not None:
-                    track.update(status="In attesa", phase="queued", progress=None)
+        for number in self.job["tracks"] if track_numbers is None else track_numbers:
+            key = str(number)
+            track = self.job["tracks"].get(key)
+            if track and track["phase"] not in {"complete", "owned", "validated"}:
+                self._reset_transfer(key)
+                track.pop("provider", None)
+                track.update(status="In attesa", phase="queued")
         if _mornye_browser_job is self.job and not _access_state["running"]:
             _access_state["cloudflare_required"] = False
 
@@ -1331,12 +1336,28 @@ class JobReporter:
         if key in self.job["tracks"] and isinstance(provider, str) and re.fullmatch(r"(?:ext:)?[a-zA-Z0-9_-]{1,32}", provider):
             self.job["tracks"][key]["provider"] = provider
 
+    def _reset_transfer(self, key):
+        self._transfer_samples.pop(key, None)
+        track = self.job["tracks"][key]
+        for field in ("bytes_per_second", "eta_seconds", "bytes_received", "bytes_total", "sample_time", "size_conflict"):
+            track.pop(field, None)
+        track["progress"] = None
+
+    def begin_transfer(self, key, provider):
+        track = self.job["tracks"][key]
+        self._reset_transfer(key)
+        attempt = track.get("attempt", 0) + 1
+        track.update(attempt=attempt, phase="queued", status="Verifica disponibilità" if attempt == 1 else "Nuovo tentativo")
+        self.provider(key, provider)
+        if attempt > 1:
+            self.log(f"Traccia {key} · tentativo {attempt} · {provider}")
+
     def start(self, key: str, label: str) -> None:
         """Record that a track has entered the download queue."""
         previous = self.job["tracks"].get(key, {})
         self._transfer_samples.pop(key, None)
         self.job["tracks"][key] = {
-            "label": label, "title": previous.get("title"), "status": "In attesa", "phase": "queued", "progress": None,
+            "label": label, "title": previous.get("title"), "attempt": previous.get("attempt", 0), "status": "In attesa", "phase": "queued", "progress": None,
         }
         if self.job.get("format") == "atmos" and previous.get("transferred"):
             self.job["tracks"][key]["transferred"] = True
@@ -1349,17 +1370,23 @@ class JobReporter:
                 "Download in corso...": "downloading",
                 "Trasferimento completato": "transferred",
                 "Finalizzazione e validazione": "finalizing",
+                "Conversione ALAC": "converting",
+                "Pubblicazione": "publishing",
+                "In attesa di fallback": "waiting",
                 "Validata": "validated",
                 "Validazione non riuscita": "validation_failed",
             }.get(message)
             # Broadcaster snapshots can repeat a transfer after it has moved on.
             previous_phase = track["phase"]
-            settled = {"finalizing", "validated", "validation_failed", "complete", "error", "cancelled"}
+            settled = {"waiting", "publishing", "converting", "finalizing", "validated", "validation_failed", "complete", "error", "cancelled"}
             if phase == "downloading" and (previous_phase == "transferred" or previous_phase in settled):
                 return
             if phase == "transferred" and previous_phase in settled:
                 track["transferred"] = True
                 return
+            if phase and phase != "downloading":
+                track.pop("eta_seconds", None)
+                track.pop("bytes_per_second", None)
             track["status"] = message
             if phase == "downloading" and previous_phase != phase:
                 track["progress"] = None
@@ -1377,31 +1404,40 @@ class JobReporter:
             self.job.pop("browser_viewer_reason", None)
 
     def progress(self, key: str, downloaded: float, total: float | None) -> None:
-        """Expose byte-level transfer progress when lucidadl provides it."""
-        if key in self.job["tracks"]:
-            track = self.job["tracks"][key]
-            if self.job.get("format") == "atmos" and track["phase"] not in {"queued", "downloading"}:
-                return
-            if downloaded >= 0:
-                now = time.monotonic()
-                previous = self._transfer_samples.get(key)
-                if previous is None or downloaded < previous[0]:
-                    self._transfer_samples[key] = (downloaded, now)
-                    track.pop("bytes_per_second", None)
-                elif now - previous[1] >= 0.4:
-                    track["bytes_per_second"] = int((downloaded - previous[0]) / (now - previous[1]))
-                    self._transfer_samples[key] = (downloaded, now)
-            percent = min(100, max(0, int(downloaded * 100 / total))) if total else None
-            previous = self.job["tracks"][key]["progress"]
-            if percent and (previous is None or percent > previous):
-                self._clear_recovered_verification()
-            track["progress"] = percent
-            if downloaded > 0 and track["phase"] == "queued":
-                track["phase"] = "downloading"
+        track = self.job["tracks"].get(key)
+        if not track or track["phase"] not in {"queued", "downloading"}:
+            return
+        if not math.isfinite(downloaded) or downloaded < track.get("bytes_received", 0):
+            return
+        if downloaded == track.get("bytes_received") and total == track.get("bytes_total"):
+            return
+        now = time.monotonic()
+        previous = self._transfer_samples.get(key)
+        if previous is None:
+            self._transfer_samples[key] = (downloaded, now)
+        elif now - previous[1] >= 0.4:
+            track["bytes_per_second"] = int((downloaded - previous[0]) / (now - previous[1]))
+            self._transfer_samples[key] = (downloaded, now)
+        if not total or not math.isfinite(total) or total < downloaded:
+            total = None
+        if total and track.get("bytes_total") and total != track["bytes_total"]:
+            track["size_conflict"] = True
+        if track.get("size_conflict"):
+            total = None
+        track.update(bytes_received=downloaded, bytes_total=total, sample_time=time.time())
+        track.pop("eta_seconds", None)
+        # Bytes can finish before the provider returns, or before validation.
+        track["progress"] = int(downloaded * 100 / total) if total and downloaded < total else None
+        if total and downloaded < total and track.get("bytes_per_second"):
+            track["eta_seconds"] = math.ceil((total - downloaded) / track["bytes_per_second"])
+        if downloaded > 0:
+            self._clear_recovered_verification()
+            track.update(phase="downloading", status="Download in corso...")
 
     def finish(self, key: str, ok: bool, line: str) -> None:
         """Mark a track complete or failed and retain lucidadl's message."""
         if key in self.job["tracks"]:
+            self._reset_transfer(key)
             self.job["tracks"][key]["status"] = "Completata" if ok else "Errore"
             self.job["tracks"][key]["progress"] = 100 if ok else None
             self.job["tracks"][key]["phase"] = "complete" if ok else "error"
@@ -3713,12 +3749,16 @@ async def _run_lucida_download(job, candidate, control, destination, numbers):
                 if (n := track["number"]) in missing and len(state.done.get(track_urls[n], ())) == 1
             }
             unassociated = []
+            for number in missing:
+                reporter.status(str(number), "Finalizzazione e validazione")
             validated = await mornye_service._await_flac_finalization(
                 files, root, preview["tracks"], set(missing), None, reporter, "LOSSLESS", direct, unassociated,
             )
             if unassociated:
                 await asyncio.to_thread(mornye_service._recover_unassociated_flacs, unassociated, destination)
             if validated:
+                for number in validated:
+                    reporter.status(str(number), "Pubblicazione")
                 task = asyncio.create_task(asyncio.to_thread(
                     mornye_service._publish_audio_files, list(validated.values()), target,
                     reporter.begin_publication, reporter.check_cancelled, suffix=".flac",
@@ -3992,6 +4032,18 @@ async def push_preferences(request: Request, body: PushEndpoint):
         raise HTTPException(422, "Endpoint push non valido.") from exc
 
 
+@app.post("/api/notifications/test", status_code=202)
+async def push_test(request: Request, body: PushEndpoint):
+    try:
+        if not _push_store(request).queue_test(body.endpoint):
+            raise HTTPException(429, "Attendi 30 secondi tra le prove.")
+    except LookupError as exc:
+        raise HTTPException(404, "Salva di nuovo le notifiche su questo dispositivo.") from exc
+    except ValueError as exc:
+        raise HTTPException(422, "Endpoint push non valido.") from exc
+    return {"queued": True}
+
+
 @app.put("/api/notifications/subscription", status_code=204)
 async def push_subscribe(request: Request, body: PushPreferences):
     try:
@@ -4013,7 +4065,16 @@ async def push_unsubscribe(request: Request, body: PushEndpoint):
 @app.get("/api/jobs")
 async def list_jobs():
     revision, jobs = _download_queue().snapshot()
-    return {"revision": revision, "jobs": [_job_status_payload(_jobs.get(job["id"], job)) for job in jobs]}
+    # Keep progress tied to the SQLite revision even during an SSE reconnect.
+    result = []
+    for snapshot in jobs:
+        live = _jobs.get(snapshot["id"])
+        if live:
+            snapshot.update({k: v for k, v in live.items() if k.startswith("_") or k in {
+                "logs", "manual_verification_requested", "verification_request_id", "browser_error",
+            }})
+        result.append(_job_status_payload(snapshot))
+    return {"revision": revision, "jobs": result}
 
 
 @app.get("/api/jobs/events")

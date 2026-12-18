@@ -70,13 +70,12 @@ body {
 /* Keep one document scrollport and stable edge-to-edge canvas across screens. */
 html {
   min-height: 100%;
-  overflow-x: hidden;
-  overflow-x: clip;
   background-color: var(--viewport-bg);
 }
 body {
   min-height: 100vh;
   min-height: 100lvh;
+  overflow-x: clip;
   touch-action: manipulation;
   background: linear-gradient(180deg, var(--bg) 0%, var(--bg-tint) 100%);
 }
@@ -3406,6 +3405,8 @@ body:has(#settingsDialog[open], #cloudflare-modal[open]) #confirmDialog .shimmer
 @media (max-width: 767px), (pointer: coarse) and (max-height: 550px), (display-mode: standalone) and (pointer: coarse) {
   #confirmDialog[open] {
     inset: 0;
+    overscroll-behavior: none;
+    overflow: clip;
     width: auto;
     max-width: none;
     height: auto;
@@ -3427,5 +3428,20 @@ body:has(#settingsDialog[open], #cloudflare-modal[open]) #confirmDialog .shimmer
     padding-right: max(20px, env(safe-area-inset-right, 0px));
     padding-bottom: max(20px, env(safe-area-inset-bottom, 0px));
     padding-left: max(20px, env(safe-area-inset-left, 0px));
+  }
+}
+
+/* Standalone WebKit may resize the fixed containing block after focus or
+   toolbar changes. Keep the document and sheet on the same large viewport. */
+@media (display-mode: standalone) and (pointer: coarse) {
+  @supports (-webkit-touch-callout: none) and (height: 100lvh) {
+    html, body, #artist-page { min-block-size: 100lvh; }
+    #confirmDialog[open] {
+      inset-block: 0 auto;
+      block-size: 100lvh;
+      max-block-size: none;
+    }
+    #confirmDialog .sheet-scroll { overscroll-behavior-y: none; }
+    #downloads, #artist-page, #confirmDialog .sheet-scroll { overflow-anchor: none; }
   }
 }

@@ -205,6 +205,28 @@ def test_artist_navigation_and_edge_to_edge_panels():
             await picker.locator("[data-picker-artist]").nth(1).click()
             await picker.wait_for(state="hidden")
             await page.locator("#artist-page h1").get_by_text("Artista Due").wait_for()
+            await page.evaluate("""() => {
+                navigate("downloads", true);
+                const job = {id:"fixture", title:"Album", artist:"Test", kind:"album", format:"flac",
+                  status:"downloading", track_numbers:[1,2], tracks:{
+                    1:{title:"One",phase:"downloading",attempt:1,progress:62,bytes_per_second:1048576,eta_seconds:11},
+                    2:{title:"Two",phase:"downloading",attempt:1,progress:15}}};
+                applyQueue({revision:101,jobs:[job]});
+                job.tracks[1].progress = 3;
+                applyQueue({revision:100,jobs:[job]});
+            }""")
+            await page.locator(".download-tracks summary").click()
+            bars = page.locator(".download-tracks progress")
+            assert await bars.evaluate_all("nodes => nodes.map(n => n.value)") == [62, 15]
+            assert "0:11" in await page.locator(".download-tracks").inner_text()
+            await page.set_viewport_size({"width": 402, "height": 794})
+            await page.evaluate("""() => applyQueue({revision:102,jobs:[{
+                id:"fixture", title:"Album", kind:"album", status:"downloading", tracks:{
+                  1:{phase:"validated"}, 2:{phase:"downloading",attempt:2,progress:null}
+                }}]})""")
+            assert await bars.nth(1).get_attribute("value") is None
+            assert await page.locator(".album-progress progress").get_attribute("value") == "50"
+            assert await page.evaluate("document.documentElement.scrollWidth === innerWidth")
             assert not failures
             await browser.close()
 

@@ -36,3 +36,7 @@
 .notification-settings { border: 1px solid var(--glass-border); border-radius: 14px; padding: 10px 12px; }
 .notification-settings label { display: block; min-height: 36px; align-content: center; }
 .notification-settings input { accent-color: var(--accent); }
+
+.album-progress { display: grid; gap: 5px; margin-block: 10px; color: var(--muted); font-size: .8rem; }
+.album-progress progress { width: 100%; height: 6px; accent-color: var(--accent); }
+.job-playing-detail { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }

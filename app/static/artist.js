@@ -556,7 +556,6 @@ async function prepareArtistPage(state, controller, routeScroll) {
       if (valid()) {
         if (confirmDialog.open && activeMusicRoute?.panel) {
           lockedScrollY = routeScroll;
-          document.body.style.top = `-${routeScroll}px`;
         } else {
           window.scrollTo(0, routeScroll);
         }

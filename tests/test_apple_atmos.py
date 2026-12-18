@@ -85,7 +85,6 @@ def test_download_request_uses_public_alias_for_apple(
     client.download_request.return_value = SimpleNamespace(succeeded=[], failed=[])
     opener = AsyncMock(return_value=client)
     monkeypatch.setattr(ms, "_open_mornye", opener)
-    monkeypatch.setattr(ms, "_relay_mornye_progress", AsyncMock())
     reporter = MagicMock()
     asyncio.run(ms._run_mornye_download_request(
         urls=[TRACK["external_urls"]], tmp_path=tmp_path, services=[service],
