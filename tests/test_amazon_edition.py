@@ -297,3 +297,14 @@ def test_search_model_default_does_not_reenter_amazon_as_explicit_false(amazon):
     candidate["atmos_evidence"]["search"] = normalized["atmos_search_evidence"]
     amazon.get_album.return_value["tracks"][0]["explicit"] = True
     assert resolve(candidate) == ["https://music.amazon.it/tracks/B0D968D6LQ"]
+
+
+def test_full_album_can_match_native_atmos_isrc_with_independent_context(amazon):
+    candidate = fixture(amazon, "Getting Older", "Billie Eilish", "Happier Than Ever", 2)
+    album = amazon.get_album.return_value
+    album["release_date"] = candidate["album_edition"]["tags"]["DATE"] = "2021-07-30"
+    album["tracks"][0]["isrc"] = "USABC2100099"
+    assert resolve(candidate, full=True) == [album["album_url"]]
+    candidate.pop("_amazon_edition")
+    album["tracks"][0]["duration_ms"] += 5000
+    assert resolve(candidate, full=True) == ["original"]

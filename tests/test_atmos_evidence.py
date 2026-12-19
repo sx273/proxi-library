@@ -151,7 +151,7 @@ def test_reference_albums_and_getting_older(client, monkeypatch):
             pass
 
     monkeypatch.setitem(sys.modules, "mornye.extensions.provider", SimpleNamespace(JSExtensionProvider=Provider))
-    assert not ms._probe_extension_atmos_sync("amazon", "LOCURA (Jam)", "Lazza", "", "album")
+    assert ms._probe_extension_atmos_sync("amazon", "LOCURA (Jam)", "Lazza", "", "album")
     client.get_playlist.return_value = ({"name": "FERITE"}, [
         {"title": f"Track {n}", "artist": "Capo Plaza", "audio_modes": ["ATMOS"] if n == 1 else []}
         for n in (1, 2, 3)])
@@ -279,19 +279,15 @@ def test_happier_than_ever_deferred_discovery(client, monkeypatch, route):
     asyncio.run(run())
 
 
-@pytest.mark.parametrize(("title", "result", "detected"), [
-    ("Happier Than Ever", {"quality": "ATMOS"}, False),
-    ("Happier Than Ever", {"title": "Happier Than Ever (Deluxe Edition)", "artist": "Billie Eilish", "quality": "ATMOS"}, True),
-    ("Happier Than Ever", {"title": "Happier Than Ever (Deluxe Edition)", "artist": "Other", "quality": "ATMOS"}, False),
-    ("Happier Than Ever (2015 Remastered)", {"title": "Happier Than Ever", "artist": "Billie Eilish", "quality": "ATMOS"}, True),
-    ("Happier Than Ever", {"title": "Happier Than Ever (Live)", "artist": "Billie Eilish", "quality": "ATMOS"}, False),
-    ("Happier Than Ever", {"title": "Happier Than Ever (Remix)", "artist": "Billie Eilish", "quality": "ATMOS"}, False),
+@pytest.mark.parametrize("result", [
+    {"quality": "ATMOS"},
+    {"title": "Happier Than Ever (Live)", "artist": "Different credit", "quality": "ATMOS"},
 ])
-def test_atmos_search_requires_recording_evidence(monkeypatch, title, result, detected):
+def test_atmos_search_marker_is_informative_without_identity_gate(monkeypatch, result):
     provider = SimpleNamespace(_call=lambda *_: {"albums": [result]}, close=lambda: None)
     monkeypatch.setitem(sys.modules, "mornye.extensions.provider", SimpleNamespace(JSExtensionProvider=lambda *a, **k: provider))
     monkeypatch.setattr(ms.provider_limits, "until", lambda _: 0)
-    assert ms._probe_extension_atmos_sync("amazon", title, "Billie Eilish", "", "album") is detected
+    assert ms._probe_extension_atmos_sync("amazon", "Happier Than Ever", "Billie Eilish", "", "album")
 
 
 @pytest.mark.parametrize("initial", ["timeout", "suspended", "unknown"])

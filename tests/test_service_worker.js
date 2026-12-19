@@ -26,3 +26,34 @@ test("notification worker tags summaries and opens direct links with no tab", as
   await action;
   assert.equal(history[2], "https://proxi.test/");
 });
+
+test("a background completion shows attribution and routes an existing app window", async () => {
+  const handlers = {};
+  const actions = [];
+  const existing = {
+    url: "https://proxi.test/",
+    navigate: async url => {
+      actions.push(url);
+      return { focus: () => actions.push("focused") };
+    },
+  };
+  const self = {
+    location: { origin: "https://proxi.test" },
+    addEventListener: (type, handler) => { handlers[type] = handler; },
+    registration: { showNotification: async (_, options) => actions.push(options) },
+    clients: { matchAll: async () => [existing] },
+  };
+  vm.runInNewContext(fs.readFileSync("app/static/service-worker.js", "utf8"), { self, URL });
+
+  let action;
+  const waitUntil = result => { action = result; };
+  handlers.push({ waitUntil, data: { json: () => ({
+    id: "download:q", title: "Download completato", body: "1 traccia\nScaricato da Marta",
+    url: "/#downloads?job=q",
+  }) } });
+  await action;
+  assert.match(actions[0].body, /Scaricato da Marta/);
+  handlers.notificationclick({ waitUntil, notification: { close() {}, data: actions[0].data } });
+  await action;
+  assert.deepEqual(actions.slice(1), ["https://proxi.test/#downloads?job=q", "focused"]);
+});

@@ -584,3 +584,63 @@ def test_pink_floyd_all_ten_reported_files_reach_publication(tmp_path, monkeypat
                         lambda paths, tracks, **kw: {paths[0]: tracks[int(paths[0].stem)-1]})
     saved = asyncio.run(ms.download_mornye(candidate, list(range(1, 11)), tmp_path, "atmos", _DummyReporter()))
     assert len(set(saved)) == 10 and all(Path(path).exists() for path in saved)
+
+
+def test_complete_amazon_atmos_album_with_sparse_and_edition_specific_tags(monkeypatch, tmp_path):
+    title = "Happier Than Ever"
+    tracks = [
+        {"number": number, "title": name, "artist": "Billie Eilish",
+         "isrc": f"USABC21000{number:02}", "duration_ms": 240000}
+        for number, name in enumerate(["Getting Older", *(f"Fixture {n}" for n in range(2, 17))], 1)
+    ]
+    album_url = "https://music.amazon.it/albums/B093JBJWDW"
+    candidate = {"kind": "album", "item": {"album_url": album_url},
+                 "preview": {"title": title, "artist": "Billie Eilish", "tracks": tracks},
+                 "album_edition": {"tags": {"ALBUM": title}, "tracks": {}}}
+    calls = []
+    tags = {}
+
+    async def download(**kwargs):
+        calls.append((kwargs["services"], kwargs["urls"]))
+        assert kwargs["quality"] == "DOLBY_ATMOS" and not kwargs["allow_fallback"]
+        paths = []
+        for track in tracks:
+            number = track["number"]
+            path = kwargs["tmp_path"] / f'{number:02d} - {track["title"]}.m4a'
+            path.write_bytes(b"synthetic Atmos fixture")
+            if number % 3 == 0:
+                tags[path] = {"title": [track["title"]], "artist": [track["artist"]],
+                              "album": [title], "isrc": [f"USABC22000{number:02}"]}
+            else:
+                tags[path] = {"title": [track["title"]]} if number % 3 == 1 else {}
+            paths.append(path)
+        # Some files can be present without an individual success in the album report.
+        return SimpleNamespace(succeeded=[SimpleNamespace(file_path=path) for path in paths[:12]], failed=[]), []
+
+    monkeypatch.setattr(ms, "_ensure_valid_registry_settings", lambda: None)
+    monkeypatch.setattr(ms, "suspended_sources", lambda *_: {"sources": []})
+    monkeypatch.setattr(ms, "_run_mornye_download_request", download)
+    monkeypatch.setattr("app.services.album_tags.mutagen.File",
+                        lambda path: SimpleNamespace(tags=tags[path], info=SimpleNamespace(length=240)))
+    verified = []
+
+    def finalize(path, edition, track):
+        verified.append(track["number"])
+        assert path.read_bytes() == b"synthetic Atmos fixture"
+        return path
+
+    monkeypatch.setattr(ms, "_finalize_atmos_track", finalize)
+    saved = asyncio.run(ms.download_mornye(candidate, list(range(1, 17)), tmp_path, "atmos", _DummyReporter()))
+    assert calls == [(["ext:amazon"], [album_url])]
+    assert len(set(saved)) == 16 and sorted(verified) == list(range(1, 17))
+
+
+@pytest.mark.parametrize("variant", ["Live", "Jam", "Remix"])
+def test_atmos_title_conflict_rejected_even_with_matching_isrc(monkeypatch, tmp_path, variant):
+    track = {"number": 1, "title": "Getting Older", "artist": "Billie Eilish", "isrc": "USUM72113423"}
+    path = tmp_path / "01 - Getting Older.m4a"
+    path.touch()
+    monkeypatch.setattr("app.services.album_tags.mutagen.File", lambda _: SimpleNamespace(
+        tags={"title": [f"Getting Older ({variant})"], "isrc": [track["isrc"]]}))
+    report = SimpleNamespace(succeeded=[SimpleNamespace(file_path=path)])
+    assert ms._match_atmos_successes(report, tmp_path, [track], {1}, "album", _DummyReporter()) == {}

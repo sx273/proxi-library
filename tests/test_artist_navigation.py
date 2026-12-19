@@ -41,6 +41,9 @@ def test_artist_navigation_and_edge_to_edge_panels():
             browser = await pw.chromium.launch(args=["--no-sandbox"])
             page = await browser.new_page(viewport={"width": 402, "height": 874}, is_mobile=True,
                                           has_touch=True, reduced_motion="reduce")
+            await page.add_init_script("""localStorage.setItem("proxi-device-profile", JSON.stringify({
+                deviceId: "00000000-0000-4000-8000-000000000001", name: "", introduced: true
+            }));""")
             page.set_default_timeout(6500)
             failures, media_requests = [], []
             release_probe = asyncio.Event()

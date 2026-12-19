@@ -79,7 +79,7 @@ def _same_credits(left, right):
     return bool(left and right and left[0] == right[0] and set(left) == set(right))
 
 
-def _track_conflict(source, native):
+def _track_conflict(source, native, *, compare_isrc=True):
     left = lib.describe(source)
     right = lib.describe(native)
     lt, lc, le, lx = _track_identity(source, source.get("title") or source.get("name") or "")
@@ -94,7 +94,7 @@ def _track_conflict(source, native):
         return 'version'
     if isinstance(lx, bool) and isinstance(rx, bool) and lx != rx:
         return 'explicit'
-    for key in ("disc", "track", "isrc"):
+    for key in (("disc", "track", "isrc") if compare_isrc else ("disc", "track")):
         if left[key] and right[key] and left[key] != right[key]:
             return key
     if left["duration"] and right["duration"] and abs(left["duration"] - right["duration"]) > 2000:
@@ -197,15 +197,19 @@ def _verify_album(album, candidate, title, artist, barcode, trace=None, *, get_t
                         and _url(detail, "track") and _matches_track(source, detail, False)):
                     matches = [row]
         row = matches[0] if len(matches) == 1 else None
-        if row is None and full_album and same_date and len(eligible) == 1:
-            possible = eligible[0]
-            left, right = lib.describe(source), lib.describe(possible)
-            if (left["duration"] and right["duration"] and left["track"] == right["track"] != 0
-                    and left["disc"] == right["disc"] != 0):
-                url = _url(possible, "track")
-                if url and asin_counts[possible["id"]] == 1:
-                    contextual[track["number"]] = url
-                    continue
+        if row is None and full_album and (same_date or bool(barcode and native_barcode)):
+            # An independently matched album and full positional context can
+            # establish equivalence even with a separate native Atmos ISRC.
+            possible = rows[0] if rows else None
+            if (possible and possible.get("album_id") == album["id"]
+                    and not _track_conflict(source, possible, compare_isrc=False)):
+                left, right = lib.describe(source), lib.describe(possible)
+                if (left["duration"] and right["duration"] and left["track"] == right["track"] != 0
+                        and left["disc"] == right["disc"] != 0):
+                    url = _url(possible, "track")
+                    if url and asin_counts[possible["id"]] == 1:
+                        contextual[track["number"]] = url
+                        continue
         if row is None:
             failures.append(("track_mismatch", "multiple_recordings" if matches else "recording_identity"))
             if trace is not None and not matches:

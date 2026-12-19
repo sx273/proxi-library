@@ -3445,3 +3445,69 @@ body:has(#settingsDialog[open], #cloudflare-modal[open]) #confirmDialog .shimmer
     #downloads, #artist-page, #confirmDialog .sheet-scroll { overflow-anchor: none; }
   }
 }
+
+#profileIntro[open] {
+  position: fixed;
+  inset: var(--profile-top, 0px) 0 auto;
+  width: 100%;
+  max-width: none;
+  height: var(--profile-height, 100dvh);
+  max-height: none;
+  margin: 0;
+  padding: max(20px, env(safe-area-inset-top)) max(16px, env(safe-area-inset-right))
+    max(20px, env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left));
+  border: 0;
+  background: transparent;
+  color: var(--ink);
+  overflow: auto;
+  overscroll-behavior: contain;
+  display: flex;
+  flex-direction: column;
+}
+#profileIntro::backdrop {
+  background: rgb(15 12 22 / .45);
+  -webkit-backdrop-filter: blur(12px);
+  backdrop-filter: blur(12px);
+  animation: profile-shade-in 340ms ease both;
+}
+.profile-card {
+  width: min(100%, 410px);
+  flex: none;
+  margin: auto;
+  padding: clamp(20px, 5vw, 32px);
+  display: grid;
+  gap: 12px;
+  background: color-mix(in srgb, var(--bg) 84%, var(--glass-bg));
+  animation: profile-card-in 340ms cubic-bezier(.22,.74,.24,1) both;
+}
+.profile-card h2, .profile-card p { margin: 0; }
+.profile-card input, #profileSettingsName {
+  min-width: 0;
+  width: 100%;
+  font-size: 16px;
+  padding: 11px 12px;
+  border: 1px solid var(--glass-border);
+  border-radius: 12px;
+  background: var(--surface-subtle);
+}
+#profileIntro.profile-leaving::backdrop { animation: profile-shade-in 260ms ease both reverse; }
+#profileIntro.profile-leaving .profile-card { animation: profile-card-in 260ms ease both reverse; }
+@keyframes profile-card-in {
+  from { transform: translateY(28px); opacity: 0; filter: blur(8px); }
+  to { transform: none; opacity: 1; filter: none; }
+}
+@keyframes profile-shade-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+@media (prefers-reduced-motion: reduce) {
+  #profileIntro::backdrop, #profileIntro .profile-card { animation: none; }
+}
+/* Keep a single small blur surface on memory-constrained browsers. */
+.limited-motion-effects body.splash-active .layout,
+.limited-motion-effects .splash-overlay.is-leaving,
+.limited-motion-effects .splash-aura { filter: none; }
+.limited-motion-effects #profileIntro::backdrop {
+  -webkit-backdrop-filter: blur(5px);
+  backdrop-filter: blur(5px);
+}

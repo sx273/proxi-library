@@ -98,24 +98,36 @@ const PAUSE_ICON_SVG = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7.
 /** Reveal the Store on the intro's timeline while its requests run in the background. */
 function initSplash() {
   const overlay = document.querySelector("#splashOverlay");
-  if (!overlay || window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+  const finish = () => {
     overlay?.remove();
+    document.documentElement.classList.remove("app-boot");
+    document.body.classList.remove("splash-active", "splash-revealing");
     document.body.classList.add("cards-reveal-ready");
-    return;
-  }
-  document.body.classList.add("splash-active");
-  setTimeout(() => {
-    document.body.classList.add("splash-revealing");
-    overlay.classList.add("is-leaving");
-    document.body.classList.add("cards-reveal-ready");
+    if (typeof openDeviceProfile === "function") openDeviceProfile();
+  };
+
+  clearTimeout(window.splashWatchdog);
+  if (!overlay || window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+    finish();
+  } else {
+    document.body.classList.add("splash-active");
     setTimeout(() => {
-      overlay.remove();
-      document.body.classList.remove("splash-active", "splash-revealing");
-    }, 820);
-  }, 4800);
+      document.documentElement.classList.remove("app-boot");
+      document.body.classList.add("splash-revealing", "cards-reveal-ready");
+      overlay.classList.add("is-leaving");
+      setTimeout(finish, 820);
+    }, 4800);
+  }
+
+  // Fetch Inter independently of the first paint and app initialization.
+  const font = document.createElement("link");
+  font.rel = "stylesheet";
+  font.media = "print";
+  font.href = "https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap";
+  font.onload = () => { font.media = "all"; };
+  document.head.append(font);
 }
 
-/** Send a JSON request and turn API errors into readable messages. */
 async function request(path, options = {}) {
   const response = await fetch(path, {
     ...options,
@@ -2359,6 +2371,9 @@ async function startDownload(audioFormat = "flac") {
       body: JSON.stringify({
         track_numbers: confirmTrackNumbers,
         format: audioFormat === "atmos" ? "atmos" : "flac",
+        requester: typeof deviceProfile === "undefined" ? undefined : {
+          name: deviceProfile.name, deviceId: deviceProfile.deviceId,
+        },
       }),
     });
     showToast("Download avviato sul server.");
@@ -2688,6 +2703,7 @@ function renderActiveJob(row, job) {
       <div class="job-active-heading">
         ${album ? `<strong>${escapeHtml(job.title)}</strong>` : ""}
         <span>${escapeHtml(job.artist)}</span>
+        <span data-requester hidden></span>
       </div>
       <div class="job-active-card${album ? " has-track-counter" : ""}">
         <div class="job-active-art">${artworkMarkup(row.dataset.artwork, job.title)}</div>
@@ -2715,6 +2731,9 @@ function renderActiveJob(row, job) {
       <details class="job-details download-tracks"><summary>Tracce</summary><ol></ol></details>
       <details class="job-details download-logs" hidden><summary>Dettagli</summary><pre class="job-log"></pre></details>`;
   }
+  const requester = row.querySelector("[data-requester]");
+  requester.hidden = !job.requester_name;
+  requester.textContent = job.requester_name ? `Richiesto da ${job.requester_name}` : "";
   renderActiveTrack(row, currentJobTrack(job, row.querySelector(".job-playing-track").dataset.track));
   const albumProgress = row.querySelector(".album-progress");
   albumProgress.hidden = !album;
@@ -2933,7 +2952,8 @@ async function loadRecent() {
   }
   list.innerHTML = payload.downloads.map((item) => `<article class="recent-row">
     ${artworkMarkup(item.artwork_url, item.title)}<div><p class="recent-title">${escapeHtml(item.title)}</p>
-    <p class="recent-meta">${escapeHtml(item.artist)}${item.album ? ` · ${escapeHtml(item.album)}` : ""}${item.files.length ? ` · ${item.files.length} file` : ""}</p></div>
+    <p class="recent-meta">${escapeHtml(item.artist)}${item.album ? ` · ${escapeHtml(item.album)}` : ""}${item.files.length ? ` · ${item.files.length} file` : ""}</p>
+    ${item.requester_name ? `<p class="recent-meta">Scaricato da ${escapeHtml(item.requester_name)}</p>` : ""}</div>
     <time class="recent-date" datetime="${new Date(item.created_at * 1000).toISOString()}">${new Date(item.created_at * 1000).toLocaleDateString("it-IT", { day: "numeric", month: "short" })}</time>
   </article>`).join("");
 }
@@ -2942,6 +2962,8 @@ async function loadRecent() {
 async function openSettings() {
   try {
     await loadSettings();
+    document.querySelector("#profileSettingsName").value = typeof deviceProfile === "undefined" ? "" : deviceProfile.name;
+    document.querySelector("#profileSettingsStatus").textContent = "";
     settingsDialog.showModal();
     void prepareNotifications();
     document.querySelector("#settingsMessage").textContent = "";
@@ -3721,9 +3743,9 @@ function openNotificationLink() {
 }
 
 async function initialize() {
+  initSplash();
   observeSkeletons();
   bindDock();
-  initSplash();
   prepareStoreSkeletons();
   watchStoreVisibility();
   document.querySelector("#activitySection").addEventListener("click", (event) => {
@@ -3750,6 +3772,7 @@ async function initialize() {
   }
   bindEvents();
   bindNotifications();
+  if (typeof bindDeviceProfile === "function") bindDeviceProfile();
   window.addEventListener("hashchange", openNotificationLink);
   openNotificationLink();
   connectQueue();

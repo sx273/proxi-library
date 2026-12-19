@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="it">
+<html lang="it" class="app-boot">
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
@@ -8,17 +8,41 @@
     <meta name="theme-color" content="#f5f5f7" media="(prefers-color-scheme: light)" />
     <meta name="theme-color" content="#050506" media="(prefers-color-scheme: dark)" />
     <title>Proxy-Library</title>
+    <style>
+      html.app-boot { background: #fff; }
+      html.app-boot #splashOverlay {
+        position: fixed; inset: 0; z-index: 1190;
+        background: #fff; overflow: hidden;
+      }
+      html.app-boot body > :not(#splashOverlay) { opacity: 0 !important; }
+      html.app-boot body:not(.splash-active) #splashOverlay > * { visibility: hidden; }
+      @media (prefers-color-scheme: dark) {
+        html.app-boot, html.app-boot #splashOverlay { background: #000; }
+      }
+      @media (prefers-reduced-motion: reduce) {
+        html.app-boot #splashOverlay { display: none; }
+        html.app-boot body > :not(#splashOverlay) { opacity: revert !important; }
+      }
+    </style>
+    <noscript><style>
+      html.app-boot #splashOverlay { display: none; }
+      html.app-boot body > :not(#splashOverlay) { opacity: revert !important; }
+    </style></noscript>
+    <script>
+      window.splashWatchdog = setTimeout(() => {
+        document.documentElement.classList.remove("app-boot");
+        document.body?.classList.remove("splash-active", "splash-revealing");
+        document.getElementById("splashOverlay")?.remove();
+      }, 12000);
+      if (navigator.deviceMemory && navigator.deviceMemory <= 4) {
+        document.documentElement.classList.add("limited-motion-effects");
+      }
+    </script>
     <link rel="icon" type="image/png" href="/static/app-icon.png" />
-    <link rel="manifest" href="/static/manifest.webmanifest?v=3" />
+    <link rel="manifest" href="/static/manifest.webmanifest?v=4" />
     <link rel="apple-touch-icon" sizes="180x180" href="/static/app-icon.png" />
-    <link rel="preconnect" href="https://fonts.googleapis.com" />
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-    <link
-      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap"
-      rel="stylesheet"
-    />
-    <link rel="preload" href="/static/note_home.png" as="image" media="(prefers-reduced-motion: no-preference)">
-    <link rel="stylesheet" href="/static/styles.css?v=31" />
+    <link rel="preload" href="/static/note_home-splash.png" as="image" media="(prefers-reduced-motion: no-preference)">
+    <link rel="stylesheet" href="/static/styles.css?v=32" />
     <link rel="stylesheet" href="/static/artist.css?v=3" />
     <link rel="stylesheet" href="/static/downloads.css?v=2" />
   </head>
@@ -27,7 +51,7 @@
       <div class="splash-aura" aria-hidden="true"></div>
       <div class="splash-stage">
         <div class="splash-note" aria-hidden="true">
-          <img src="/static/note_home.png" alt="" width="1160" height="1356" fetchpriority="high">
+          <img src="/static/note_home-splash.png" alt="" width="384" height="449" fetchpriority="high">
         </div>
         <div class="splash-wordmark" aria-label="Proxy-Library">
           <span class="splash-char" style="--i:0">P</span><span class="splash-char" style="--i:1">r</span><span class="splash-char" style="--i:2">o</span><span class="splash-char" style="--i:3">x</span><span class="splash-char" style="--i:4">y</span><span class="splash-char" style="--i:5">-</span><span class="splash-char" style="--i:6">L</span><span class="splash-char" style="--i:7">i</span><span class="splash-char" style="--i:8">b</span><span class="splash-char" style="--i:9">r</span><span class="splash-char" style="--i:10">a</span><span class="splash-char" style="--i:11">r</span><span class="splash-char" style="--i:12">y</span>
@@ -336,6 +360,16 @@
         </div>
         <p class="field-hint">La cartella deve trovarsi nel volume musicale montato su Docker. Le sottocartelle artista/album vengono create automaticamente.</p>
         <fieldset class="notification-settings">
+          <legend>Profilo di questo browser</legend>
+          <label for="profileSettingsName">Nome</label>
+          <input id="profileSettingsName" maxlength="64" autocomplete="given-name" />
+          <div class="job-actions">
+            <button type="button" class="text-button" id="profileSaveName">Salva nome</button>
+            <button type="button" class="text-button" id="installApp" hidden>Installa Proxi Library</button>
+          </div>
+          <p class="field-hint" id="profileSettingsStatus" role="status"></p>
+        </fieldset>
+        <fieldset class="notification-settings">
           <legend>Notifiche su questo dispositivo</legend>
           <label><input id="pushDownloads" type="checkbox" checked /> Esiti dei download</label>
           <label><input id="pushArtists" type="checkbox" checked /> Uscite degli artisti seguiti</label>
@@ -423,10 +457,23 @@
       </div>
     </dialog>
 
+    <dialog id="profileIntro" aria-labelledby="profileIntroTitle">
+      <form class="profile-card glass-card" id="profileIntroForm">
+        <h2 id="profileIntroTitle" tabindex="-1" autofocus>Come ti chiami?</h2>
+        <label for="profileIntroName">Nome</label>
+        <input id="profileIntroName" autocomplete="given-name" maxlength="64" required />
+        <p class="field-hint">Il tuo nome comparirà accanto ai download che richiedi.</p>
+        <div class="dialog-actions">
+          <button type="button" class="button-secondary" id="profileSkip">Salta</button>
+          <button type="submit" class="button-primary">Continua</button>
+        </div>
+      </form>
+    </dialog>
     <div class="toast" id="toast" role="status" aria-live="polite"></div>
     <script src="/static/artist.js?v=5" defer></script>
     <script src="/static/follow.js?v=1" defer></script>
-    <script src="/static/notifications.js?v=3" defer></script>
-    <script src="/static/app.js?v=47" defer></script>
+    <script src="/static/device-profile.js?v=1" defer></script>
+    <script src="/static/notifications.js?v=4" defer></script>
+    <script src="/static/app.js?v=48" defer></script>
   </body>
 </html>

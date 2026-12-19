@@ -32,7 +32,7 @@ from fastapi.responses import FileResponse, Response, StreamingResponse
 from starlette.background import BackgroundTask
 from fastapi.staticfiles import StaticFiles
 import httpx
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from lucidadl import api as lucida_api
 from lucidadl import downloader, paths, utils
@@ -363,11 +363,24 @@ class SettingsRequest(BaseModel):
     storage: str | None = Field(default=None, max_length=40)
 
 
+class DownloadRequester(BaseModel):
+    name: str = Field(default="", max_length=64)
+    deviceId: uuid.UUID
+
+    @field_validator("name")
+    @classmethod
+    def clean_name(cls, name: str) -> str:
+        if any(ord(char) < 32 or ord(char) == 127 for char in name):
+            raise ValueError("Il nome deve essere su una sola riga.")
+        return name.strip()
+
+
 class DownloadRequest(BaseModel):
     """Validate the requested track numbers and audio format for a confirmed result."""
 
     track_numbers: list[int] | None = None
     format: Literal["flac", "atmos"] = "flac"
+    requester: DownloadRequester | None = None
 
 
 def _ensure_storage() -> None:
@@ -384,14 +397,23 @@ def _ensure_storage() -> None:
                 service TEXT NOT NULL,
                 files TEXT NOT NULL,
                 artwork_url TEXT NOT NULL DEFAULT '',
-                created_at INTEGER NOT NULL
+                created_at INTEGER NOT NULL,
+                requester_name TEXT,
+                requester_device_id TEXT
             )"""
         )
+        additions = {
+            "artwork_url": "TEXT NOT NULL DEFAULT ''",
+            "requester_name": "TEXT",
+            "requester_device_id": "TEXT",
+        }
         columns = {row[1] for row in connection.execute("PRAGMA table_info(downloads)")}
-        if "artwork_url" not in columns:
-            connection.execute(
-                "ALTER TABLE downloads ADD COLUMN artwork_url TEXT NOT NULL DEFAULT ''"
-            )
+        if additions.keys() - columns:
+            connection.execute("BEGIN IMMEDIATE")
+            columns = {row[1] for row in connection.execute("PRAGMA table_info(downloads)")}
+            for name, definition in additions.items():
+                if name not in columns:
+                    connection.execute(f"ALTER TABLE downloads ADD COLUMN {name} {definition}")
 
 
 def _read_settings() -> dict[str, Any]:
@@ -1146,13 +1168,16 @@ def _save_download(
     files: list[str],
     artwork_url: str,
     download_id: str | None = None,
+    requester: dict | None = None,
 ) -> None:
     """Store a completed download for the dashboard's recent-items list."""
+    requester = requester or {}
     with sqlite3.connect(DATABASE_FILE) as connection:
         connection.execute(
             """INSERT INTO downloads
-                    (id, title, artist, album, kind, service, files, artwork_url, created_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    (id, title, artist, album, kind, service, files, artwork_url, created_at,
+                     requester_name, requester_device_id)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(id) DO UPDATE SET files = excluded.files""",
             (
                 download_id or str(uuid.uuid4()),
@@ -1164,6 +1189,8 @@ def _save_download(
                 json.dumps(files, ensure_ascii=False),
                 artwork_url,
                 int(time.time()),
+                requester.get("name") or None,
+                requester.get("deviceId"),
             ),
         )
 
@@ -3664,6 +3691,7 @@ async def _run_download_serial(job, candidate, control: DownloadControl) -> None
                 files=files,
                 artwork_url=preview.get("artwork_url") or candidate["item"].get("artwork_url", ""),
                 download_id=job["id"],
+                requester=job.get("requester"),
             )
             for field in ("verification_status", "browser_error", "browser_viewer_reason"):
                 job.pop(field, None)
@@ -3789,7 +3817,8 @@ async def _run_lucida_download(job, candidate, control, destination, numbers):
     _invalidate_library_cache(new_files)
     if files:
         _save_download(preview["title"], preview["artist"], preview["album"], candidate["kind"],
-                       candidate["service"], files, preview.get("artwork_url", ""), job["id"])
+                       candidate["service"], files, preview.get("artwork_url", ""), job["id"],
+                       requester=job.get("requester"))
     missing = _atmos_job_summary(job)["missing"]
     if not files and provider_limits.until(candidate["service"]):
         job.update(status="paused", error=None, pause_reason="provider", pause=_lucida_pause())
@@ -3916,6 +3945,8 @@ async def confirm_download(
         "files": [],
         "error": None,
     }
+    if body and body.requester:
+        job["requester"] = body.requester.model_dump(mode="json")
     payload = {key: candidate[key] for key in (
         "service", "kind", "item", "preview", "track_urls", "album_edition", "atmos_evidence", "complete_tracklist"
     ) if key in candidate}
@@ -3945,6 +3976,9 @@ def _atmos_job_summary(job):
 
 def _job_status_payload(job):
     payload = {key: value for key, value in job.items() if not key.startswith("_")}
+    requester = payload.pop("requester", None)
+    if requester and requester.get("name"):
+        payload["requester_name"] = requester["name"]
     payload["tracks"] = {
         number: {key: value for key, value in track.items() if key != "file_stamp"}
         for number, track in job["tracks"].items()
@@ -4314,6 +4348,7 @@ async def recent_downloads() -> dict[str, list[dict[str, Any]]]:
                 "files": json.loads(row["files"]),
                 "artwork_url": row["artwork_url"],
                 "created_at": row["created_at"],
+                "requester_name": row["requester_name"],
             }
             for row in rows
         ]

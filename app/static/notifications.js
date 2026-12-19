@@ -23,7 +23,7 @@ async function prepareNotifications() {
   const ui = notificationElements();
   if (!window.isSecureContext || !("Notification" in window) || !("PushManager" in window) ||
       !("serviceWorker" in navigator)) {
-    ui.message.textContent = "Le notifiche richiedono un browser compatibile e HTTPS. Su iPhone e iPad, apri l’app dalla schermata Home.";
+    ui.message.textContent = "Le notifiche richiedono l’indirizzo HTTPS Tailscale e un browser compatibile. Su Android usa Chrome. Su iPhone e iPad apri la web app dalla schermata Home.";
     return;
   }
   if (notificationsPreparing) return notificationsPreparing;
@@ -34,7 +34,7 @@ async function prepareNotifications() {
         ui.message.textContent = "Web Push non è attivo su questa origine.";
         return;
       }
-      await navigator.serviceWorker.register("/service-worker.js");
+      await registerProxiWorker();
       notificationRegistration = await navigator.serviceWorker.ready;
       const subscription = currentPushSubscription = await notificationRegistration.pushManager.getSubscription();
       const existing = subscription?.options?.applicationServerKey;

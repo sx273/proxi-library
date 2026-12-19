@@ -98,6 +98,11 @@ def download_finished(db, job):
     if title:
         published = sum(track["phase"] == "complete" for track in job["tracks"].values())
         body = f"{job.get('title', '')} · {published}/{len(job['tracks'])} tracce pubblicate"
+        name = (job.get("requester") or {}).get("name")
+        if published and name:
+            # Leave room for attribution within the outbox body limit.
+            attribution = f"Scaricato da {name}"
+            body = f"{body[:300 - len(attribution) - 1]}\n{attribution}"
         event_id = "download:" + job["id"]
         if job["status"] != "complete":
             event_id += ":" + job["status"]

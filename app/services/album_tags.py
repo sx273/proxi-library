@@ -8,6 +8,9 @@ from uuid import UUID
 import mutagen
 from mutagen.mp4 import MP4
 
+from app.services import library_intelligence as library
+from app.services.audio_publication import title_variant
+
 # Canonical Vorbis fields and their album-scoped aliases.
 _FIELDS = {
     "ALBUM": (),
@@ -70,9 +73,9 @@ def _track_key(value: str) -> str:
 
 
 def match_edition_tracks(
-    paths: list[Path], tracks: list[dict], *, strict_identity: bool = False
+    paths: list[Path], tracks: list[dict], *, bound: bool = False
 ) -> dict[Path, dict]:
-    """Match files without trusting track/disc numbers from independent enrichment."""
+    """Associate Atmos files before container validation, without positional guesses."""
     matched = {}
     used = set()
     for path in paths:
@@ -84,31 +87,45 @@ def match_edition_tracks(
         mp4 = isinstance(audio, MP4)
         title = _text((tags.get("©nam") if mp4 else None) or tags.get("title"))
         artist = _track_key(_text((tags.get("©ART") if mp4 else None) or tags.get("artist")))
+        album = _track_key(_text((tags.get("©alb") if mp4 else None) or tags.get("album")))
         isrc = _key(_text((tags.get("----:com.apple.iTunes:ISRC") if mp4 else None) or tags.get("isrc")))
-        candidates = [t for t in tracks if isrc and _key(t.get("isrc") or "") == isrc]
-        if strict_identity and len(candidates) != 1:
-            same_isrc = bool(candidates)
-            candidates = [
-                t for t in (candidates or tracks)
-                if title and _track_key(title) == _track_key(t["title"])
-                and (same_isrc or (
-                    artist and artist == _track_key(t["artist"])
-                    and not (isrc and _key(t.get("isrc") or ""))
-                ))
-            ]
-        if not strict_identity and len(candidates) != 1:
-            name = re.sub(r"^\d+(?:-\d+)?[. _-]+", "", path.stem)
-            for label in (title, name):
-                if not label:
+        name = re.sub(r"^\d+(?:-\d+)?[. _-]+", "", path.stem)
+        by_isrc = [t for t in tracks if isrc and _key(t.get("isrc") or "") == isrc]
+        by_title = [t for t in tracks if title and _track_key(title) == _track_key(t["title"])]
+        by_filename = [t for t in tracks if _track_key(name) == _track_key(t["title"])]
+        if by_isrc:
+            candidates = by_isrc
+        elif by_title:
+            candidates = by_title
+        elif not title:
+            candidates = by_filename or (tracks if bound else [])
+        else:
+            candidates = []
+
+        duration = library.duration_ms(getattr(getattr(audio, "info", None), "length", 0), 1000)
+        compatible = []
+        for track in candidates:
+            expected_artist = _track_key(track.get("artist") or "")
+            expected_album = _track_key(track.get("album") or "")
+            expected_isrc = _key(track.get("isrc") or "")
+            if title and track not in by_title:
+                continue
+            if (by_filename and track not in by_filename) or (
+                title_variant(name) and title_variant(name) != title_variant(track["title"])
+            ):
+                continue
+            if artist and expected_artist and artist != expected_artist:
+                continue
+            if isrc and expected_isrc and isrc != expected_isrc:
+                expected_duration = library.describe(track)["duration"]
+                # A stereo/Atmos ISRC change needs independent recording
+                # evidence from the delivered file.
+                if not (track in by_title and artist and artist == expected_artist and
+                        album and album == expected_album and duration and expected_duration and
+                        abs(duration - expected_duration) <= 2000):
                     continue
-                by_title = [t for t in (candidates or tracks) if _track_key(label) == _track_key(t["title"])]
-                if by_title:
-                    candidates = by_title
-                    if len(candidates) == 1:
-                        break
-        if len(candidates) > 1:
-            if artist:
-                candidates = [t for t in candidates if _track_key(t["artist"]) == artist]
+            compatible.append(track)
+        candidates = compatible
         if len(candidates) != 1 or candidates[0]["number"] in used:
             raise ValueError(f"Traccia non associabile con certezza all’edizione selezionata: {path.name}")
         track = candidates[0]

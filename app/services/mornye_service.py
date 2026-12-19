@@ -706,47 +706,6 @@ def _probe_extension_atmos_sync(
     """Inspect ext:apple-music / ext:tidal-web / ext:amazon metadata synchronously for Dolby Atmos support."""
     from mornye.extensions.provider import JSExtensionProvider
 
-    def relevant(row, *, direct=False, candidate=None):
-        if not isinstance(row, dict):
-            return False
-        code = str(row.get("isrc") or "").upper()
-        if kind == "track" and isrc and code and code != isrc.upper():
-            return False
-        same_isrc = bool(kind == "track" and isrc and code == isrc.upper())
-        name = row.get("title") or row.get("name")
-        native_album = row.get("album_name") or row.get("album")
-        if not native_album and candidate:
-            native_album = candidate.get("album_name") or candidate.get("album")
-        if isinstance(native_album, dict):
-            native_album = native_album.get("name") or native_album.get("title")
-        base, variant = _atmos_title_identity(title)
-        album_variant = _atmos_title_identity(album)[1]
-        if kind == "track":
-            if album and native_album and _atmos_title_identity(native_album)[1] != album_variant:
-                return False
-            if album_variant and not native_album and not variant:
-                return False
-        declared_version = intelligence.normalized(row.get("version") or row.get("edition") or "")
-        if re.search(r"\b(live|jam|remix)\b", declared_version):
-            if intelligence.recording_variant(declared_version) != variant:
-                return False
-        if name and _atmos_title_identity(name) != (base, variant):
-            return False
-        credited = _format_artists(row.get("artist") or row.get("artists") or row.get("artist_name"))
-        same_artist = bool(
-            credited and artist and
-            intelligence.artist_identity(intelligence.normalized(credited)) ==
-            intelligence.artist_identity(intelligence.normalized(artist))
-        )
-        if credited and artist and not same_artist and not same_isrc:
-            return False
-        if name and intelligence.normalized(str(name)) != intelligence.normalized(title):
-            if not (same_artist or same_isrc or candidate):
-                return False
-        if direct:
-            return bool(name or not variant or candidate)
-        return bool(name or (same_isrc and not variant))
-
     def observe(method, response, marker, candidate=None):
         if observations is None or not isinstance(response, dict):
             return
@@ -783,8 +742,7 @@ def _probe_extension_atmos_sync(
                     observations.append({"provider": ext_id, "kind": kind, "error_status": status})
                 return False
         marker = (isinstance(avail, dict) and avail.get("available") is not False
-                  and _has_atmos_marker(avail)
-                  and relevant(avail, direct=True, candidate=candidate))
+                  and _has_atmos_marker(avail))
         observe("checkAvailability", avail, marker, candidate)
         return marker
 
@@ -833,14 +791,16 @@ def _probe_extension_atmos_sync(
                 candidates = []
 
             for cand in candidates:
-                marker = _has_atmos_marker(cand) and relevant(cand)
+                marker = _has_atmos_marker(cand) and not (isinstance(cand, dict) and cand.get("available") is False)
                 observe("customSearch", cand, marker)
                 if marker:
                     return True
 
             if kind == "track":
                 for cand in candidates[:3]:
-                    if not relevant(cand):
+                    if provider_limits.until(ext_id):
+                        return False
+                    if not isinstance(cand, dict):
                         continue
                     tid = str(cand.get("tidal_id") or cand.get("id") or "").split(":")[-1].strip()
                     if not tid:
@@ -1433,7 +1393,7 @@ async def _finalize_atmos_files(
 
 def _match_atmos_successes(
     report: Any, attempt: Path, tracks: list[dict], pending: set[int], kind: str, reporter: Any,
-    *, tidal_tracks=None, tidal_paths=None, strict_single=False,
+    *, tidal_tracks=None, tidal_paths=None, strict_single=False, album_scan=False,
 ) -> dict[Path, dict]:
     root = attempt.resolve()
     tracks_by_number = {track["number"]: track for track in tracks}
@@ -1443,11 +1403,18 @@ def _match_atmos_successes(
     original_tracks = [track for track in tracks if track["number"] not in tidal_tracks]
     by_number: dict[int, list[Path]] = {}
     seen_paths: set[Path] = set()
-    for result in report.succeeded:
-        if not result.file_path or getattr(result, "skipped", False):
-            continue
+    results = getattr(report, "succeeded", None) or []
+    skipped = getattr(report, "skipped", None) or []
+    excluded = {Path(r.file_path) for r in skipped if getattr(r, "file_path", None)}
+    excluded.update(Path(r.file_path) for r in results if r.file_path and getattr(r, "skipped", False))
+    paths = [Path(r.file_path) for r in results if r.file_path and Path(r.file_path) not in excluded]
+    # The legacy engine can leave files without an individual success in a
+    # clean album run. A failed or skipped result may leave a partial file.
+    if album_scan and not (getattr(report, "failed", None) or skipped or excluded):
+        paths.extend(_collect_audio_files(attempt))
+    for path in paths:
         try:
-            src = Path(result.file_path).resolve(strict=True)
+            src = path.resolve(strict=True)
             if src in seen_paths:
                 continue
             seen_paths.add(src)
@@ -1457,12 +1424,12 @@ def _match_atmos_successes(
                 original, native_isrc = replacements[tidal_paths[src]]
                 # The actual native ID identifies the verified candidate.
                 # Independently reject conflicting tags before applying source tags.
-                match_edition_tracks([src], [{**original, "isrc": native_isrc}], strict_identity=True)
+                match_edition_tracks([src], [{**original, "isrc": native_isrc}], bound=True)
                 track = original
             elif kind == "album" or tidal_tracks or strict_single:
-                track = match_edition_tracks([src], original_tracks, strict_identity=True)[src]
+                track = match_edition_tracks([src], original_tracks)[src]
             else:
-                track = tracks[0]
+                track = match_edition_tracks([src], tracks, bound=True)[src]
         except (ValueError, OSError) as exc:
             reporter.log(f"Risultato Atmos ignorato: {exc}")
             continue
@@ -2875,7 +2842,7 @@ async def _execute_mornye_download_request(
         reporter=reporter,
     )
 
-    # Atmos accepts only individually reported results under the attempt root.
+    # Atmos associates and validates candidates separately from FLAC.
     if not flac:
         return report, []
     downloaded = _collect_audio_files(tmp_path)
@@ -3093,7 +3060,8 @@ async def download_mornye(
         tmp_path = Path(tmp_dir)
         if fmt == "atmos":
             album_tracks = [
-                {**tr, **edition["tracks"].get(tr["number"], {})} if edition else tr
+                {**tr, "album": preview.get("album") or preview.get("title"),
+                 **(edition["tracks"].get(tr["number"], {}) if edition else {})}
                 for tr in preview["tracks"]
             ]
             pending = {tr["number"] for tr in selected_tracks}
@@ -3200,6 +3168,7 @@ async def download_mornye(
                         {tr["number"] for tr in attempt_tracks} & pending, kind, reporter,
                         tidal_tracks=tidal_tracks, tidal_paths=tidal_paths,
                         strict_single=tidal and bool(candidate.get("atmos_evidence")),
+                        album_scan=provider == "ext:amazon" and use_album_source,
                     )
                     for tr in matched.values():
                         reporter.status(str(tr["number"]), "Finalizzazione e validazione")
