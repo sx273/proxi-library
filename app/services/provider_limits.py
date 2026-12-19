@@ -1,5 +1,6 @@
 """Persistent Retry-After deadlines shared by the scheduler and Mornye 2.3.6."""
 
+import logging
 import math
 import os
 import re
@@ -13,6 +14,7 @@ from types import SimpleNamespace
 _PREFIX = ".proxi-until-"
 _LOCK = threading.RLock()
 _live = {}
+logger = logging.getLogger("proxi-library.limits")
 
 
 def _root():
@@ -97,7 +99,7 @@ def until(provider):
         return max(_until(key, now), _until("global", now) if key != "global" else 0)
 
 
-def observe(provider, error, *, status=None, retry_after=None):
+def observe(provider, error, *, status=None, retry_after=None, reported=False, origin="python"):
     """Record only timing and provider scope, never raw errors, URLs or headers."""
     response = getattr(error, "response", None)
     if response is None:
@@ -115,17 +117,30 @@ def observe(provider, error, *, status=None, retry_after=None):
         if match:
             retry_after = match[1]
     now = time.time()
+    original_deadline = getattr(error, "_proxi_retry_deadline", None)
+    if original_deadline is None and hasattr(response, "extensions"):
+        original_deadline = response.extensions.get("proxi_retry_deadline")
     delay = retry_seconds(retry_after, now)
     if delay is None:
         delay = {429: 60, 502: 5, 503: 15}.get(status, 0)
-    if not delay:
+    deadline = original_deadline if original_deadline is not None else now + delay
+    if deadline <= now:
         return 0
     with _LOCK:
         key = _scope(provider)
         directory = _directory(key)
-        _save(directory, now + delay)
-        _live[directory] = max(_live.get(directory, 0), time.monotonic() + delay)
-    return delay
+        if reported and original_deadline is None and not headers and (expiry := _until(key, now)) > now:
+            return expiry - now
+        if hasattr(response, "extensions"):
+            response.extensions["proxi_retry_deadline"] = deadline
+        _save(directory, deadline)
+        _live[directory] = max(_live.get(directory, 0), time.monotonic() + deadline - now)
+    if os.environ.get("PROXI_" + ("AMAZON" if key == "amazon" else "APPLE") + "_ATMOS_TRACE") == "1":
+        logger.info("Provider limit provider=%s origin=%s status=%s header=%s deadline=%.3f",
+                    key, origin, status, "relative" if retry_after is not None and
+                    re.fullmatch(r"[0-9.]+", str(retry_after)) else
+                    "date" if retry_after is not None else "absent", deadline)
+    return deadline - now
 
 
 def _install_http_guard(client_class):
@@ -147,8 +162,13 @@ def _install_http_guard(client_class):
 
     def guarded_status(client, response):
         if response.status_code in (429, 502, 503) or response.headers.get("Retry-After"):
-            observe(scope(client), response)
-        return check(client, response)
+            observe(scope(client), response, origin="http")
+        try:
+            return check(client, response)
+        except Exception as error:
+            if "proxi_retry_deadline" in response.extensions:
+                error._proxi_retry_deadline = response.extensions["proxi_retry_deadline"]
+            raise
 
     def guarded_wait(client, state):
         if until(scope(client)) and state.outcome and state.outcome.failed:
@@ -175,7 +195,9 @@ def install():
         original = limiter.cooldown_after_429
 
         def cooldown(error, *, fallback_s=60.0, maximum_s=900.0):
-            delay = observe("global", error, status=429) or fallback_s
+            delay = observe("global", error, status=429, reported=True, origin="native_cooldown")
+            if not delay:
+                return 0
             return original(SimpleNamespace(retry_after=delay), fallback_s=fallback_s,
                             maximum_s=max(maximum_s, delay))
 

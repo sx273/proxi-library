@@ -25,7 +25,8 @@ TITLES = ["Getting Older", "I Didn't Change My Number", "Billie Bossa Nova", "my
           "Happier Than Ever", "Male Fantasy"]
 
 
-@pytest.mark.parametrize("case", ["full", "partial", "invalid", "pause", "exhausted", "publication"])
+@pytest.mark.parametrize("case", ["full", "partial", "invalid", "pause", "exhausted", "publication",
+                                  "apple_paused", "global"])
 def test_atmos_reconciliation(monkeypatch, tmp_path, case):
     from mornye import AsyncMornye
     from mornye.application.download_engine import MornyeDownloader
@@ -55,6 +56,9 @@ def test_atmos_reconciliation(monkeypatch, tmp_path, case):
     monkeypatch.setattr(main, "DATABASE_FILE", data / "jobs.db")
     monkeypatch.setattr(main, "DATA_DIR", data)
     monkeypatch.setattr(main, "MUSIC_ROOT", library)
+    monkeypatch.setattr(main, "_library_index", main.intelligence.LibraryIndex(
+        data / "library-intelligence.sqlite3", lambda: [library], main._parse_audio_path,
+    ))
     monkeypatch.setattr(main, "_queue_wakeup", asyncio.Event())
     main._ensure_storage()
     queue = main._download_queue()
@@ -67,6 +71,27 @@ def test_atmos_reconciliation(monkeypatch, tmp_path, case):
     backoff = root / "signed_sessions" / f".fixture-{digest}.auth-backoff.json"
     backoff.parent.mkdir(exist_ok=True)
     now = time.time()
+    diagnostics = []
+    if case == "global":
+        main.provider_limits.observe("global", "HTTP 429 Retry-After: 50212")
+    if case in {"partial", "invalid"}:
+        apple = root / "extensions/apple-music"
+        apple.mkdir()
+        (apple / "manifest.json").write_text("{}")
+    if case == "apple_paused":
+        logger = main.mornye_service.logger
+        log_info = logger.info
+
+        def capture(message, *args, **kwargs):
+            diagnostics.append(message % args)
+            log_info(message, *args, **kwargs)
+
+        monkeypatch.setattr(logger, "info", capture)
+        for provider in ("apple-music", "tidal-web"):
+            extension = root / "extensions" / provider
+            extension.mkdir()
+            (extension / "manifest.json").write_text("{}")
+        main.provider_limits.observe("apple-music", "HTTP 429 Retry-After: 50212")
     album = "Happier Than Ever"
     tracks = [{"number": n, "title": title, "artist": "Billie Eilish", "duration_ms": 400,
                "isrc": f"USABC21000{n:02}", "url": f"https://music.apple.com/it/song/test/{100000+n}"}
@@ -75,6 +100,21 @@ def test_atmos_reconciliation(monkeypatch, tmp_path, case):
                  "item": {"album_url": "https://open.spotify.com/album/1xcWRxlgPGOEhzSeDUB0pS"},
                  "preview": {"title": album, "album": album, "artist": "Billie Eilish", "tracks": tracks},
                  "album_edition": {"tags": {"ALBUM": album}, "tracks": {}}}
+    if case == "apple_paused":
+        candidate["mornye_sources"] = {str(track["number"]): {"external_url": track["url"]} for track in tracks}
+        for track in tracks:
+            track["url"] = candidate["item"]["album_url"]
+        candidate["atmos_evidence"] = {"tracks": {}}
+        candidate["complete_tracklist"] = True
+
+        async def unexpected_amazon_resolution(*args, **kwargs):
+            pytest.fail("L'album deve restare sulla sorgente Spotify nativa")
+
+        async def no_tidal_resolution(*args, **kwargs):
+            return {}
+
+        monkeypatch.setattr(main.mornye_service, "_amazon_atmos_sources", unexpected_amazon_resolution)
+        monkeypatch.setattr(main.mornye_service, "_resolve_tidal_tracks", no_tidal_resolution)
     numbers = list(range(1, 17))
     job = {"id": case, "format": "atmos", "service": "proxi-mornye", "status": "queued",
            "track_numbers": numbers, "selection": case, "destination": str(library),
@@ -109,7 +149,7 @@ def test_atmos_reconciliation(monkeypatch, tmp_path, case):
         install(src, dst)
 
     monkeypatch.setattr(audio_publication, "_install", flaky)
-    missing = [3, 10, 15] if case == "invalid" else [15, 16]
+    missing = {"invalid": [3, 10, 15], "apple_paused": [2, 7, 10, 13, 15]}.get(case, [15, 16])
 
     async def external(self, request, **kwargs):
         config = request.config
@@ -131,7 +171,7 @@ def test_atmos_reconciliation(monkeypatch, tmp_path, case):
 
         async def deliver(n):
             await asyncio.sleep(0)
-            if (suspend or (first and case == "partial")) and n in missing:
+            if (suspend or (first and case in {"partial", "apple_paused"})) and n in missing:
                 return
             path = config.output.directory / f"{n:02} - {TITLES[n-1].replace(' ', '_')}.m4a"
             shutil.copyfile(plain, path)
@@ -160,6 +200,8 @@ def test_atmos_reconciliation(monkeypatch, tmp_path, case):
         return []
 
     async def album_runner(self, source, **kwargs):
+        assert self._opts.extension_quality["amazon"] == "eac3"
+        assert not self._opts.allow_fallback
         request = DownloadRequest(sources=[source], config=MornyeConfig.from_legacy_options(self._opts))
         batch = await external(self, request)
         results = list(batch.succeeded)
@@ -181,6 +223,16 @@ def test_atmos_reconciliation(monkeypatch, tmp_path, case):
             await main._job_tasks[case]
             return queue.get(case)[0]
         state = await execute()
+        if case == "global":
+            assert state["status"] == "paused" and not state["files"]
+            assert 50212 <= state["resume_at"] - now < 50213
+            assert all(row["scope"] == "global" for row in state["pause"]["sources"])
+            return
+        if case == "apple_paused":
+            assert 50212 <= main.provider_limits.until("apple-music") - now < 50213
+            diagnostic = "\n".join(diagnostics)
+            assert "fallback=ext:tidal-web" in diagnostic
+            assert "fallback=ext:apple-music" not in diagnostic
         if case == "publication":
             assert state["pause_reason"] == "publication", state
             assert len(faults) == 2
@@ -210,9 +262,13 @@ def test_atmos_reconciliation(monkeypatch, tmp_path, case):
         assert not list(data.rglob("validated.json"))
 
     asyncio.run(run())
+    if case == "global":
+        assert calls == []
+        return
     expected = [("ext:amazon", numbers)]
     if case not in {"full", "publication"}:
-        provider = "ext:amazon" if case in {"pause", "exhausted"} else "apple"
+        provider = "ext:amazon" if case in {"pause", "exhausted"} else (
+            "ext:tidal-web" if case == "apple_paused" else "apple")
         # A renewed suspension on 15 must prevent the next request for 16.
         expected.extend((provider, [n]) for n in (missing[:1] if case == "exhausted" else missing))
     assert calls == expected

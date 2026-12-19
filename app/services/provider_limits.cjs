@@ -41,6 +41,16 @@ function install(transport, directory) {
       const expiry = Number.isFinite(when) ? when : now + fallback;
       if (expiry <= now) return;
       local = Math.max(local, expiry);
+      const provider = path.basename(directory);
+      const trace = {amazon: "PROXI_AMAZON_ATMOS_TRACE", "apple-music": "PROXI_APPLE_ATMOS_TRACE"}[provider];
+      if (trace && process.env[trace] === "1") {
+        const serverTime = Date.parse(response.headers.date);
+        process.stderr.write("[proxi-limits] " + JSON.stringify({
+          provider, origin: "bridge_http", status: response.statusCode,
+          header: /^\d+$/.test(header) ? "relative" : Number.isFinite(when) ? "date" : "absent",
+          observed: now, serverTime: Number.isFinite(serverTime) ? serverTime : null, expiry
+        }) + "\n");
+      }
       try {
         fs.writeFileSync(path.join(directory, prefix + expiry), "", {flag: "wx"});
       } catch (error) {

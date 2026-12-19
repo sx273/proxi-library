@@ -1,7 +1,9 @@
 """Album-level tags derived from the edition selected in the catalogue."""
 
+import json
 import re
 import unicodedata
+from contextlib import closing
 from pathlib import Path
 from uuid import UUID
 
@@ -29,6 +31,7 @@ _FIELDS = {
     "DISCOGS_RELEASE_ID": (),
     "ALBUMARTISTSORT": ("album_artist_sort",),
     "ALBUMSORT": ("album_sort",),
+    "ALBUMVERSION": ("album_version",),
 }
 _MP4 = {
     "ALBUM": "©alb", "ALBUMARTIST": "aART", "DATE": "©day",
@@ -70,6 +73,84 @@ def _text(value) -> str:
 
 def _track_key(value: str) -> str:
     return " ".join(re.sub(r"[\W_]+", " ", unicodedata.normalize("NFKC", value).casefold()).split())
+
+
+def canonical_edition(index, candidate):
+    """Freeze album tags separately from catalogue and recording metadata."""
+    preview = candidate["preview"]
+    item = candidate["item"]
+    edition = candidate.get("album_edition")
+    tracks = preview["tracks"]
+    references = {ref for url in [item.get("album_url")] if (ref := library.reference(url, "album"))}
+    if candidate["kind"] == "album":
+        references.update(ref for key in ("url", "external_url")
+                          if (ref := library.reference(item.get(key), "album")))
+    elif len(tracks) == 1:
+        track = tracks[0]
+        source = candidate.get("mornye_sources", {}).get(str(track["number"]), {})
+        ref = library.reference(source.get("album_url") or track.get("album_url"), "album")
+        if ref:
+            references.add(ref)
+    fields = edition["tags"] if edition else {}
+    title = _track_key(fields.get("ALBUM") or preview.get("album") or "")
+    artist = _track_key(fields.get("ALBUMARTIST") or preview.get("artist") or "")
+    date = fields.get("DATE", "")
+    barcode = fields.get("BARCODE", "")
+    barcode = barcode.zfill(14) if barcode.isdecimal() and len(barcode) in (8, 12, 13, 14) else ""
+    positions = edition["tracks"] if edition else {}
+    layout = [
+        [positions[t["number"]].get("disc_number"), positions[t["number"]].get("track_number"),
+         _track_key(t["title"]), _key(t.get("isrc") or "")]
+        for t in tracks if t["number"] in positions
+    ] if candidate.get("complete_tracklist") else []
+    if not title or not (references or (artist and layout and (barcode or date))):
+        return edition
+
+    index.initialize()
+    with closing(index.connect(write=True)) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        rows = db.execute(
+            "SELECT id,data FROM album_editions WHERE title=?", (title,),
+        )
+        matches = []
+        for row in rows:
+            record = json.loads(row["data"])
+            same_ref = bool(references.intersection(record["references"]))
+            if not same_ref and (artist != record["artist"] or not layout or not record["layout"]):
+                continue
+            version = fields.get("ALBUMVERSION")
+            recorded_version = record["tags"].get("ALBUMVERSION")
+            if version and recorded_version and _track_key(version) != _track_key(recorded_version):
+                continue
+            if (layout and record["layout"] and
+                    [t[:3] for t in layout] != [t[:3] for t in record["layout"]]):
+                continue
+            if date and record["date"] and not (date.startswith(record["date"]) or record["date"].startswith(date)):
+                continue
+            if barcode and record["barcode"] and barcode != record["barcode"]:
+                continue
+            if (same_ref or (barcode and barcode == record["barcode"]) or
+                    (date and date == record["date"] and layout == record["layout"] and all(t[3] for t in layout))):
+                matches.append((row["id"], record))
+        if len(matches) == 1:
+            row_id, record = matches[0]
+            merged = sorted(references.union(record["references"]))
+            if merged != record["references"]:
+                record["references"] = merged
+                db.execute("UPDATE album_editions SET data=? WHERE id=?", (json.dumps(record), row_id))
+            return {"tags": record["tags"], "tracks": positions, "path": record["path"]}
+        if fields and len(matches) == 0:
+            # A syntactically valid UUID alone does not establish a release
+            # identity. Keep provider metadata intact outside publication.
+            tags = {**fields, **{key: "" for key in _FIELDS if key.startswith("MUSICBRAINZ")}}
+            path = {"album": preview.get("album") or preview.get("title"),
+                    "artist": preview.get("artist")}
+            record = {"references": sorted(references), "artist": artist, "date": date, "barcode": barcode,
+                      "layout": layout, "tags": tags, "path": path}
+            db.execute("INSERT INTO album_editions(title,artist,data) VALUES (?,?,?)",
+                       (title, artist, json.dumps(record)))
+            return {"tags": tags, "tracks": positions, "path": path}
+    return edition
 
 
 def match_edition_tracks(
@@ -138,6 +219,16 @@ def match_edition_tracks(
     return matched
 
 
+def album_tag_field(key, mp4):
+    if mp4 and key in _MP4.values():
+        return next(field for field, atom in _MP4.items() if atom == key)
+    if mp4 and not key.startswith("----:"):
+        return None
+    key = _key(key.rsplit(":", 1)[-1])
+    return next((field for field, aliases in _FIELDS.items()
+                 if key in {_key(name) for name in (field, *aliases)}), None)
+
+
 def apply_album_tags(audio, fields: dict, track: dict) -> bool:
     """Apply the edition tags on an open FLAC or MP4 object, leaving track credits intact."""
     if audio.tags is None:
@@ -172,7 +263,7 @@ def apply_album_tags(audio, fields: dict, track: dict) -> bool:
         assign(target, [value.encode("utf-8") if mp4 and target.startswith("----:") else value] if value else None)
 
     for number, total, atom in (("track_number", "track_total", "trkn"), ("disc_number", "disc_total", "disk")):
-        if mp4 and not track.get(number):
+        if not track.get(number):
             # Keep native numbering when the catalogue omitted this position.
             continue
         current = track[number]

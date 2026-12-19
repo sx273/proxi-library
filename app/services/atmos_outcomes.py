@@ -14,6 +14,8 @@ def classify(reason):
         code = "temporary_gateway"
     elif status == 429:
         code = "rate_limited"
+    elif status == 428 or re.search(r"\bVERIFY_REQUIRED\b", message, re.I):
+        code = "verification"
     elif status == 404:
         code = "media_not_found" if re.search(r"\b(?:media|manifest|audio source)\b|/dl/", message, re.I) else "not_found"
     elif message.casefold() in _EXPLICIT_UNAVAILABLE:

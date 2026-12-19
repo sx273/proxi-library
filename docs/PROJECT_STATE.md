@@ -182,3 +182,48 @@ In Mornye 2.3.6 un URL album è una sola sorgente. Il LegacyDownloadAdapter espo
 Su ZimaOS verificare Happier Than Ever e Getting Older con le estensioni installate e un vero flusso JOC. Confrontare i riepiloghi per job, controllare le ricevute e verificare il countdown in caso di sospensione spontanea. Non è dimostrata la parità reale con newEngine.
 
 Esito finale del blocco mirato Docker offline con le utility locali e immagine esistente: 234 test Python superati, 41 esclusi dal filtro, 20 avvisi e 14 test JavaScript superati. Controlli sintattici Python e JavaScript e git diff --check superati. Log locale in /tmp/proxi-combined2.log.
+
+## Stabilizzazione Atmos e identità album · baseline cedbe71
+
+L'utente ha verificato in produzione la pubblicazione di tutti gli 11 file Amazon trasferiti per Happier Than Ever. Restano da verificare la risoluzione e la disponibilità reale delle tracce 02, 07, 10, 13 e 15. Il confronto con newEngine 2b2b5b6 e 53bfda3 mostra la stessa richiesta Amazon nativa in qualità eac3 e una sostituzione preventiva dell'URL album aggiunta in newEngine-ui. Per gli album la richiesta Amazon torna a usare la sorgente di catalogo originale. Il matching, la scansione integrativa, i controlli JOC/dec3 e la pubblicazione per provider restano quelli della riconciliazione verificata. I riferimenti individuali di catalogo attraversano SQLite in un campo separato dalla preview pubblica e dai tag di pubblicazione.
+
+Un provider sospeso viene saltato e il fallback considera le sorgenti successive. Il job conserva quanto pubblicato e riconcilia ogni lotto prima di calcolare le tracce ancora richieste. Una sospensione globale blocca il ciclo. Il job registra esiti per provider, traccia e generazione. Quando il report non permette di collegare un errore a una traccia, la traccia conserva causa sconosciuta. Il codice HTTP 428 VERIFY_REQUIRED è distinto da 404, 429 e timeout. La sospensione del gateway usa la scadenza assoluta quando disponibile. Le notifiche ritardate in Python riusano la scadenza acquisita dal trasporto o dal bridge. Il momento e l'origine del Retry-After Apple delle 00:00 UTC restano da accertare.
+
+L'indice SQLite conserva i tag album canonici indipendentemente da volume e provider. Si riusa un riferimento pubblico della stessa edizione, oppure si confrontano artista album e struttura con barcode o data e intera sequenza di ISRC concordanti. L'associazione ambigua resta esclusa. Gli UUID MusicBrainz non verificati restano nella metadata di ricerca quando presenti. La finalizzazione li esclude dai tag canonici, che vengono applicati senza cambiare i riferimenti usati dal downloader, i crediti, gli ISRC o i numeri della registrazione. Il Navidrome disponibile in produzione e i tag originali SILK ROAD/PASSI restano da acquisire. Il valore predefinito del PID album usa MusicBrainz con ripiego su artista album, album e versione. Prima di 0.65.0 il ripiego includeva anche la data. Il valore effettivo è configurabile per libreria. [Documentazione Navidrome](https://www.navidrome.org/docs/usage/configuration/persistent-ids/)
+
+### Verifiche locali
+
+Suite completa nell'immagine locale `proxi-library-phase11:verify` con Mornye 2.3.6 e rete disabilitata. Superati 281 test Python e 14 JavaScript. L'unico fallimento, `test_artist_navigation_and_edge_to_edge_panels`, è stato riprodotto su una copia di `cedbe71`. Chromium osserva uno sfondo bianco al posto del grigio previsto all'avvio. Il test è rimasto nella suite. Passati anche tre test mirati successivi su errori misti e riparazione FLAC/M4A con rifiuto del rapporto obsoleto. Controlli sintattici e `git diff --check` superati.
+
+La fixture Amazon usa Spotify all'ingresso del DownloadService nativo in eac3, pubblica 11 tracce e passa solo le cinque mancanti a Tidal con Apple sospesa per 50.212 secondi. Una sospensione globale con lo stesso intervallo impedisce tutte le richieste. Nei casi positivi la fixture Atmos simula JOC e ComplexityIndex, mentre associazione, pacchetti, decodifica, dec3 e pubblicazione sono effettivi. La fixture di riparazione misura i pacchetti E-AC-3 e verifica idempotenza e sidecar. Il raggruppamento effettivo in Navidrome non è stato eseguito perché manca un'istanza locale.
+
+### Diagnostica successiva su ZimaOS
+
+Dopo un rilascio autorizzato, impostare `PROXI_AMAZON_ATMOS_TRACE=1` e `PROXI_APPLE_ATMOS_TRACE=1` nell'ambiente del servizio per una singola verifica. La diagnosi della risoluzione ASIN nativa dettagliata usa una richiesta per traccia. Riprodurre il job album per il riepilogo di riconciliazione e, solo se necessario, selezionare singolarmente le tracce irrisolte in un tentativo autorizzato. Il bridge e Python riportano stato, provenienza e scadenza quando disponibili. Un limite osservato alla mezzanotte UTC da solo non identifica una quota giornaliera. Rimuovere le variabili al termine.
+
+```bash
+docker logs --since 30m proxi-library-mornye-ui 2>&1 |
+  grep -E 'Amazon Atmos trace|Apple Atmos trace|Provider limit|\[proxi-limits\]|Atmos job='
+docker exec navidrome navidrome --version
+```
+
+Per Navidrome, sostituire `navidrome` con il nome effettivo del container e controllare il PID album effettivo nella configurazione globale e della libreria.
+
+### Riparazione assistita dei tag
+
+La CLI confronta una sola cartella album indicizzata con le edizioni canoniche già registrate. Richiede un abbinamento univoco di album, posizione, titolo e ISRC. Il rapporto include file esclusi, certezza, edizione e differenze previste. Conservare il rapporto in `docs/private/`. Con storage disponibile e indicizzato, il dry-run si esegue così.
+
+```bash
+mkdir -p docs/private
+docker exec proxi-library-mornye-ui python -m app.services.repair_album_tags \
+  --album-dir '/music/Artists/Artista/SILK ROAD' > docs/private/album-repair.json
+```
+
+Dopo aver esaminato il rapporto, `--apply` richiede un'autorizzazione separata per la libreria reale. Il comando usa lo stesso rapporto anche per riprendere un intervento interrotto. Eseguire senza altri editor di tag attivi sulla cartella.
+
+```bash
+docker exec -i proxi-library-mornye-ui python -m app.services.repair_album_tags \
+  --apply /dev/stdin < docs/private/album-repair.json
+```
+
+I file originali e il registro sono in `.proxi-album-repair/<id-rapporto>/` sul volume originale. L'applicazione confronta impronte, decodifica, hash del flusso e configurazione dec3 per E-AC-3 prima della sostituzione per file. Controlla copertine e tag della registrazione, lascia intatti i sidecar, aggiorna ricevute e indice. Le edizioni prive di evidenze sufficienti richiedono una verifica manuale prima di qualsiasi modifica.

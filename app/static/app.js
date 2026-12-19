@@ -2157,11 +2157,23 @@ function suspensionRemaining(state, until) {
   return Math.max(0, (until - state.server_time) * 1000 - (performance.now() - state.checked));
 }
 
+function currentSuspensions(state) {
+  const active = state?.sources?.filter(({ until }) => !until || suspensionRemaining(state, until)) || [];
+  let global = false;
+  return active.filter(({ scope }) => {
+    if (scope !== "global") return true;
+    if (global) return false;
+    global = true;
+    return true;
+  });
+}
+
 function pauseText(state) {
   if (state?.reason === "publication") return "Pubblicazione locale sospesa.";
   if (state?.reason === "storage") return "In attesa del volume o di spazio disponibile.";
-  if (!state?.sources.length) return "Tempo residuo non disponibile.";
-  return state.sources.map(({ provider, until, reason, scope }) => {
+  const active = currentSuspensions(state);
+  if (!active.length) return state?.sources?.length ? "Verifica disponibilità…" : "Tempo residuo non disponibile.";
+  return active.map(({ provider, until, reason, scope }) => {
     const cause = { verification: "Verifica sospesa", rate_limited: "Limite richieste",
       circuit: "Circuit breaker", temporary_gateway: "Errore temporaneo", timeout: "Timeout" }[reason];
     const name = [scope === "global" ? "Tutti i provider" : providerNames[provider] || provider, cause].filter(Boolean).join(" · ");
@@ -2226,14 +2238,14 @@ function renderMenuSuspensions() {
   const mainNotice = confirmDialog.querySelector("#downloadPauseNotice");
   const pickerNotice = confirmDialog.querySelector("#formatPauseNotice");
   if (mainNotice) {
-    const lines = formats.filter((format) => menuSuspensions.get(format)?.sources?.length)
+    const lines = formats.filter((format) => currentSuspensions(menuSuspensions.get(format)).length)
       .map((format) => `${format === "atmos" ? "Atmos" : "FLAC"} · ${pauseText(menuSuspensions.get(format))}`);
     mainNotice.hidden = !lines.length;
     mainNotice.textContent = lines.join("\n");
     if (pickerNotice) {
       const current = confirmPendingFormat && menuSuspensions.get(confirmPendingFormat);
-      pickerNotice.hidden = !(current?.sources?.length || lines.length);
-      pickerNotice.textContent = current?.sources?.length ? pauseText(current) : lines.join("\n");
+      pickerNotice.hidden = !(currentSuspensions(current).length || lines.length);
+      pickerNotice.textContent = currentSuspensions(current).length ? pauseText(current) : lines.join("\n");
     }
   }
 }

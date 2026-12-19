@@ -1315,6 +1315,7 @@ class JobReporter:
         self._transfer_samples = {}
         self.generation = job.get("generation", 0)
         self.native_transfers = set()
+        self.album_index = _library_index
         self.atmos_job_id = job.get("id")
         self.resume_provider = job.get("resume_provider")
 
@@ -1371,6 +1372,9 @@ class JobReporter:
 
     def note_atmos_outcome(self, outcome: dict[str, Any]) -> None:
         self.job["atmos_outcome"] = outcome
+        history = self.job.setdefault("atmos_attempts", [])
+        history.extend({**attempt, "generation": self.generation} for attempt in outcome["attempts"])
+        del history[:-12]
 
     def mornye_circuit_wait(self, providers: tuple[str, ...], seconds: float) -> None:
         if self.job.get("status") != "downloading" or self.job.get("format") != "flac":
@@ -3603,6 +3607,14 @@ async def _load_candidate_preview(candidate_id: str) -> dict[str, Any]:
         candidate["album_edition"] = mornye_preview.get("album_edition")
         candidate["atmos_evidence"] = mornye_preview.get("atmos_evidence", {})
         candidate["complete_tracklist"] = mornye_preview.get("complete_tracklist", False)
+        candidate["mornye_sources"] = {
+            str(tr["number"]): {
+                key: tr[key] for key in ("url", "external_url", "album_url")
+                if tr.get(key) and (mornye_service._atmos_track_reference(tr[key])
+                                    or intelligence.reference(tr[key], "album"))
+            }
+            for tr in mornye_preview["tracks"]
+        }
         candidate["track_urls"] = track_urls
         candidate["preview_loaded_at"] = time.monotonic()
         return await _preview_with_ownership(candidate_id, candidate)
@@ -3671,7 +3683,8 @@ async def _load_candidate_preview(candidate_id: str) -> dict[str, Any]:
 
 def _mark_cancelled(job: dict[str, Any]) -> None:
     job.update(status="cancelled", error=None)
-    for field in ("manual_verification_requested", "verification_status", "browser_error", "browser_viewer_reason"):
+    for field in ("manual_verification_requested", "verification_status", "browser_error", "browser_viewer_reason",
+                  "pause", "pause_providers", "resume_at", "_circuit_waits", "active_provider"):
         job.pop(field, None)
     for track in job["tracks"].values():
         if track["phase"] not in {"complete", "owned"}:
@@ -3767,7 +3780,8 @@ async def _run_download_serial(job, candidate, control: DownloadControl) -> None
                 download_id=job["id"],
                 requester=job.get("requester"),
             )
-            for field in ("verification_status", "browser_error", "browser_viewer_reason"):
+            for field in ("verification_status", "browser_error", "browser_viewer_reason", "active_provider",
+                          "verification_backoff", "_circuit_waits"):
                 job.pop(field, None)
             if status == "complete":
                 job.pop("atmos_outcome", None)
@@ -3785,15 +3799,16 @@ async def _run_download_serial(job, candidate, control: DownloadControl) -> None
             snapshot = mornye_service.suspended_sources(job["format"])
             providers = exc.providers or [entry["provider"] for entry in snapshot["sources"]]
             if job["format"] == "atmos" and providers:
-                provider = providers[0]
-                job.update(status="paused", error=None, pause_providers=[provider], resume_provider=provider,
-                           suspension_reason=exc.reason, suspended_providers=[provider])
+                deadlines = {row["provider"]: row["until"] for row in snapshot["sources"]}
+                recoverable = [p for p in providers if p in deadlines and p not in job.get("recovered_providers", [])]
+                provider = min(recoverable, key=deadlines.get) if recoverable else providers[0]
+                job.update(status="paused", error=None, pause_providers=providers, resume_provider=provider,
+                           suspension_reason=exc.reason, suspended_providers=providers)
                 job.pop("atmos_outcome", None)
-                pause = job["pause"] = _read_job_pause(job, [provider], snapshot)
+                job["pause"] = _read_job_pause(job, providers, snapshot)
                 if added := [path for path in job["files"] if path not in previous_files]:
                     _invalidate_library_cache(added)
-                if provider not in job.get("recovered_providers", []):
-                    job["resume_at"] = next((row["until"] for row in pause["sources"] if row["until"]), None)
+                job["resume_at"] = deadlines[provider] if recoverable else None
                 for track in job["tracks"].values():
                     if track["phase"] not in {"complete", "owned"}:
                         track.update(phase="waiting", status=f"In attesa di {provider.removeprefix('ext:')}", progress=None)
@@ -3932,10 +3947,11 @@ def _read_job_pause(job, providers, snapshot=None):
     now = time.time()
     sources = []
     recovered = False
+    default_reason = job.get("suspension_reason") or ("verification" if job.get("verification_backoff") else "suspended")
     for provider in providers:
         if provider in active:
             observed[provider] = active[provider]
-            reason = snapshot.get("reasons", {}).get(provider, job.get("suspension_reason", "verification"))
+            reason = snapshot.get("reasons", {}).get(provider, default_reason)
             if reason == "rate_limited" and job.get("suspension_reason") == "temporary_gateway":
                 reason = "temporary_gateway"
             sources.append({"provider": provider, "until": active[provider], "reason": reason,
@@ -3945,7 +3961,7 @@ def _read_job_pause(job, providers, snapshot=None):
         elif provider in observed or provider not in snapshot["available"] or not snapshot["known"]:
             until = observed.get(provider)
             sources.append({"provider": provider, "until": until if until and until > now else None,
-                            "reason": job.get("suspension_reason", "verification")})
+                            "reason": default_reason})
     can_retry = bool(snapshot["known"] and not snapshot["blocked"] and (
         recovered or (providers and not observed and (
             set(providers).issubset(snapshot["available"]) or
@@ -4051,7 +4067,8 @@ async def confirm_download(
     if body and body.requester:
         job["requester"] = body.requester.model_dump(mode="json")
     payload = {key: candidate[key] for key in (
-        "service", "kind", "item", "preview", "track_urls", "album_edition", "atmos_evidence", "complete_tracklist"
+        "service", "kind", "item", "preview", "track_urls", "album_edition", "atmos_evidence",
+        "complete_tracklist", "mornye_sources",
     ) if key in candidate}
     async with _jobs_lock:
         try:
@@ -4095,7 +4112,7 @@ def _job_status_payload(job):
         job["status"] in ("queued", "downloading", "paused") and not (control and control.committing)
     )
     if job["status"] == "paused":
-        pause = _current_pause(job) if job.get("pause_reason") else job["pause"]
+        pause = _current_pause(job)
         payload["pause"] = {**pause, "server_time": time.time()}
     if job["status"] == "downloading" and job.get("verification_status") == "backoff" and job.get("active_provider"):
         pause = _read_job_pause(dict(job), [job["active_provider"]])
@@ -4315,6 +4332,8 @@ async def retry_download(job_id: str) -> dict[str, Any]:
         job["pause"] = _current_pause(job)
         if not job["pause"]["can_retry"]:
             raise HTTPException(409, "Riprova quando la pausa è terminata.")
+        if job["format"] == "atmos" and not job.get("pause_reason"):
+            job.pop("resume_provider", None)
         _reset_retry(job)
         job.pop("recovered_providers", None)
         job.pop("automatic_resume", None)
@@ -4345,15 +4364,16 @@ async def _retry_partial_download(job):
     candidate = record[1] if record else None
     if not candidate:
         raise HTTPException(409, "Edizione originale non più disponibile.")
-    tracks = candidate["preview"]["tracks"]
+    tracks = mornye_service.download_tracks(candidate)
     missing = [
         track for track in tracks
         if str(track["number"]) in job["tracks"]
         and job["tracks"][str(track["number"])]["phase"] != "complete"
     ]
     ownership = await asyncio.to_thread(_track_ownership, missing)
-    owned = {track["number"] for track in ownership if track["ownership"]["status"] == "present"}
     audio_format = job.get("format", "flac")
+    owned = {track["number"] for track in ownership if track["ownership"]["status"] == "present"
+             and audio_format in track["ownership"].get("formats", [audio_format])}
     sources = (mornye_service.atmos_individual_sources(tracks) if audio_format == "atmos"
                else mornye_service.flac_individual_sources(tracks))
     pending = [track["number"] for track in missing if track["number"] not in owned]

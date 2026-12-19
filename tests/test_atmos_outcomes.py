@@ -15,6 +15,7 @@ from app.services import atmos_outcomes, mornye_service as ms
     ("Dolby Atmos is unavailable (HTTP 502 Bad Gateway)", "temporary_gateway"),
     ("HTTP 503 for /dl/tid2", "temporary_gateway"),
     ("HTTP 429 verification failed", "rate_limited"),
+    ("HTTP 428 VERIFY_REQUIRED", "verification"),
     ("verification paused after a failed attempt", "suspended"),
     ("HTTP 401", "authentication"),
     ("Turnstile automatico fallito", "verification"),
@@ -77,6 +78,39 @@ def test_album_or_suspended_provider_does_not_confirm_unavailability():
     attempts = [{"provider": "one", "confirmed": True, "issues": [{"code": "confirmed_unavailable"}]}]
     assert atmos_outcomes.aggregate(attempts, ["one"], single=False)["code"] == "unknown"
     assert atmos_outcomes.aggregate(attempts, ["one", "two"], single=True)["code"] == "unknown"
+
+
+def test_album_failures_are_attributed_only_to_correlated_tracks(monkeypatch, tmp_path):
+    album = "https://open.spotify.com/album/1xcWRxlgPGOEhzSeDUB0pS"
+    tracks = [{"number": n, "title": f"Track {n}", "url": f"https://open.spotify.com/track/{n:022d}"}
+              for n in range(1, 5)]
+    candidate = {"kind": "album", "item": {"album_url": album},
+                 "preview": {"title": "Album", "artist": "Artist", "tracks": tracks}}
+    monkeypatch.setattr(ms, "_ensure_valid_registry_settings", lambda: None)
+    monkeypatch.setattr(ms, "_signed_session_scope", lambda _: None)
+    monkeypatch.setattr(ms, "suspended_sources", lambda _: {"sources": []})
+    source_issues = ["HTTP 404", "HTTP 428 VERIFY_REQUIRED", "HTTP 429"]
+    calls = []
+
+    async def no_apple_match(*args, **kwargs):
+        return None
+
+    async def download(**kwargs):
+        provider = kwargs["services"][0]
+        calls.append(provider)
+        failures = [SimpleNamespace(source=t["url"], reason=reason)
+                    for t, reason in zip(tracks, source_issues)] if provider == "ext:amazon" else []
+        return SimpleNamespace(failed=failures, succeeded=[]), []
+
+    monkeypatch.setattr(ms, "_resolve_apple_music_url", no_apple_match)
+    monkeypatch.setattr(ms, "_run_mornye_download_request", download)
+    reporter = MagicMock()
+    with pytest.raises(ms.VerificationPaused):
+        asyncio.run(ms.download_mornye(candidate, [1, 2, 3, 4], tmp_path, "atmos", reporter))
+    assert calls == ms.ATMOS_SERVICES
+    results = reporter.note_atmos_outcome.call_args.args[0]["attempts"][0]["tracks"]
+    assert {number: result["code"] for number, result in results.items()} == {
+        1: "not_found", 2: "verification", 3: "rate_limited", 4: "unknown"}
 
 
 def test_invalid_joc_has_its_own_category(monkeypatch, tmp_path):

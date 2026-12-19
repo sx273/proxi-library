@@ -439,7 +439,7 @@ def test_atmos_publication_after_fallbacks(monkeypatch, tmp_path, outcome, count
             ), paths
         if outcome == "cancel":
             reporter.check_cancelled = cancel
-        if outcome == "suspension":
+        if outcome == "suspension" and provider == "ext:apple-music":
             raise RuntimeError("verification paused after a failed attempt")
         raise ValueError("fallback fallito")
 
@@ -460,7 +460,8 @@ def test_atmos_publication_after_fallbacks(monkeypatch, tmp_path, outcome, count
     if outcome == "suspension":
         with pytest.raises(ms.VerificationPaused) as pause:
             asyncio.run(run)
-        assert pause.value.providers == ["ext:apple-music"] and len(calls) == 2
+        assert pause.value.providers == ["ext:apple-music"]
+        assert calls == ["ext:amazon", "ext:apple-music", "ext:tidal-web"]
         saved = list(map(str, library.rglob("*.m4a")))
     else:
         saved = asyncio.run(run)
@@ -468,7 +469,7 @@ def test_atmos_publication_after_fallbacks(monkeypatch, tmp_path, outcome, count
     assert set(map(Path, saved)) == set(library.rglob("*.m4a"))
     assert all(Path(path).with_suffix(".lrc").read_text().strip() == "[00:10.99]Parola" for path in saved)
     assert [int(key) for key, ok, _ in reporter.finished if ok] == list(range(1, count + 1))
-    assert len(calls) == {"complete": 1, "suspension": 2}.get(outcome, 3)
+    assert len(calls) == (1 if outcome == "complete" else 3)
 
     index = ms.intelligence.LibraryIndex(
         tmp_path / "library.sqlite", lambda: [library], lambda parts: ("", "", parts[-1]),
@@ -534,10 +535,9 @@ def test_shared_verification_backoff_skips_only_matching_gateway(monkeypatch, tm
         {"create_file": "verified.m4a"},
     ])
     reporter = _DummyReporter()
-    with pytest.raises(ms.VerificationPaused) as pause:
-        asyncio.run(ms.download_mornye(_sample_candidate(), [1], tmp_path, "atmos", reporter))
-    assert pause.value.providers == ["ext:amazon"]
-    assert [call["services"] for call in calls] == [["ext:amazon"]]
+    saved = asyncio.run(ms.download_mornye(_sample_candidate(), [1], tmp_path, "atmos", reporter))
+    assert len(saved) == 1
+    assert [call["services"] for call in calls] == [["ext:amazon"], ["ext:tidal-web"]]
 
 
 def test_enhanced_lyrics_keep_spacing_metadata_and_crlf(tmp_path):

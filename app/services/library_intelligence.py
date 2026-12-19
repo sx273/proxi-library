@@ -334,6 +334,12 @@ class LibraryIndex:
                 """)
             elif version != 1:
                 raise sqlite3.DatabaseError("Unsupported library index version")
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS album_editions (
+                    id INTEGER PRIMARY KEY, title TEXT NOT NULL, artist TEXT NOT NULL, data TEXT NOT NULL
+                )
+            """)
+            db.execute("CREATE INDEX IF NOT EXISTS album_editions_name ON album_editions(title, artist)")
 
     def connect(self, write=False):
         db = sqlite3.connect(self.path if write else self.path.as_uri() + "?mode=ro",

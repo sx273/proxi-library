@@ -53,7 +53,7 @@ _NEXT = {b"moov": b"trak", b"trak": b"mdia", b"mdia": b"minf",
          b"minf": b"stbl", b"stbl": b"stsd", b"stsd": b"ec-3"}
 
 
-def _rewrite_boxes(data, parent, complexity):
+def _rewrite_boxes(data, parent, complexity, configurations=None):
     prefix = 0
     if parent == b"stsd":
         prefix = 8  # FullBox and entry_count
@@ -72,10 +72,14 @@ def _rewrite_boxes(data, parent, complexity):
         end = offset + size
         payload = data[offset + header:end]
         if parent in (b"ec-3", b"wave") and kind == b"dec3":
-            result.extend(_box(kind, _dec3(payload, complexity), header))
+            if configurations is not None:
+                configurations.append(payload)
+                result.extend(data[offset:end])
+            else:
+                result.extend(_box(kind, _dec3(payload, complexity), header))
             count += 1
         elif kind == _NEXT.get(parent) or (parent == b"ec-3" and kind == b"wave"):
-            rewritten, matches = _rewrite_boxes(payload, kind, complexity)
+            rewritten, matches = _rewrite_boxes(payload, kind, complexity, configurations)
             result.extend(_box(kind, rewritten, header) if rewritten != payload else data[offset:end])
             count += matches
         else:
@@ -84,7 +88,7 @@ def _rewrite_boxes(data, parent, complexity):
     return bytes(result), count
 
 
-def _movie(path, complexity):
+def _movie(path, complexity, configurations=None):
     end = path.stat().st_size
     with path.open("rb") as stream:
         offset = 0
@@ -101,7 +105,7 @@ def _movie(path, complexity):
                     raise ValueError("Struttura moov non supportata")
                 stream.seek(offset)
                 original = stream.read(size)
-                payload, count = _rewrite_boxes(original[header:], kind, complexity)
+                payload, count = _rewrite_boxes(original[header:], kind, complexity, configurations)
                 if count != 1:
                     raise ValueError(f"Atteso un box dec3 E-AC-3, trovati {count}")
                 movie = offset, original, _box(kind, payload, header)
@@ -109,6 +113,12 @@ def _movie(path, complexity):
     if movie is None:
         raise ValueError("Box moov mancante")
     return (*movie, end, relocatable)
+
+
+def dec3_configuration(path):
+    configurations = []
+    _movie(path, None, configurations)
+    return configurations[0]
 
 
 def patch_dec3(path, complexity):
@@ -138,7 +148,7 @@ def _audio_copy(path, *output):
 def audio_packet_hash(path: Path) -> str:
     digest = _audio_copy(path, "-f", "streamhash", "-hash", "sha256", "-")
     if len(digest.splitlines()) != 1 or "SHA256=" not in digest:
-        raise ValueError("Hash del flusso E-AC-3 singolo assente")
+        raise ValueError("Hash del flusso audio singolo assente")
     return digest
 
 

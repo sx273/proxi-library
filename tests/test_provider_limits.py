@@ -65,6 +65,29 @@ def test_native_limiter_holds_internal_attempts_and_restores_global_deadline(clo
         limits._live.clear()
 
 
+def test_retry_after_report_and_native_cooldown_reuse_original_deadline(clock, monkeypatch):
+    import httpx
+    from mornye.core import rate_limiting
+    from mornye.core.http import AsyncHttpClient
+    from mornye.core.errors import RateLimitedError
+
+    start = clock[0]
+    response = httpx.Response(429, headers={"Retry-After": "50212"})
+    limiter = rate_limiting.DownloadRateLimiter()
+    monkeypatch.setattr(rate_limiting, "download_rate_limiter", limiter)
+    limits.install()
+    client = AsyncHttpClient("ext:apple-music")
+    with pytest.raises(RateLimitedError) as error:
+        client._raise_for_status(response)
+    clock[0] += 289
+    limits.observe("apple-music", "HTTP 429 Retry-After: 50212", reported=True)
+    assert limits.until("apple-music") == start + 50212
+    assert limiter.cooldown_after_429(error.value) == 50212 - 289
+    clock[0] += 289
+    assert limiter.cooldown_after_429(error.value) == 50212 - 578
+    assert limits.until("global") == start + 50212
+
+
 @pytest.mark.parametrize("status", [429, 503])
 def test_actual_native_http_retry_cannot_send_early(clock, status):
     import httpx
