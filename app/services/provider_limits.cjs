@@ -3,6 +3,7 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const prefix = ".proxi-until-";
+const observedResponses = new WeakSet();
 
 function deadline(directory) {
   let files;
@@ -34,6 +35,8 @@ function install(transport, directory) {
     }
     const req = request.apply(this, args);
     req.prependOnceListener("response", response => {
+      if (observedResponses.has(response)) return;
+      observedResponses.add(response);
       const header = response.headers["retry-after"];
       const now = Date.now();
       const when = /^\d+$/.test(header) ? now + Number(header) * 1000 : Date.parse(header);
@@ -52,7 +55,10 @@ function install(transport, directory) {
         }) + "\n");
       }
       try {
-        fs.writeFileSync(path.join(directory, prefix + expiry), "", {flag: "wx"});
+        fs.writeFileSync(path.join(directory, prefix + expiry), JSON.stringify({
+          retry_after: Number.isFinite(when) ? (when - now) / 1000 : null,
+          status: response.statusCode
+        }), {flag: "wx"});
       } catch (error) {
         // A thrown response listener prevents the bridge from settling its
         // metadata RPC. Keep the in-process deadline and deliver the response.

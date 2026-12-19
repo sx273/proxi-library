@@ -31,9 +31,6 @@ def test_native_amazon_inputs_and_partial_album(monkeypatch, tmp_path):
         {"id": "eac3", "label": "Dolby Atmos", "kind": "spatial"},
     ]}
     manifest.write_text(json.dumps(extension))
-    apple = engine / "extensions/apple-music"
-    apple.mkdir()
-    (apple / "manifest.json").write_text("{}")
     data, library = tmp_path / "dashboard", tmp_path / "music"
     library.mkdir()
     monkeypatch.setenv("MORNYE_DATA_DIR", str(engine))

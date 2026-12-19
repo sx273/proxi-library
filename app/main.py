@@ -251,24 +251,27 @@ def _resume_due_pauses(queue):
 
 
 async def _dispatch_downloads():
-    queue = _download_queue()
     while True:
         _queue_wakeup.clear()
-        for job_id, job in _jobs.items():
-            job["publishing"] = _job_controls[job_id].committing and job["status"] == "downloading"
-            job["circuit_wait_active"] = bool(job.get("_circuit_waits"))
-            for track in job["tracks"].values():
-                if time.time() - track.get("sample_time", 0) > 4:
-                    track.pop("bytes_per_second", None)
-                    track.pop("eta_seconds", None)
-            queue.save(job)
-        if not _queue_stopping:
-            slots = download_limits.albums() - len(_job_tasks)
-            if slots > 0:
-                _resume_due_pauses(queue)
-                pending = (job_id for job_id in queue.pending("queued") if job_id not in _job_tasks)
-                for job_id in list(pending)[:slots]:
-                    _schedule_job(job_id)
+        try:
+            queue = _download_queue()
+            for job_id, job in _jobs.items():
+                job["publishing"] = _job_controls[job_id].committing and job["status"] == "downloading"
+                job["circuit_wait_active"] = bool(job.get("_circuit_waits"))
+                for track in job["tracks"].values():
+                    if time.time() - track.get("sample_time", 0) > 4:
+                        track.pop("bytes_per_second", None)
+                        track.pop("eta_seconds", None)
+                queue.save(job)
+            if not _queue_stopping:
+                slots = download_limits.albums() - len(_job_tasks)
+                if slots > 0:
+                    _resume_due_pauses(queue)
+                    pending = (job_id for job_id in queue.pending("queued") if job_id not in _job_tasks)
+                    for job_id in list(pending)[:slots]:
+                        _schedule_job(job_id)
+        except Exception:
+            logger.exception("Dispatcher download interrotto, riavvio al prossimo ciclo")
         try:
             await asyncio.wait_for(_queue_wakeup.wait(), 0.75)
         except asyncio.TimeoutError:
@@ -577,7 +580,7 @@ class GuardedLucidaClient(LucidaClient):
 
     async def _observe_provider_response(self, response):
         if response.status_code in {429, 502, 503} or response.headers.get("Retry-After"):
-            provider_limits.observe("amazon", response)
+            provider_limits.observe("amazon", response, reported=False, origin="http")
 
 
 async def _open_client(service: str) -> tuple[LucidaClient, str]:
@@ -1318,13 +1321,14 @@ class JobReporter:
         self.album_index = _library_index
         self.atmos_job_id = job.get("id")
         self.resume_provider = job.get("resume_provider")
+        self.automatic_resume = job.get("automatic_resume", False)
 
     def select_atmos_provider(self, provider):
         self.native_transfers.clear()
         self.job["active_provider"] = provider
 
     def atmos_request_started(self, provider):
-        if self.job.pop("automatic_resume", False):
+        if provider == self.resume_provider and self.job.pop("automatic_resume", False):
             self.job.setdefault("recovered_providers", []).append(provider)
 
     def end_publication(self):
@@ -3732,12 +3736,16 @@ async def _run_download(job_id: str) -> None:
     finally:
         for field in ("active_provider", "verification_backoff", "_circuit_waits"):
             job.pop(field, None)
-        _download_queue().save(job)
-        _job_tasks.pop(job_id, None)
-        _job_controls.pop(job_id, None)
-        _job_candidates.pop(job_id, None)
-        _jobs.pop(job_id, None)
-        _queue_wakeup.set()
+        try:
+            _download_queue().save(job)
+        except Exception:
+            logger.exception("Salvataggio finale del download %s non riuscito", job_id)
+        finally:
+            _job_tasks.pop(job_id, None)
+            _job_controls.pop(job_id, None)
+            _job_candidates.pop(job_id, None)
+            _jobs.pop(job_id, None)
+            _queue_wakeup.set()
 
 
 async def _run_download_serial(job, candidate, control: DownloadControl) -> None:
@@ -3885,7 +3893,7 @@ async def _run_lucida_download(job, candidate, control, destination, numbers):
                         reporter=LucidaTransferReporter(job, track_urls), track_numbers=[str(n) for n in missing],
                     )
                 except Exception as exc:
-                    provider_limits.observe(service, exc)
+                    provider_limits.observe(service, exc, reported=True)
                     _invalidate_on_session_error(exc)
                     raise
                 finally:
@@ -3957,15 +3965,16 @@ def _read_job_pause(job, providers, snapshot=None):
             if reason == "rate_limited" and job.get("suspension_reason") == "temporary_gateway":
                 reason = "temporary_gateway"
             sources.append({"provider": provider, "until": active[provider], "reason": reason,
-                            "scope": snapshot.get("scopes", {}).get(provider, "provider")})
-        elif provider in observed and snapshot["known"] and observed[provider] <= now:
+                            "scope": snapshot.get("scopes", {}).get(provider, "provider"),
+                            **snapshot.get("retry_details", {}).get(provider, {})})
+        elif provider in observed and observed[provider] is not None and observed[provider] <= now:
             recovered = True
         elif provider in observed or provider not in snapshot["available"] or not snapshot["known"]:
             until = observed.get(provider)
             sources.append({"provider": provider, "until": until if until and until > now else None,
                             "reason": default_reason})
-    can_retry = bool(snapshot["known"] and not snapshot["blocked"] and (
-        recovered or (providers and not observed and (
+    can_retry = bool(not snapshot["blocked"] and (
+        recovered or (snapshot["known"] and providers and not observed and (
             set(providers).issubset(snapshot["available"]) or
             (job.get("resume_provider") and not set(providers).intersection(active))
         ))

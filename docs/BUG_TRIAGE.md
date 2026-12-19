@@ -573,3 +573,8 @@ Stati ammessi: da verificare, confermato, parziale, corretto, falso positivo, su
 - Amazon Atmos · 41de4fb ha pubblicato tutti i 10 file effettivamente trasferiti su ZimaOS. Restano cinque HTTP 404 sistematici e un errore di verifica su Getting Older. Ripristinati input originali anche nei singoli e osservazione nativa senza copiare il provider. La fixture confronta i dati RPC con newEngine, mentre la causa dei 404 reali resta aperta.
 - Esiti e timer Amazon · il report legacy riduce l'album a un esito e il confronto tra chiavi intere e testuali falsava i trasferimenti. Correlati gli eventi del worker, con verifica individuale distinta dalla sospensione. Conservata la scadenza autentica Apple e aggiornati gli asset PWA.
 - Verifiche baseline 41de4fb · superata la fixture nativa comparativa 10+6 e confermato l'esito intermittente del test Chromium sulla stessa baseline. Nessuna nuova regressione rilevata nei test FLAC, Hi-Res, coda, pubblicazione o Web Push.
+
+- Timer Atmos · separata l'osservazione HTTP dal report tardivo. Il timer persistito resta invariato durante i replay e può sbloccare la coda anche senza diagnostica sessioni.
+- Completamento album · Apple può completare un parziale Amazon a partire dall'album originale. Pubblicazione selettiva e stop immediato quando non restano tracce mancanti. Ripresa Amazon sulle mancanti dopo la sospensione Apple. Il risultato del catalogo reale resta da verificare.
+- Finalizzazione e coda · gli errori isolati lasciano procedere il fallback. Gli errori sistemici fermano il job. Il dispatcher recupera le eccezioni e libera sempre lo slot al termine.
+- Verifica locale da b0b1378 · 285 Python e 15 JavaScript superati in Docker senza rete. Nessun fallimento da attribuire alla baseline nella suite finale.

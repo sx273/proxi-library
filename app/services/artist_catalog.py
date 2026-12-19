@@ -152,7 +152,7 @@ async def _fetch(path, params):
             if response.status_code == 429:
                 _suspend(response)
             if response.status_code in (502, 503) or response.headers.get("Retry-After"):
-                provider_limits.observe("deezer-catalog", response)
+                provider_limits.observe("deezer-catalog", response, reported=False, origin="http")
             response.raise_for_status()
             payload = response.json()
         except httpx.HTTPStatusError as exc:
@@ -175,7 +175,7 @@ async def _fetch(path, params):
 
 def _suspend(response):
     global _retry_at
-    delay = provider_limits.observe("deezer-catalog", response, status=429)
+    delay = provider_limits.observe("deezer-catalog", response, status=429, reported=False, origin="http")
     _retry_at = max(_retry_at, time.monotonic() + delay)
     raise CatalogError(429, "Catalogo artista temporaneamente sospeso.")
 

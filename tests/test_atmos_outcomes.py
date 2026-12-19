@@ -44,6 +44,7 @@ def test_only_scoped_unanimous_denials_confirm_unavailability(monkeypatch, tmp_p
     monkeypatch.setattr(ms, "_ensure_valid_registry_settings", lambda: None)
     monkeypatch.setattr(ms, "_signed_session_scope", lambda _: None)
     monkeypatch.setattr(ms, "_tidal_is_suspended", lambda: False)
+    monkeypatch.setattr(ms, "suspended_sources", lambda _: {"sources": [], "installed": ms.ATMOS_SERVICES})
 
     candidate["atmos_evidence"] = {"observations": []}
 
@@ -84,9 +85,11 @@ def test_album_failures_are_attributed_only_to_correlated_tracks(monkeypatch, tm
                  "preview": {"title": "Album", "artist": "Artist", "tracks": tracks}}
     monkeypatch.setattr(ms, "_ensure_valid_registry_settings", lambda: None)
     monkeypatch.setattr(ms, "_signed_session_scope", lambda _: None)
-    monkeypatch.setattr(ms, "suspended_sources", lambda _: {"sources": []})
     source_issues = ["HTTP 404", "HTTP 428 VERIFY_REQUIRED", "HTTP 429"]
     calls = []
+    monkeypatch.setattr(ms, "suspended_sources", lambda _: {
+        "sources": [{"provider": "ext:amazon", "until": ms.time() + 60}] if calls else []
+    })
 
     async def no_apple_match(*args, **kwargs):
         return None

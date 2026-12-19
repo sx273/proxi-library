@@ -26,7 +26,7 @@ TITLES = ["Getting Older", "I Didn't Change My Number", "Billie Bossa Nova", "my
 
 
 @pytest.mark.parametrize("case", ["full", "partial", "invalid", "pause", "exhausted", "publication",
-                                  "apple_paused", "global"])
+                                  "apple_paused", "tidal_last", "global"])
 def test_atmos_reconciliation(monkeypatch, tmp_path, case):
     from mornye import AsyncMornye
     from mornye.application.download_engine import MornyeDownloader
@@ -74,10 +74,14 @@ def test_atmos_reconciliation(monkeypatch, tmp_path, case):
     diagnostics = []
     if case == "global":
         main.provider_limits.observe("global", "HTTP 429 Retry-After: 50212")
-    if case in {"partial", "invalid"}:
+    if case in {"partial", "invalid", "tidal_last"}:
         apple = root / "extensions/apple-music"
         apple.mkdir()
         (apple / "manifest.json").write_text("{}")
+    if case in {"full", "partial", "tidal_last"}:
+        tidal = root / "extensions/tidal-web"
+        tidal.mkdir()
+        (tidal / "manifest.json").write_text("{}")
     if case == "apple_paused":
         logger = main.mornye_service.logger
         log_info = logger.info
@@ -149,7 +153,12 @@ def test_atmos_reconciliation(monkeypatch, tmp_path, case):
         install(src, dst)
 
     monkeypatch.setattr(audio_publication, "_install", flaky)
-    missing = {"invalid": [3, 10, 15], "apple_paused": [2, 7, 10, 13, 15]}.get(case, [15, 16])
+    missing = {"invalid": [3, 10, 15], "apple_paused": [1, 2, 7, 10, 13, 15]}.get(case, [15, 16])
+
+    async def apple_album(*args, **kwargs):
+        return "https://music.apple.com/it/album/test/1234"
+
+    monkeypatch.setattr(main.mornye_service, "_resolve_apple_music_url", apple_album)
 
     async def external(self, request, **kwargs):
         config = request.config
@@ -171,7 +180,9 @@ def test_atmos_reconciliation(monkeypatch, tmp_path, case):
 
         async def deliver(n):
             await asyncio.sleep(0)
-            if (suspend or (first and case in {"partial", "apple_paused"})) and n in missing:
+            no_delivery = (case == "tidal_last" and provider in {"ext:amazon", "apple"}
+                           or case == "apple_paused" and provider == "ext:amazon")
+            if (suspend or no_delivery or (first and case == "partial")) and n in missing:
                 return
             path = config.output.directory / f"{n:02} - {TITLES[n-1].replace(' ', '_')}.m4a"
             shutil.copyfile(plain, path)
@@ -230,9 +241,22 @@ def test_atmos_reconciliation(monkeypatch, tmp_path, case):
             return
         if case == "apple_paused":
             assert 50212 <= main.provider_limits.until("apple-music") - now < 50213
+            assert state["status"] == "paused" and len(state["files"]) == 10
+            assert state["resume_provider"] == "ext:apple-music"
+            original = {path: Path(path).stat().st_ino for path in state["files"]}
+            snapshot = main.mornye_service.suspended_sources
+            monkeypatch.setattr(main.mornye_service, "suspended_sources",
+                                lambda fmt: {**snapshot(fmt), "known": False})
+            wall, monotonic = time.time, time.monotonic
+            monkeypatch.setattr(time, "time", lambda: wall() + 50213)
+            monkeypatch.setattr(time, "monotonic", lambda: monotonic() + 50213)
+            main._resume_due_pauses(queue)
+            assert queue.get(case)[0]["status"] == "queued"
+            state = await execute()
+            assert all(Path(path).stat().st_ino == inode for path, inode in original.items())
             diagnostic = "\n".join(diagnostics)
-            assert "fallback=ext:tidal-web" in diagnostic
-            assert "fallback=ext:apple-music" not in diagnostic
+            assert "fallback=ext:tidal-web" not in diagnostic
+            assert "fallback=ext:apple-music" in diagnostic
         if case == "publication":
             assert state["pause_reason"] == "publication", state
             assert len(faults) == 2
@@ -266,9 +290,10 @@ def test_atmos_reconciliation(monkeypatch, tmp_path, case):
         assert calls == []
         return
     expected = [("ext:amazon", numbers)]
-    if case not in {"full", "publication"}:
-        provider = "ext:amazon" if case in {"pause", "exhausted"} else (
-            "ext:tidal-web" if case == "apple_paused" else "apple")
-        # A renewed suspension on 15 must prevent the next request for 16.
-        expected.extend((provider, [n]) for n in (missing[:1] if case == "exhausted" else missing))
+    if case in {"pause", "exhausted", "apple_paused"}:
+        expected.extend(("ext:amazon", [n]) for n in (missing[:1] if case == "exhausted" else missing))
+    if case in {"partial", "invalid", "apple_paused", "tidal_last"}:
+        expected.append(("apple", numbers))
+    if case == "tidal_last":
+        expected.extend(("ext:tidal-web", [n]) for n in missing)
     assert calls == expected

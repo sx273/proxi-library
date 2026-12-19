@@ -59,6 +59,7 @@ def test_partial_album_tidal_native_id_end_to_end(monkeypatch, tmp_path, effecti
                         SimpleNamespace(JSExtensionProvider=lambda *a, **k: provider))
     monkeypatch.setattr(ms, "_ensure_valid_registry_settings", lambda: None)
     monkeypatch.setattr(ms, "_tidal_is_suspended", lambda: suspended)
+    monkeypatch.setattr(ms, "suspended_sources", lambda _: {"sources": [], "installed": ms.ATMOS_SERVICES})
 
     async def no_resolution(*args, **kwargs):
         return ""
@@ -98,7 +99,7 @@ def test_partial_album_tidal_native_id_end_to_end(monkeypatch, tmp_path, effecti
     else:
         saved = asyncio.run(ms.download_mornye(candidate, [1, 2], tmp_path, "atmos", reporter))
     assert len(saved) == count
-    assert seen[:2] == [("ext:amazon", [original]), ("ext:apple-music", [tracks[1]["url"]])]
+    assert seen[:2] == [("ext:amazon", [original]), ("ext:apple-music", [original])]
     if suspended:
         assert len(seen) == 2
     else:

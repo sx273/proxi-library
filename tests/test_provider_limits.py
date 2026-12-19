@@ -82,10 +82,20 @@ def test_retry_after_report_and_native_cooldown_reuse_original_deadline(clock, m
     clock[0] += 289
     limits.observe("apple-music", "HTTP 429 Retry-After: 50212", reported=True)
     assert limits.until("apple-music") == start + 50212
-    assert limiter.cooldown_after_429(error.value) == 50212 - 289
+    replay = SimpleNamespace(response=httpx.Response(429, headers={"Retry-After": "50212"}))
+    assert limits.observe("global", replay, reported=True) == 50212 - 289
+    assert limiter.cooldown_after_429(error.value) == 0
     clock[0] += 289
-    assert limiter.cooldown_after_429(error.value) == 50212 - 578
-    assert limits.until("global") == start + 50212
+    limits._live.clear()
+    assert limits.observe("ext:apple-music", replay, reported=True) == 50212 - 578
+    assert limits.until("apple-music") == start + 50212
+    assert not limits.until("global")
+    clock[0] = start + 50212
+    limits._live.clear()
+    assert limits.observe("apple-music", replay, reported=True) == 0
+    assert limits.observe("amazon", "HTTP 429 Retry-After: 500000", reported=True) == 86400
+    assert limits.observe("qobuz", httpx.Response(429, headers={"Retry-After": "500000"}),
+                          reported=False) == 500000
 
 
 @pytest.mark.parametrize("status", [429, 503])
@@ -128,6 +138,6 @@ def test_atmos_deadline_reasons_and_global_scope(clock, monkeypatch):
     state = ms.suspended_sources("atmos")
     assert state["reasons"]["ext:amazon"] == "rate_limited"
     assert state["scopes"]["ext:amazon"] == "provider"
-    limits.observe("global", "HTTP 429 Retry-After: 900")
+    limits.observe("global", SimpleNamespace(status_code=429, headers={"Retry-After": "900"}), reported=False)
     state = ms.suspended_sources("atmos")
     assert state["blocked"] and set(state["scopes"].values()) == {"global"}

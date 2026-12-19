@@ -266,3 +266,15 @@ docker logs --since 30m proxi-library-mornye-ui 2>&1 |
 curl -fsS http://127.0.0.1:6070/ | grep 'app.js?v=50'
 curl -fsSI http://127.0.0.1:6070/service-worker.js | grep -i cache-control
 ```
+
+## Completamento Atmos e sospensioni · baseline b0b1378
+
+I timer di Python e del bridge persistono una scadenza assoluta. Una risposta HTTP appena ricevuta può fissare una nuova scadenza. I report, incluse le eccezioni con header, riusano il limite già osservato quando corrisponde. Il confronto tra ambiti tollera 120 secondi e conserva la scadenza più lontana senza estendere il blocco a servizi estranei. Il cap di 24 ore vale solo per valori estratti dal testo. Il countdown mostra valore dichiarato quando disponibile, scadenza UTC e causa. La coda può riprendere alla scadenza conosciuta anche se il diagnostico delle sessioni non è disponibile.
+
+Amazon usa sorgenti e broadcaster nativi. Per un album parziale Apple può richiedere l'intero album in un unico tentativo. La riconciliazione considera solo le tracce ancora mancanti. Il journal precede la pubblicazione e le ricevute dei file pubblicati evitano duplicati al riavvio. La sospensione temporizzata di Apple dopo un parziale conserva i file e rimanda la ripresa alla sua scadenza. Alla ripresa Amazon riceve prima le sole tracce mancanti. Il ciclo termina appena `pending` è vuoto. TIDAL entra soltanto come ultimo fallback quando restano tracce da pubblicare. Un 404 o una verifica individuale resta un esito della traccia.
+
+Apple usa nuovamente sessioni firmate e la ricerca del percorso 53bfda3. La richiesta Atmos conserva le opzioni native di concorrenza e retry. Una corrispondenza univoca di ISRC e titolo permette di tollerare differenze di attribuzione. Live, remix, conflitti di edizione identificabili e file privi del JOC richiesto restano esclusi. Un errore locale su un file Amazon lascia spazio al fallback per le mancanti, mentre gli errori sistemici interrompono il ciclo. Il dispatcher riprende dopo un'eccezione e libera lo slot anche se l'ultimo salvataggio fallisce. Amazon o Apple assenti producono un esito esplicito.
+
+La procedura precedente di pull e ricreazione usa il volume esistente. Per verificare l'asset usare `curl -fsS http://127.0.0.1:6070/ | grep 'app.js?v=51'`. Il timer Apple ancora attivo continua dalla scadenza registrata sul volume. La prova reale del catalogo Amazon resta aperta.
+
+Verifica finale nell'immagine Docker esistente, con rete disabilitata. Superati tutti i 285 test Python e 15 JavaScript. Le fixture coprono 16/16 da Amazon, completamento Amazon+Apple senza TIDAL, TIDAL con sole tracce mancanti, ripresa Apple con diagnostica sessioni indisponibile, replay del timer dopo riavvio e validazione JOC. Nessun fallimento nella suite finale.

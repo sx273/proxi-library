@@ -81,7 +81,11 @@ test("Turnstile uses the server deadline even without a circuit breaker", () => 
     formatSeconds: seconds => String(seconds) });
   vm.runInContext(source.slice(source.indexOf("function withLocalDeadlines("), source.indexOf("function circuitWaitText(")), ctx);
   const pause = ctx.withLocalDeadlines({ sources: [{ provider: "ext:amazon", until: 400, reason: "verification" }], server_time: 100 });
-  assert.equal(ctx.pauseText(pause), "Amazon · Verifica sospesa · 300");
+  assert.equal(ctx.pauseText(pause), "Amazon · Verifica sospesa · 300 · fino al 1970-01-01 00:06:40 UTC");
   tick += 299000;
-  assert.equal(ctx.pauseText(pause), "Amazon · Verifica sospesa · 1");
+  assert.equal(ctx.pauseText(pause), "Amazon · Verifica sospesa · 1 · fino al 1970-01-01 00:06:40 UTC");
+  const rate = ctx.withLocalDeadlines({sources: [
+    {provider: "ext:amazon", until: 400, reason: "rate_limited", retry_after: 50212}
+  ], server_time: 390});
+  assert.match(ctx.pauseText(rate), /Limite richieste · 10 · Retry-After 50212 · fino al .* UTC/);
 });

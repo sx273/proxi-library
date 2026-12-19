@@ -1,5 +1,6 @@
 """Persistent Retry-After deadlines shared by the scheduler and Mornye 2.3.6."""
 
+import json
 import logging
 import math
 import os
@@ -12,6 +13,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 _PREFIX = ".proxi-until-"
+_REPORT_TOLERANCE = 120
 _LOCK = threading.RLock()
 _live = {}
 logger = logging.getLogger("proxi-library.limits")
@@ -63,16 +65,18 @@ def _read(directory, now):
         deadline = int(stamp) / 1000
         if deadline > now:
             latest = max(latest, deadline)
-        else:
+        elif deadline <= now - _REPORT_TOLERANCE:
             (directory / name).unlink(missing_ok=True)
     return latest
 
 
-def _save(directory, deadline):
+def _save(directory, deadline, details=None):
     directory.mkdir(parents=True, exist_ok=True)
     # Independent exclusive names prevent shorter concurrent waits replacing longer ones.
     try:
-        (directory / f"{_PREFIX}{math.ceil(deadline * 1000)}").touch(exist_ok=False)
+        with (directory / f"{_PREFIX}{math.ceil(deadline * 1000)}").open("x") as marker:
+            if details:
+                json.dump(details, marker)
     except FileExistsError:
         pass
 
@@ -99,7 +103,39 @@ def until(provider):
         return max(_until(key, now), _until("global", now) if key != "global" else 0)
 
 
-def observe(provider, error, *, status=None, retry_after=None, reported=False, origin="python"):
+def _markers(directory):
+    for path in directory.glob(f"{_PREFIX}*"):
+        stamp = path.name.removeprefix(_PREFIX)
+        if not stamp.isdecimal() or len(stamp) > 20:
+            continue
+        try:
+            details = json.loads(path.read_text())
+        except (OSError, ValueError):
+            try:
+                details = {"inferred_delay": int(stamp) / 1000 - path.stat().st_mtime}
+            except OSError:
+                continue
+        if isinstance(details, dict):
+            yield int(stamp) / 1000, details
+
+
+def _marker_dirs(key):
+    yield _directory(key)
+    if key != "global":
+        yield _root() / "extensions" / key
+
+
+def retry_details(provider, deadline):
+    key = _scope(provider)
+    for scope in (key, "global"):
+        for directory in _marker_dirs(scope):
+            for stamp, details in _markers(directory):
+                if abs(stamp - deadline) < .02 and details.get("retry_after") is not None:
+                    return {"retry_after": details["retry_after"]}
+    return {}
+
+
+def observe(provider, error, *, status=None, retry_after=None, reported=True, origin="python"):
     """Record only timing and provider scope, never raw errors, URLs or headers."""
     response = getattr(error, "response", None)
     if response is None:
@@ -112,15 +148,20 @@ def observe(provider, error, *, status=None, retry_after=None, reported=False, o
         status = int(code[1]) if code else None
     if retry_after is None:
         retry_after = headers.get("Retry-After", headers.get("retry-after", getattr(error, "retry_after", None)))
+    from_text = False
     if retry_after is None:
         match = re.search(r"\bretry[- _]after(?:_seconds)?\s*[:=]?\s*(\d+(?:\.\d+)?|[A-Za-z]{3}, [^\n]*? GMT)", text, re.I)
         if match:
             retry_after = match[1]
+            from_text = True
     now = time.time()
     original_deadline = getattr(error, "_proxi_retry_deadline", None)
     if original_deadline is None and hasattr(response, "extensions"):
         original_deadline = response.extensions.get("proxi_retry_deadline")
     delay = retry_seconds(retry_after, now)
+    if from_text and delay is not None:
+        delay = min(delay, 86400)
+    declared = delay
     if delay is None:
         delay = {429: 60, 502: 5, 503: 15}.get(status, 0)
     deadline = original_deadline if original_deadline is not None else now + delay
@@ -129,11 +170,31 @@ def observe(provider, error, *, status=None, retry_after=None, reported=False, o
     with _LOCK:
         key = _scope(provider)
         directory = _directory(key)
-        if reported and original_deadline is None and not headers and (expiry := _until(key, now)) > now:
-            return expiry - now
+        if reported or original_deadline is not None:
+            # A report can arrive via the bridge, the provider adapter and the
+            # native global limiter. Reuse its deadline without moving scopes.
+            scopes = {key, "global"}
+            scopes.update(p.name for p in (_root() / ".proxi-limits").glob("*") if p.is_dir())
+            scopes.update(p.name for p in (_root() / "extensions").glob("*") if p.is_dir())
+            matching = [
+                stamp for scope in scopes for marker_dir in _marker_dirs(scope)
+                for stamp, record in _markers(marker_dir) if stamp > now - _REPORT_TOLERANCE and (
+                    (scope in {key, "global"} and stamp > now and (stamp >= deadline or declared is None))
+                    or ((scope in {key, "global"} or declared is not None or original_deadline is not None
+                         or (status is not None and status == record.get("status")))
+                        and abs(stamp - deadline) <= _REPORT_TOLERANCE)
+                    or (declared is not None and abs(
+                        (record.get("retry_after") or record.get("inferred_delay") or -1000) - declared
+                    ) < 1)
+                )
+            ]
+            if matching:
+                return max(0, max(matching) - now)
+            if original_deadline is not None and reported:
+                return max(0, original_deadline - now)
         if hasattr(response, "extensions"):
             response.extensions["proxi_retry_deadline"] = deadline
-        _save(directory, deadline)
+        _save(directory, deadline, {"retry_after": declared, "status": status})
         _live[directory] = max(_live.get(directory, 0), time.monotonic() + deadline - now)
     if os.environ.get("PROXI_" + ("AMAZON" if key == "amazon" else "APPLE") + "_ATMOS_TRACE") == "1":
         logger.info("Provider limit provider=%s origin=%s status=%s header=%s deadline=%.3f",
@@ -162,7 +223,7 @@ def _install_http_guard(client_class):
 
     def guarded_status(client, response):
         if response.status_code in (429, 502, 503) or response.headers.get("Retry-After"):
-            observe(scope(client), response, origin="http")
+            observe(scope(client), response, reported=False, origin="http")
         try:
             return check(client, response)
         except Exception as error:
@@ -195,8 +256,9 @@ def install():
         original = limiter.cooldown_after_429
 
         def cooldown(error, *, fallback_s=60.0, maximum_s=900.0):
-            delay = observe("global", error, status=429, reported=True, origin="native_cooldown")
-            if not delay:
+            observe("global", error, status=429, reported=True, origin="native_cooldown")
+            delay = until("global") - time.time()
+            if delay <= 0:
                 return 0
             return original(SimpleNamespace(retry_after=delay), fallback_s=fallback_s,
                             maximum_s=max(maximum_s, delay))
@@ -223,6 +285,6 @@ def catalog_hooks(scope):
 
     async def after(response):
         if response.status_code in (429, 502, 503) or response.headers.get("Retry-After"):
-            observe(scope, response)
+            observe(scope, response, reported=False, origin="http")
 
     return {"request": [before], "response": [after]}

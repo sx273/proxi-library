@@ -175,12 +175,13 @@ def match_edition_tracks(
         by_isrc = [t for t in tracks if isrc and isrc in (_key(t.get("isrc") or ""), t.get("amazon_isrc"))]
         by_title = [t for t in tracks if title and _track_key(title) == _track_key(t["title"])]
         by_filename = [t for t in tracks if _track_key(name) == _track_key(t["title"])]
+        strong = by_isrc[0] if len(by_isrc) == 1 and by_isrc[0] in by_title else None
         # As in newEngine, narrow ambiguous IDs by title then filename.
         # A conflicting known title cannot be repaired by the filename.
         candidates = by_isrc or by_title or by_filename or (tracks if bound and not title else [])
         if by_title:
             candidates = [t for t in candidates if t in by_title]
-        if by_filename:
+        if by_filename and strong is None:
             candidates = [t for t in candidates if t in by_filename]
 
         duration = library.duration_ms(getattr(getattr(audio, "info", None), "length", 0), 1000)
@@ -199,7 +200,12 @@ def match_edition_tracks(
                 continue
             if album and expected_album and title_variant(album_title) != title_variant(track["album"]):
                 continue
-            if artist and expected_artist and artist != expected_artist:
+            if track is not strong and artist and expected_artist and artist != expected_artist:
+                continue
+            expected_release = library.describe(track)["release"]
+            actual_release = library.mbid(_text(tags.get(
+                "----:com.apple.iTunes:MusicBrainz Album Id" if mp4 else "musicbrainz_albumid")))
+            if expected_release and actual_release and expected_release != actual_release:
                 continue
             if isrc and expected_isrc and isrc not in (expected_isrc, track.get("amazon_isrc")):
                 expected_duration = library.describe(track)["duration"]

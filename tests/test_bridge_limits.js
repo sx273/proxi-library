@@ -18,12 +18,21 @@ test("bridge stops retries before the original transport, including across resta
     return client;
   }
   const first = transport("amazon");
-  first.request().emit("response", {statusCode: 429, headers: {"retry-after": "10700"}});
+  const firstRequest = first.request();
+  const duplicateRequest = first.request();
+  const response = {statusCode: 429, headers: {"retry-after": "10700"}};
+  firstRequest.emit("response", response);
+  const markers = path.join(root, "extensions", "amazon");
+  const saved = fs.readdirSync(markers);
+  const clock = Date.now;
+  t.mock.method(Date, "now", () => clock() + 120000);
+  duplicateRequest.emit("response", response);
+  assert.deepEqual(fs.readdirSync(markers), saved);
   assert.throws(() => first.request(), /suspended/);
   assert.throws(() => transport("amazon").request(), /suspended/);
-  assert.equal(calls, 1);
-  transport("tidal-web").request();
   assert.equal(calls, 2);
+  transport("tidal-web").request();
+  assert.equal(calls, 3);
 });
 
 test("preload in a bridge child persists a 503 date before its callback retries", t => {

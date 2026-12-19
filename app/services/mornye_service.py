@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 from contextvars import ContextVar
+import errno
 import hashlib
 import math
 import json
@@ -516,7 +517,7 @@ async def _open_mornye(
         use_album_track_numbers=use_album_track_numbers,
         filename_format=filename_format,
         dolby_to_ac3=dolby_to_ac3,
-        track_max_retries=0,
+        **({} if quality == "DOLBY_ATMOS" else {"track_max_retries": 0}),
         sync_extensions=False,
         registries=[MORNYE_REGISTRY_URL],
     )
@@ -722,9 +723,13 @@ def _probe_extension_atmos_sync(
                 observations.append(entry)
 
     def record_error(error):
+        if provider_limits.until(ext_id) or any(
+            row["provider"] == f"ext:{ext_id.removeprefix('ext:')}" for row in suspended_sources("atmos")["sources"]
+        ):
+            return
         if observations is not None:
             observations.append({"provider": ext_id, "kind": kind, "error_status": _atmos_probe_error(error)})
-        provider_limits.observe(ext_id, error)
+        provider_limits.observe(ext_id, error, reported=True)
 
     def check_direct(*, candidate=None, **request):
         try:
@@ -1379,7 +1384,10 @@ async def _finalize_atmos_files(
                     ) else "validation"
                     if isinstance(result, AtmosFinalizationError):
                         code = "finalization"
-                    if isinstance(result, OSError) or "Validatore mancante" in str(result):
+                    disk = result.__cause__ or result
+                    if (isinstance(disk, OSError) and disk.errno in {
+                            errno.EIO, errno.ENOSPC, errno.EDQUOT, errno.EROFS, errno.ENODEV, errno.ESTALE
+                        }) or "Validatore mancante" in str(result):
                         code = "local_io"
                     elif code == "validation" and isinstance(result, ValueError):
                         code = "integrity"
@@ -2037,16 +2045,33 @@ def _apple_release_title(value: str) -> str:
     return amazon_edition._title(amazon_edition._FEATURE.sub(" ", title))
 
 
-def _pick_apple_music_url(candidates, title, artist, kind, *, album="", isrc="", duration_ms=0, metadata=None):
+def _pick_apple_music_url(candidates, title, artist, kind, *, album="", isrc="", duration_ms=0, metadata=None,
+                          permissive=False):
     """Select a uniquely supported Apple recording or release."""
     source = {**(metadata or {}), "title": title, "artist": artist, "isrc": isrc, "duration_ms": duration_ms}
     ranked = {}
+    first_url = ""
     for raw in candidates:
         row = raw if isinstance(raw, dict) else getattr(raw, "model_dump", lambda: {})()
         url = _apple_native_url(row, kind)
+        if permissive and not url:
+            identifier = _extract_numeric_apple_id(row.get(f"{kind}_id") or row.get("id"))
+            if identifier:
+                segment = "album" if kind == "album" else "song"
+                url = f"https://music.apple.com/us/{segment}/release/{identifier}"
         if not url:
             continue
         native = intelligence.describe(row, kind)
+        if permissive:
+            first_url = first_url or url
+            expected_title, expected_artist = map(intelligence.normalized, (title, artist))
+            found_title = intelligence.normalized(row.get("title") or row.get("name"))
+            found_artist = native["artist"]
+            if (found_title and expected_title and (expected_title in found_title or found_title in expected_title)
+                    and (not expected_artist or (found_artist and
+                         (expected_artist in found_artist or found_artist in expected_artist)))):
+                return url
+            continue
         if kind == "track":
             if album and _apple_release_title(row.get("album_name") or row.get("album") or "") != _apple_release_title(album):
                 continue
@@ -2066,7 +2091,7 @@ def _pick_apple_music_url(candidates, title, artist, kind, *, album="", isrc="",
         if key not in ranked or rank > ranked[key][0]:
             ranked[key] = rank, url
     if not ranked:
-        return ""
+        return first_url
     best = max(rank for rank, _ in ranked.values())
     urls = [url for rank, url in ranked.values() if rank == best]
     return urls[0] if len(urls) == 1 else ""
@@ -2077,28 +2102,40 @@ def _search_apple_music_extension_sync(
 ) -> list[Any]:
     from mornye.extensions.provider import JSExtensionProvider
 
-    provider = JSExtensionProvider("apple-music", timeout_s=15, signed_requests=False)
+    provider = JSExtensionProvider("apple-music", timeout_s=15, signed_requests=True)
     try:
         if kind == "track" and (isrc or title):
-            avail = provider.check_availability(
-                isrc, title or query, artist,
-                options={"album_name": album, "duration_ms": duration_ms},
-            )
-            if isinstance(avail, dict) and avail.get("available"):
-                prepared = avail.get("prepared_context") or {}
-                track = prepared.get("track") or {}
-                identifier = _extract_numeric_apple_id(avail.get("track_id") or avail.get("id"))
-                if identifier and (not _apple_native_url(track, "track") or not track.get("isrc")):
-                    track = provider.get_track(identifier) or {}
-                if identifier and str(track.get("id")) == identifier and _pick_apple_music_url(
-                    [track], title or query, artist, kind, album=album, isrc=isrc,
-                    duration_ms=duration_ms, metadata=metadata,
-                ):
-                    return [track]
-        response = provider.custom_search(query, {"filter": "albums" if kind == "album" else "tracks", "limit": 5})
-        if isinstance(response, dict):
-            return list(response.get("albums" if kind == "album" else "tracks") or response.get("items") or [])
-        return response if isinstance(response, list) else []
+            with contextlib.suppress(Exception):
+                avail = provider.check_availability(
+                    isrc, title or query, artist,
+                    options={"quality": "DOLBY_ATMOS", "requestedQuality": "DOLBY_ATMOS",
+                             "allowFallback": False, "album_name": album, "duration_ms": duration_ms},
+                )
+                if isinstance(avail, dict) and avail.get("available"):
+                    track = (avail.get("prepared_context") or {}).get("track") or {}
+                    identifier = _extract_numeric_apple_id(avail.get("track_id") or avail.get("id"))
+                    if identifier:
+                        if str(track.get("id")) == identifier and _apple_native_url(track, "track"):
+                            return [track]
+                        url = _extract_url_value(avail.get("external_urls") or avail.get("external_url") or avail.get("url"))
+                        row = {"id": identifier, "title": title or query, "artist": artist, "url": url}
+                        if not _apple_native_url(row, "track"):
+                            row["url"] = f"https://music.apple.com/us/song/track/{identifier}"
+                        return [row]
+        methods = [("customSearch", (query, {"filter": filt, "limit": 5}))
+                   for filt in (("albums",) if kind == "album" else ("tracks", "songs"))]
+        if kind == "track":
+            methods.insert(0, ("searchTracks", (query, 5)))
+        for method, args in methods:
+            if provider_limits.until("apple-music"):
+                break
+            with contextlib.suppress(Exception):
+                response = provider._call(method, *args)
+                items = (response.get("albums" if kind == "album" else "tracks") or response.get("items") or []
+                         if isinstance(response, dict) else response)
+                if isinstance(items, list) and _pick_apple_music_url(items, title, artist, kind, permissive=True):
+                    return items
+        return []
     finally:
         provider.close()
 
@@ -2131,13 +2168,14 @@ async def _resolve_apple_music_url(
             ),
             timeout=18.0,
         )
-        matched = _pick_apple_music_url(items, title or album, artist, kind, album=album, isrc=isrc,
-                                            duration_ms=duration_ms, metadata=metadata)
+        matched = _pick_apple_music_url(items, title or album, artist, kind, permissive=True)
         if matched:
             return matched
     except Exception as exc:
         logger.debug("Apple Music extension resolve skipped (%s)", type(exc).__name__)
 
+    if provider_limits.until("apple-music"):
+        return ""
     try:
         from mornye.api_mixins.search import search_metadata_async
 
@@ -2147,8 +2185,7 @@ async def _resolve_apple_music_url(
         )
         if isinstance(res, dict):
             items = list(res.get("albums" if kind == "album" else "tracks") or [])
-            matched = _pick_apple_music_url(items, title or album, artist, kind, album=album, isrc=isrc,
-                                            duration_ms=duration_ms, metadata=metadata)
+            matched = _pick_apple_music_url(items, title or album, artist, kind, permissive=True)
             if matched:
                 return matched
     except Exception as exc:
@@ -2259,9 +2296,11 @@ def suspended_sources(audio_format: str, flac_providers=None) -> dict[str, Any]:
     return {
         "sources": [{"provider": provider, "until": deadline} for provider, deadline in deadlines.items()],
         "reasons": reasons, "scopes": scopes,
+        "retry_details": {p: provider_limits.retry_details(p, deadline) for p, deadline in deadlines.items()
+                          if reasons.get(p) == "rate_limited"},
         "blocked": all(provider in deadlines for provider in (relevant or providers)),
         "known": known, "available": [p for p in available if p not in deadlines],
-        "installed": relevant, "global_until": global_limit,
+        "installed": relevant, "installation_known": (root / "extensions").is_dir(), "global_until": global_limit,
     }
 
 
@@ -2853,10 +2892,14 @@ async def _run_mornye_download_request(**kwargs):
 
 
 async def _atmos_requests(download, request, provider, check_cancelled):
-    """Keep the one native album request. Individual URLs are sequential in
-    Mornye 2.3.6, so recheck the runtime between them on the same client."""
+    """Keep one Apple request and recheck suspensions between other native requests."""
     from mornye import DownloadRequest
 
+    if provider == "ext:apple-music":
+        report = await download(request)
+        for failure in getattr(report, "failed", None) or []:
+            provider_limits.observe(provider, failure, reported=True)
+        return report
     report = None
     for index, url in enumerate(request.sources):
         if index:
@@ -2871,16 +2914,8 @@ async def _atmos_requests(download, request, provider, check_cancelled):
         else:
             for field in ("succeeded", "failed", "skipped"):
                 getattr(report, field).extend(getattr(result, field))
-        stop = False
         for failure in getattr(result, "failed", None) or []:
             provider_limits.observe(provider, failure, reported=True)
-            code = atmos_outcomes.classify(failure.reason)["code"]
-            if code in {"suspended", "rate_limited"} or (
-                provider != "ext:amazon" and code in {"verification", "timeout"}
-            ):
-                stop = True
-        if stop:
-            break
     return report
 
 
@@ -2963,7 +2998,6 @@ async def _execute_mornye_download_request(
                         output_dir=str(tmp_path), services=services, quality=quality,
                         extension_quality={"amazon": "eac3"}, allow_fallback=False,
                         fallback_services=False, dolby_to_ac3=False, transcode_to=None,
-                        max_concurrent_downloads=min(download_limits.tracks(service) for service in services),
                         filename_format="{title}", use_track_numbers=True,
                         use_album_track_numbers=True, create_playlist_subfolders=False,
                     )
@@ -2991,7 +3025,8 @@ async def _execute_mornye_download_request(
                         logger.info("Amazon Atmos trace native_outcomes=%s", json.dumps(events, sort_keys=True))
                 else:
                     config = client.application_config()
-                    config.download.max_concurrent = min(download_limits.tracks(service) for service in services)
+                    if flac:
+                        config.download.max_concurrent = min(download_limits.tracks(service) for service in services)
                     req = DownloadRequest(sources=urls, config=config)
                     with _observe_flac_circuit(reporter, flac):
                         if flac:
@@ -3344,23 +3379,40 @@ async def download_mornye(
             published = {}
             paused_providers = {}
             paused_scopes = {}
+            wait_for_apple = False
             last_missing = None
-            amazon_native_ran = False
-            start = ATMOS_SERVICES.index(resume) if resume in ATMOS_SERVICES else 0
+            start = (ATMOS_SERVICES.index(resume) if resume in ATMOS_SERVICES
+                     and not (resume == "ext:apple-music" and getattr(reporter, "automatic_resume", False) is True)
+                     else 0)
             providers = ATMOS_SERVICES[start:]
             for provider in providers:
+                if not pending:
+                    break
                 scope = _signed_session_scope(provider)
                 tidal = provider == "ext:tidal-web"
+                apple = provider == "ext:apple-music"
                 outcome = {"provider": provider, "issues": [], "confirmed": False}
                 snapshot = suspended_sources("atmos")
                 if snapshot.get("global_until"):
                     raise VerificationPaused("Sospensione globale", providers, "rate_limited")
-                if snapshot.get("installed") and provider not in snapshot["installed"]:
+                if (snapshot.get("installed") or snapshot.get("installation_known")) and provider not in snapshot["installed"]:
+                    if not tidal:
+                        reason = f"{provider}: estensione non installata"
+                        failures.append(reason)
+                        outcome["issues"].append({"code": "not_installed", "http": None})
+                        attempts.append(outcome)
+                        reporter.log(reason)
+                        logger.warning("Atmos job=%s %s", job_id, reason)
                     continue
                 if (any(row["provider"] == provider for row in snapshot["sources"])
                         or scope in paused_scopes or (tidal and _tidal_is_suspended())):
                     paused_providers[provider] = snapshot.get("reasons", {}).get(
                         provider, paused_scopes.get(scope, "suspended"))
+                    if apple and kind == "album" and (published or already) and any(
+                        row["provider"] == provider and row["until"] for row in snapshot["sources"]
+                    ):
+                        wait_for_apple = True
+                        break
                     continue
                 if last_missing is not None:
                     reporter.log(f"Fallback su {provider}: {last_missing}")
@@ -3374,12 +3426,15 @@ async def download_mornye(
                 label = "eac3" if provider == "ext:amazon" else quality
                 attempt = Path(tempfile.mkdtemp(prefix=provider.removeprefix("ext:") + "-", dir=tmp_path))
                 tidal_tracks, tidal_paths = {}, {}
-                gateway_paused = False
                 try:
                     attempt_tracks = selected_tracks
                     sources = list(urls)
                     use_album_source = download_all_album and not published
-                    if published:
+                    if apple and kind == "album" and album_url and (published or already):
+                        attempt_tracks = [tr for tr in selected_tracks if tr["number"] in pending]
+                        sources = [album_url]
+                        use_album_source = True
+                    elif published:
                         attempt_tracks = [
                             tr for tr in selected_tracks
                             if tr["number"] in pending and tr["number"] in track_sources
@@ -3408,9 +3463,10 @@ async def download_mornye(
                                     duration_ms=meta.get("duration_ms") or 0,
                                     metadata={key: meta[key] for key in ("explicit", "version") if key in meta},
                                 )
-                                if resolved and (not (published or individual_only) or _atmos_track_reference(resolved)):
+                                if resolved and (use_album_source or not (published or individual_only)
+                                                 or _atmos_track_reference(resolved)):
                                     sources[i] = resolved
-                    if published or individual_only:
+                    if not use_album_source and (published or individual_only):
                         refs = [_atmos_track_reference(url) for url in sources]
                         if len(set(refs)) != len(refs):
                             sources = [track_sources[tr["number"]] for tr in attempt_tracks]
@@ -3443,7 +3499,6 @@ async def download_mornye(
                     reported_failures = getattr(report, "failed", None) or []
                     for failure in reported_failures:
                         issue = atmos_outcomes.classify(failure.reason)
-                        gateway_paused |= "verification paused" in str(failure.reason).casefold()
                         if issue not in outcome["issues"]:
                             outcome["issues"].append(issue)
                     if kind == "track" and len(sources) == len(reported_failures) == 1:
@@ -3465,7 +3520,6 @@ async def download_mornye(
                         raise
                     provider_limits.observe(provider, exc, reported=True)
                     outcome["issues"].append(atmos_outcomes.classify(exc))
-                    gateway_paused = "verification paused" in str(exc).casefold()
 
                 matched = _match_atmos_successes(
                     report, attempt, album_tracks,
@@ -3476,7 +3530,8 @@ async def download_mornye(
                 )
                 for tr in matched.values():
                     reporter.status(str(tr["number"]), "Finalizzazione e validazione")
-                if len(matched) < len(getattr(report, "succeeded", None) or []):
+                if (not (apple and use_album_source and len(pending) < len(album_tracks))
+                        and len(matched) < len(getattr(report, "succeeded", None) or [])):
                     outcome["issues"].append({"code": "resolution", "http": None})
                 verified = await _finalize_atmos_files(edition, matched, provider, reporter, issues=outcome["issues"], rejected=rejected)
                 if provider == "ext:apple-music" and os.environ.get("PROXI_APPLE_ATMOS_TRACE") == "1":
@@ -3491,8 +3546,6 @@ async def download_mornye(
                         verified, publication, target_dir, identities, reporter, tmp_path, provider))
                     pending.difference_update(published)
                 native_events = getattr(report, "_proxi_amazon_events", {})
-                if provider == "ext:amazon":
-                    amazon_native_ran = bool(native_events)
                 individual = {int(key): [value["issue"]] for key, value in native_events.items() if "issue" in value}
                 for issues in individual.values():
                     for issue in issues:
@@ -3517,16 +3570,15 @@ async def download_mornye(
                 missing = {n: rejected.get(n) or ",".join(i["code"] for i in individual.get(n, [])) or "unknown"
                            for n in sorted(pending)}
                 last_missing = missing
-                requested = sorted(t["number"] for t in attempt_tracks)
+                requested = sorted(t["number"] for t in (album_tracks if use_album_source else attempt_tracks))
                 transfers = getattr(reporter, "native_transfers", None)
                 confirmed = {int(key) for key in transfers} if isinstance(transfers, set) else set()
                 confirmed.update(int(key) for key, event in native_events.items() if event["transferred"])
-                if provider == "ext:amazon":
-                    confirmed.update(t["number"] for t in matched.values())
+                confirmed.update(t["number"] for t in matched.values())
                 outcome["tracks"] = {
                     n: {"code": missing[n] if n in missing else "published",
                         "issues": individual.get(n, []), "transferred": n in confirmed}
-                    for n in requested
+                    for n in sorted(t["number"] for t in attempt_tracks)
                 }
                 summary = (f"{provider} richieste={requested} trasferimenti_segnalati={sorted(confirmed)} "
                            f"successi_nativi={len(getattr(report, 'succeeded', []) or [])} "
@@ -3537,7 +3589,7 @@ async def download_mornye(
                 logger.info("Atmos job=%s %s", job_id, summary)
                 if not pending:
                     break
-                if codes & {"local_io", "finalization"}:
+                if "local_io" in codes:
                     raise RuntimeError("Errore locale di finalizzazione Atmos")
                 detail = reason
                 if tidal and reported_failures:
@@ -3547,32 +3599,29 @@ async def download_mornye(
                 failures.append(f"{provider}: {detail}")
                 paused = getattr(reporter, "mornye_verification_paused", None)
                 snapshot = suspended_sources("atmos")
-                reported_pause = codes & {"verification", "suspended", "rate_limited"}
-                if provider == "ext:amazon":
-                    # A verification error on one recording is not itself a
-                    # provider backoff. The signed gateway owns that decision.
-                    reported_pause = gateway_paused or (not native_events and reported_pause)
-                if (reported_pause or (scope and paused and paused(scope[0]))
-                        or any(row["provider"] == provider for row in snapshot["sources"])):
+                deadline = next((row["until"] for row in snapshot["sources"] if row["provider"] == provider), None)
+                if deadline or (scope and paused and paused(scope[0])):
                     cause = snapshot.get("reasons", {}).get(provider) or next(
                         (c for c in ("temporary_gateway", "rate_limited", "verification") if c in codes), "suspended")
                     paused_providers[provider] = cause
-                    if scope and (gateway_paused or (paused and paused(scope[0])) or
+                    if scope and ((paused and paused(scope[0])) or
                                   snapshot.get("scopes", {}).get(provider) == "gateway"):
                         paused_scopes[scope] = cause
                     logger.info("Atmos job=%s provider=%s pausa_provider=%s in_attesa=%s",
                                 job_id, provider, cause, sorted(pending))
+                    if apple and deadline and kind == "album" and (published or already):
+                        wait_for_apple = True
+                        break
             note_outcome = getattr(reporter, "note_atmos_outcome", None)
             if note_outcome is not None and (pending or attempts):
                 note_outcome(atmos_outcomes.aggregate(attempts, ATMOS_SERVICES, single=kind == "track"))
             if pending and suspended_sources("atmos").get("global_until"):
                 raise VerificationPaused("Sospensione globale", providers, "rate_limited")
-            active_pause = set(paused_providers).intersection(a["provider"] for a in attempts)
-            amazon_available = amazon_native_ran and "ext:amazon" not in paused_providers
-            if pending and paused_providers and (not amazon_available or active_pause):
+            if pending and paused_providers:
                 detail = "; ".join(failures)
-                raise VerificationPaused(f"Tracce sospese: {sorted(pending)}. {detail}".rstrip(), list(paused_providers),
-                                         next(iter(paused_providers.values())))
+                waiting = ["ext:apple-music"] if wait_for_apple else list(paused_providers)
+                raise VerificationPaused(f"Tracce sospese: {sorted(pending)}. {detail}".rstrip(), waiting,
+                                         paused_providers[waiting[0]])
             if not published and not already:
                 failure_reasons = "; ".join(failures)
                 for tr in selected_tracks:
@@ -3630,7 +3679,7 @@ async def download_mornye(
                     if check is not None:
                         check()
                     if len(services) == 1:
-                        provider_limits.observe(services[0], exc)
+                        provider_limits.observe(services[0], exc, reported=True)
                     diagnostics.append(str(exc))
                     hires_check_incomplete = True
                     continue

@@ -2173,13 +2173,17 @@ function pauseText(state) {
   if (state?.reason === "storage") return "In attesa del volume o di spazio disponibile.";
   const active = currentSuspensions(state);
   if (!active.length) return state?.sources?.length ? "Verifica disponibilità…" : "Tempo residuo non disponibile.";
-  return active.map(({ provider, until, reason, scope }) => {
+  return active.map(({ provider, until, reason, scope, retry_after }) => {
     const cause = { verification: "Verifica sospesa", rate_limited: "Limite richieste",
       circuit: "Circuit breaker", temporary_gateway: "Errore temporaneo", timeout: "Timeout" }[reason];
     const name = [scope === "global" ? "Tutti i provider" : providerNames[provider] || provider, cause].filter(Boolean).join(" · ");
     if (!until) return `${name} · sospensione temporanea`;
     const remaining = suspensionRemaining(state, until);
-    return `${name} · ${remaining ? formatSeconds(Math.ceil(remaining / 1000)) : "Verifica disponibilità…"}`;
+    const seconds = retry_after ?? state.retry_details?.[provider]?.retry_after;
+    const declared = Number.isFinite(seconds) ? ` · Retry-After ${formatSeconds(Math.ceil(seconds))}` : "";
+    const date = new Date(until * 1000);
+    const expiry = Number.isFinite(date.getTime()) ? ` · fino al ${date.toISOString().slice(0, 19).replace("T", " ")} UTC` : "";
+    return `${name} · ${remaining ? formatSeconds(Math.ceil(remaining / 1000)) : "Verifica disponibilità…"}${declared}${expiry}`;
   }).join(" · ");
 }
 
@@ -2571,6 +2575,7 @@ function startQueuePolling() {
 function atmosIssueMessage(code) {
   return {
     confirmed_unavailable: "Il provider ha confermato l’indisponibilità Atmos.",
+    not_installed: "Estensione del provider non installata.",
     media_not_found: "Il provider non ha trovato il contenuto audio richiesto.",
     not_found: "Il provider ha restituito una risorsa non trovata.",
     temporary_gateway: "Il servizio del provider ha avuto un errore temporaneo.",

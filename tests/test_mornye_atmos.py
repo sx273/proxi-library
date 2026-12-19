@@ -400,8 +400,9 @@ def test_album_validates_each_success_and_only_retries_missing(monkeypatch, tmp_
     assert "4-incomplete.m4a" in checked
     assert calls[0] == ("ext:amazon", [candidate["item"]["album_url"]], [1, 2, 3, 4])
     assert len(calls) == (2 if recover else 3)
-    assert all(urls == [tracks[1]["url"], tracks[3]["url"]] and numbers == [2, 4]
-               for _, urls, numbers in calls[1:])
+    assert calls[1] == ("ext:apple-music", [candidate["item"]["album_url"]], [2, 4])
+    if not recover:
+        assert calls[2] == ("ext:tidal-web", [tracks[1]["url"], tracks[3]["url"]], [2, 4])
 
 
 @pytest.mark.parametrize("outcome,count", [
@@ -440,7 +441,7 @@ def test_atmos_publication_after_fallbacks(monkeypatch, tmp_path, outcome, count
         if outcome == "cancel":
             reporter.check_cancelled = cancel
         if outcome == "suspension" and provider == "ext:apple-music":
-            raise RuntimeError("verification paused after a failed attempt")
+            raise RuntimeError("Verification required")
         raise ValueError("fallback fallito")
 
     def cancel():
@@ -457,14 +458,7 @@ def test_atmos_publication_after_fallbacks(monkeypatch, tmp_path, outcome, count
         assert len(list(library.rglob("*.m4a"))) == (15 if outcome == "cancel" else 0)
         return
 
-    if outcome == "suspension":
-        with pytest.raises(ms.VerificationPaused) as pause:
-            asyncio.run(run)
-        assert pause.value.providers == ["ext:apple-music"]
-        assert calls == ["ext:amazon", "ext:apple-music", "ext:tidal-web"]
-        saved = list(map(str, library.rglob("*.m4a")))
-    else:
-        saved = asyncio.run(run)
+    saved = asyncio.run(run)
     assert len(saved) == len(set(saved)) == count
     assert set(map(Path, saved)) == set(library.rglob("*.m4a"))
     assert all(Path(path).with_suffix(".lrc").read_text().strip() == "[00:10.99]Parola" for path in saved)
@@ -534,6 +528,11 @@ def test_shared_verification_backoff_skips_only_matching_gateway(monkeypatch, tm
         )]},
         {"create_file": "verified.m4a"},
     ])
+    monkeypatch.setattr(ms, "suspended_sources", lambda _: {
+        "sources": [{"provider": provider, "until": ms.time() + 300}
+                    for provider in ("ext:amazon", "ext:apple-music")] if calls else [],
+        "scopes": {"ext:amazon": "gateway", "ext:apple-music": "gateway"},
+    })
     reporter = _DummyReporter()
     saved = asyncio.run(ms.download_mornye(_sample_candidate(), [1], tmp_path, "atmos", reporter))
     assert len(saved) == 1
