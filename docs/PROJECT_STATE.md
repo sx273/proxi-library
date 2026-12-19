@@ -227,3 +227,42 @@ docker exec -i proxi-library-mornye-ui python -m app.services.repair_album_tags 
 ```
 
 I file originali e il registro sono in `.proxi-album-repair/<id-rapporto>/` sul volume originale. L'applicazione confronta impronte, decodifica, hash del flusso e configurazione dec3 per E-AC-3 prima della sostituzione per file. Controlla copertine e tag della registrazione, lascia intatti i sidecar, aggiorna ricevute e indice. Le edizioni prive di evidenze sufficienti richiedono una verifica manuale prima di qualsiasi modifica.
+
+## Amazon Atmos · baseline di produzione 41de4fb
+
+Il test reale di Happier Than Ever su ZimaOS ha trasferito, riconciliato e pubblicato 10 tracce su 16. Getting Older (01) ha riportato una richiesta di verifica. Le tracce 02, 07, 10, 13 e 15 hanno riportato HTTP 404, le stesse della prova precedente. Il ripristino dell'URL album da solo non è bastato. La scadenza Apple osservata è rimasta 1797724800.083 e il blocco globale era assente.
+
+`newEngine` a 2b2b5b6 e `53bfda3` usano `DownloadService.from_legacy_options` con Amazon `eac3`, fallback tra servizi disattivato, senza transcodifica o conversione AC-3. Mornye 2.3.6 passa comunque `allowFallback=true` alla RPC quando si usa l'override esplicito `eac3`. I due percorsi condividono questo comportamento della libreria. La pubblicazione Atmos richiede sempre E-AC-3 JOC e dec3 validi. La baseline 41de4fb conservava la richiesta nativa per gli album ma sostituiva ancora la sorgente di un brano individuale mediante un resolver Proxi. Inoltre copiava il provider JavaScript e sostituiva il callback durante il trasferimento. Il percorso Amazon ora lascia a Mornye risoluzione e trasferimento, da album e brano individuale, e osserva il broadcaster nativo come il ramo stabile. Il limite di concorrenza resta configurabile con valore predefinito 2. La coda conserva i riferimenti pubblici originali separatamente dalla preview e dai tag album canonici. La sospensione autentica continua a governare i retry e la riconciliazione resta nel percorso moderno.
+
+Mornye 2.3.6 espone il primo esito di un album al servizio che chiama il downloader legacy. Il worker sottostante emette invece esiti per traccia, che ora alimentano `atmos_attempts` per Amazon. L'associazione usa il riferimento della registrazione e, quando questo manca, il riscontro univoco dei metadati. I file effettivamente associati completano il dato sul trasferimento. La baseline confrontava numeri interi con chiavi di progresso testuali, perciò riportava `transferred=false` anche per trasferimenti segnalati. Una richiesta di verifica individuale resta legata alla propria traccia. La pausa provider segue la sospensione effettiva del gateway o del runtime. Una pausa Apple remota dal tentativo Amazon non diventa il timer bloccante quando Amazon resta utilizzabile.
+
+Il branch stabile lasciava Mornye senza pin, usava Node dal sistema e apriva un client ausiliario che registrava il registry e inizializzava il client HTTP condiviso. La versione storica installata su ZimaOS e le versioni storiche delle estensioni non sono documentate. L'attuale runtime conserva Mornye 2.3.6, Node 22 nel Dockerfile e i guard attivi. Il manifest del container locale riporta Amazon 2.3.21. La fixture usa Mornye 2.3.6 per entrambe le versioni Proxi e sostituisce le risposte esterne al confine RPC. In quel confronto gli input Amazon coincidono, compresi ISRC, metadati Spotify, ASIN risolti nativamente e opzioni di trasferimento. La causa produttiva delle cinque risposte HTTP 404 resta indeterminata. Un HTTP 404 da solo non conferma l'assenza dell'Atmos.
+
+L'HTML richiede la rivalidazione, i riferimenti JavaScript sono `app.js?v=50` e `device-profile.js?v=3`. La registrazione del service worker richiede la rivalidazione senza cache per il codice del worker. Web Push continua a usare lo stesso URL e lo stesso scope.
+
+### Verifiche offline
+
+Suite completa con Docker esistente `proxi-library-phase11:verify` e rete disabilitata. Superati 283 test Python e 15 JavaScript. L'unico fallimento, `test_artist_navigation_and_edge_to_edge_panels`, è intermittente e riprodotto anche sulla baseline 41de4fb con lo stesso sfondo bianco al posto del grigio previsto. Controlli sintattici e `git diff --check` superati.
+
+Il test comparativo attraversa il vero Mornye fino a `checkAvailability` e `download`. Con le risposte RPC sintetiche del caso 10+6, identifica i cinque 404 e la verifica di Getting Older, pubblica i dieci trasferimenti, conserva l'identità album e ritenta soltanto le sei tracce mancanti. La fixture conferma l'equivalenza con il percorso stabile anche per un ISRC Atmos diverso confermato dal riscontro di catalogo simulato. Il segnale positivo JOC è simulato. Pacchetti audio, finalizzazione dec3 e pubblicazione vengono controllati sui file effettivi della fixture.
+
+### Aggiornamento e verifica autorizzata su ZimaOS
+
+Dalla directory che contiene la configurazione Compose già installata, attendere il completamento di Publish Proxi Library image, poi eseguire:
+
+```bash
+docker compose -f compose.zimaos.yaml pull proxi-library-mornye-ui &&
+docker compose -f compose.zimaos.yaml up -d --no-deps proxi-library-mornye-ui
+docker image inspect ghcr.io/sx273/proxi-library:newengine-ui \
+  --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}'
+```
+
+Per una riproduzione autorizzata, impostare `PROXI_AMAZON_ATMOS_TRACE=1` nell'ambiente del servizio. La traccia album riporta riferimenti pubblici, ASIN proposto da Mornye, ASIN passato al trasferimento, ISRC, posizione, opzioni e versione del manifest. Per una singola traccia include anche le sostituzioni ASIN emesse dall'estensione quando correlabili. Raccogliere gli stessi campi su entrambe le versioni prima di confrontare le risposte. Usare lo stesso mercato, la stessa estensione e lo stesso profilo autorizzato nel confronto reale. Rimuovere la variabile dopo la verifica.
+
+```bash
+docker exec proxi-library-mornye-ui node --version
+docker logs --since 30m proxi-library-mornye-ui 2>&1 |
+  grep -E 'Amazon Atmos trace|Atmos job=.*ext:amazon|Atmos job=.*pausa_provider'
+curl -fsS http://127.0.0.1:6070/ | grep 'app.js?v=50'
+curl -fsSI http://127.0.0.1:6070/service-worker.js | grep -i cache-control
+```

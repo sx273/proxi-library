@@ -1556,7 +1556,7 @@ class JobReporter:
 @app.get("/")
 async def dashboard() -> FileResponse:
     """Serve the single-page music dashboard."""
-    return FileResponse(APP_DIR / "static" / "index.html")
+    return FileResponse(APP_DIR / "static" / "index.html", headers={"Cache-Control": "no-cache"})
 
 
 def _storage_status():
@@ -3730,6 +3730,8 @@ async def _run_download(job_id: str) -> None:
         else:
             job.update(status="error", error=_safe_job_text(exc))
     finally:
+        for field in ("active_provider", "verification_backoff", "_circuit_waits"):
+            job.pop(field, None)
         _download_queue().save(job)
         _job_tasks.pop(job_id, None)
         _job_controls.pop(job_id, None)

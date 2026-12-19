@@ -1935,6 +1935,65 @@ def _relay_mornye_progress(reporter, selected_tracks):
         MornyeDownloader._resolve_metadata_async = resolve
 
 
+@contextlib.asynccontextmanager
+async def _amazon_native_progress(reporter, tracks):
+    """Observe the native worker as newEngine did, including its track outcomes."""
+    events = {}
+    try:
+        from mornye.core.progress import DownloadBroadcaster
+    except ImportError:
+        yield events
+        return
+    from types import SimpleNamespace
+
+    broadcaster = DownloadBroadcaster()
+    queue = asyncio.Queue()
+    active = set()
+
+    def consume(snapshot):
+        for row in snapshot.get("downloads", ()):
+            metadata = SimpleNamespace(id=row.get("id"), external_url=row.get("spotify_id")
+                                       if str(row.get("spotify_id", "")).startswith(("https://", "spotify:")) else "",
+                                       title=row.get("track_name"), artists=row.get("artist_name"))
+            key = _progress_key(metadata, tracks)
+            if not key or key in events:
+                continue
+            status = row.get("status")
+            if status == "downloading":
+                if key not in active:
+                    active.add(key)
+                    if begin := getattr(reporter, "begin_transfer", None):
+                        begin(key, "ext:amazon")
+                # The native broadcaster reports MiB and may estimate total size.
+                # Use measured bytes for speed, without presenting an estimated percent.
+                reporter.progress(key, round(max(0, row.get("progress") or 0) * 1024**2), None)
+            elif status == "completed":
+                events[key] = {"transferred": True}
+                reporter.status(key, "Trasferimento completato")
+            elif status == "failed":
+                events[key] = {
+                    "transferred": False,
+                    "issue": atmos_outcomes.classify(row.get("error_message")),
+                }
+                reporter.status(key, "Verifica esito del provider")
+
+    async def listen():
+        while True:
+            snapshot = await queue.get()
+            if snapshot is None:
+                return
+            consume(snapshot)
+
+    await broadcaster.subscribe(queue)
+    task = asyncio.create_task(listen())
+    try:
+        yield events
+    finally:
+        await broadcaster.unsubscribe(queue)
+        queue.put_nowait(None)
+        await task
+
+
 def _is_apple_music_source(url_or_id: str) -> bool:
     """Return True if the URL or identifier already points to Apple Music."""
     lowered = (url_or_id or "").strip().lower()
@@ -2295,10 +2354,11 @@ def _amazon_trace_frame(module: str, function: str) -> dict[str, Any]:
 
 
 class _AmazonAtmosTrace(logging.Filter):
-    def __init__(self, directory: Path, previous_levels: dict[str, int]):
+    def __init__(self, directory: Path, previous_levels: dict[str, int], single=True):
         super().__init__()
         self.directory = directory.resolve()
         self.previous_levels = previous_levels
+        self.single = single
         self.provider = self.runtime = None
         self.initial = self.effective = self.codec = None
         self.last_phase = "risoluzione iniziale"
@@ -2381,7 +2441,29 @@ class _AmazonAtmosTrace(logging.Filter):
             target = context.get("output_path")
             if not isinstance(target, Path) or not target.resolve().is_relative_to(self.directory):
                 return
-            if (self.provider is not None and provider is not self.provider) or not re.fullmatch(_TRACE_ASIN, str(args[4])):
+            if not re.fullmatch(_TRACE_ASIN, str(args[4])):
+                return
+            if self.single and self.provider is not None and provider is not self.provider:
+                return
+            metadata = context.get("metadata")
+            options = context.get("availability_options") or {}
+            if metadata is not None:
+                isrc = str(metadata.isrc or "").upper()
+                linked = str(options.get("amazon_id") or "")
+                own = (metadata.extra_info or {}).get("source_extension") == "amazon"
+                logger.info("Amazon Atmos trace recording %s", json.dumps({
+                    "track": _atmos_track_reference(metadata.external_url or ""),
+                    "album": intelligence.reference(metadata.album_url, "album"),
+                    "disc": metadata.disc_number, "position": metadata.track_number,
+                    "isrc": isrc if re.fullmatch(r"[A-Z]{2}[A-Z0-9]{3}[0-9]{7}", isrc) else "",
+                    "duration_ms": metadata.duration_ms,
+                    "origin": "native_link_resolver" if re.fullmatch(_TRACE_ASIN, linked) else
+                    "amazon_catalog" if own else "native_availability",
+                    "linked_asin": linked if re.fullmatch(_TRACE_ASIN, linked) else "",
+                    "selected_asin": args[4], "quality": args[3] if re.fullmatch(_TRACE_CODEC, str(args[3]), re.I) else "",
+                    "allow_fallback": context.get("allow_fallback") is True,
+                }, sort_keys=True))
+            if not self.single:
                 return
             self.provider = provider
             self.initial = str(args[4])
@@ -2433,12 +2515,8 @@ class _AmazonAtmosTrace(logging.Filter):
 
 
 @contextlib.contextmanager
-def _observe_amazon_atmos(directory: Path, enabled: bool):
+def _observe_amazon_atmos(directory: Path, single: bool):
     if os.environ.get(_AMAZON_TRACE_ENV) != "1":
-        yield None
-        return
-    if not enabled:
-        logger.info("Amazon Atmos trace stato=non_attivato motivo=selezione_multipla")
         yield None
         return
     if not _AMAZON_TRACE_LOCK.acquire(blocking=False):
@@ -2450,10 +2528,11 @@ def _observe_amazon_atmos(directory: Path, enabled: bool):
     levels = runtime.level, provider.level
     trace = None
     try:
-        trace = _AmazonAtmosTrace(directory, {log.name: log.getEffectiveLevel() for log in (runtime, provider)})
-        runtime.addFilter(trace)
+        trace = _AmazonAtmosTrace(directory, {log.name: log.getEffectiveLevel() for log in (runtime, provider)}, single)
+        if single:
+            runtime.addFilter(trace)
+            runtime.setLevel(min(logging.DEBUG, runtime.getEffectiveLevel()))
         provider.addFilter(trace)
-        runtime.setLevel(min(logging.DEBUG, runtime.getEffectiveLevel()))
         provider.setLevel(min(logging.INFO, provider.getEffectiveLevel()))
         # The app logger already writes to stdout. Mornye's propagation
         # settings do not affect capture on its own logger filters.
@@ -2795,7 +2874,10 @@ async def _atmos_requests(download, request, provider, check_cancelled):
         stop = False
         for failure in getattr(result, "failed", None) or []:
             provider_limits.observe(provider, failure, reported=True)
-            if atmos_outcomes.classify(failure.reason)["code"] in {"suspended", "verification", "timeout", "rate_limited"}:
+            code = atmos_outcomes.classify(failure.reason)["code"]
+            if code in {"suspended", "rate_limited"} or (
+                provider != "ext:amazon" and code in {"verification", "timeout"}
+            ):
                 stop = True
         if stop:
             break
@@ -2869,7 +2951,8 @@ async def _execute_mornye_download_request(
                 {**track, "references": [*(track.get("references") or ()), _atmos_track_reference(url)]}
                 for track, url in zip(selected_tracks, urls)
             ]
-        with _relay_mornye_progress(reporter, progress_tracks):
+        progress = contextlib.nullcontext() if amazon else _relay_mornye_progress(reporter, progress_tracks)
+        with progress:
             async with client:
                 reporter.log(log_label)
                 if amazon:
@@ -2885,14 +2968,27 @@ async def _execute_mornye_download_request(
                         use_album_track_numbers=True, create_playlist_subfolders=False,
                     )
                     req = DownloadRequest(sources=urls, config=MornyeConfig.from_legacy_options(options))
-                    with _observe_amazon_atmos(tmp_path, len(selected_tracks) == 1) as trace:
-                        report = await _atmos_requests(DownloadService.from_legacy_options(options).download,
-                                                       req, services[0], check_cancelled)
-                        if trace:
-                            with contextlib.suppress(Exception):
-                                with trace.lock:
-                                    for failure in report.failed:
-                                        trace.failure(failure.reason)
+                    if os.environ.get(_AMAZON_TRACE_ENV) == "1":
+                        from importlib.metadata import version
+
+                        manifest = Path(os.environ["MORNYE_DATA_DIR"]) / "extensions/amazon/manifest.json"
+                        extension = ""
+                        with contextlib.suppress(OSError, ValueError, AttributeError):
+                            extension = str(json.loads(manifest.read_text()).get("version", ""))
+                        logger.info("Amazon Atmos trace runtime mornye=%s python=%s amazon=%s quality=%s "
+                                    "retries=%s concurrency=%s request_fallback=false",
+                                    version("mornye"), sys.version.split()[0],
+                                    extension if re.fullmatch(r"[0-9A-Za-z.+-]{1,32}", extension) else "unknown",
+                                    options.extension_quality["amazon"], options.track_max_retries,
+                                    options.max_concurrent_downloads)
+                    async with _amazon_native_progress(reporter, progress_tracks) as events:
+                        with _observe_amazon_atmos(tmp_path, len(selected_tracks) == 1) as trace:
+                            report = await _atmos_requests(DownloadService.from_legacy_options(options).download,
+                                                           req, services[0], check_cancelled)
+                    if report is not None:
+                        report._proxi_amazon_events = events
+                    if trace:
+                        logger.info("Amazon Atmos trace native_outcomes=%s", json.dumps(events, sort_keys=True))
                 else:
                     config = client.application_config()
                     config.download.max_concurrent = min(download_limits.tracks(service) for service in services)
@@ -3249,6 +3345,7 @@ async def download_mornye(
             paused_providers = {}
             paused_scopes = {}
             last_missing = None
+            amazon_native_ran = False
             start = ATMOS_SERVICES.index(resume) if resume in ATMOS_SERVICES else 0
             providers = ATMOS_SERVICES[start:]
             for provider in providers:
@@ -3290,11 +3387,9 @@ async def download_mornye(
                         if not attempt_tracks:
                             raise ValueError("Nessun riferimento individuale univoco per le tracce mancanti")
                         sources = [track_sources[tr["number"]] for tr in attempt_tracks]
-                    if provider == "ext:amazon" and kind == "track":
-                        sources = await _amazon_atmos_sources(candidate, attempt_tracks, sources, use_album_source)
                     if provider == "ext:amazon" and os.environ.get(_AMAZON_TRACE_ENV) == "1":
                         logger.info("Amazon Atmos trace input %s", json.dumps({
-                            "origin": "native" if sources == urls or kind == "album" else "resolved",
+                            "origin": "native",
                             "sources": _trace_catalog_refs(sources),
                             "tracks": [{k: t[k] for k in ("number", "title", "isrc", "duration_ms") if k in t}
                                        for t in attempt_tracks],
@@ -3372,17 +3467,8 @@ async def download_mornye(
                     outcome["issues"].append(atmos_outcomes.classify(exc))
                     gateway_paused = "verification paused" in str(exc).casefold()
 
-                matching_tracks = album_tracks
-                if provider == "ext:amazon" and (cached := candidate.get("_amazon_edition")):
-                    native = cached[1]
-                    if native["complete"] and (sources == [native["album"]] or
-                            sources == [native["tracks"].get(t["number"]) for t in attempt_tracks]):
-                        # Only bind alternate IDs verified in full album context,
-                        # and only when those exact native sources were used.
-                        matching_tracks = [{**t, "amazon_isrc": native.get("equivalent_isrcs", {}).get(t["number"])}
-                                           for t in album_tracks]
                 matched = _match_atmos_successes(
-                    report, attempt, matching_tracks,
+                    report, attempt, album_tracks,
                     {tr["number"] for tr in attempt_tracks} & pending, kind, reporter,
                     tidal_tracks=tidal_tracks, tidal_paths=tidal_paths,
                     strict_single=tidal and bool(candidate.get("atmos_evidence")),
@@ -3404,9 +3490,16 @@ async def download_mornye(
                     published.update(await _publish_atmos_batch(
                         verified, publication, target_dir, identities, reporter, tmp_path, provider))
                     pending.difference_update(published)
+                native_events = getattr(report, "_proxi_amazon_events", {})
+                if provider == "ext:amazon":
+                    amazon_native_ran = bool(native_events)
+                individual = {int(key): [value["issue"]] for key, value in native_events.items() if "issue" in value}
+                for issues in individual.values():
+                    for issue in issues:
+                        if issue not in outcome["issues"]:
+                            outcome["issues"].append(issue)
                 codes = {issue["code"] for issue in outcome["issues"]}
                 reason = ",".join(sorted(codes)) or "nessun_file_associato"
-                individual = {}
                 by_ref = {_atmos_track_reference(track_sources[n]): n for n in pending if n in track_sources}
                 if not use_album_source:
                     by_ref.update({_atmos_track_reference(url): tr["number"] for url, tr in zip(sources, attempt_tracks)})
@@ -3419,20 +3512,23 @@ async def download_mornye(
                                    if isrc and intelligence.describe(t)["isrc"] == isrc]
                         if len(matches) == 1:
                             number = matches[0]
-                    if number is not None:
+                    if number is not None and not native_events.get(str(number), {}).get("issue"):
                         individual.setdefault(number, []).append(atmos_outcomes.classify(failure.reason))
                 missing = {n: rejected.get(n) or ",".join(i["code"] for i in individual.get(n, [])) or "unknown"
                            for n in sorted(pending)}
                 last_missing = missing
                 requested = sorted(t["number"] for t in attempt_tracks)
                 transfers = getattr(reporter, "native_transfers", None)
-                confirmed = sorted(transfers) if isinstance(transfers, set) else []
+                confirmed = {int(key) for key in transfers} if isinstance(transfers, set) else set()
+                confirmed.update(int(key) for key, event in native_events.items() if event["transferred"])
+                if provider == "ext:amazon":
+                    confirmed.update(t["number"] for t in matched.values())
                 outcome["tracks"] = {
                     n: {"code": missing[n] if n in missing else "published",
                         "issues": individual.get(n, []), "transferred": n in confirmed}
                     for n in requested
                 }
-                summary = (f"{provider} richieste={requested} trasferimenti_segnalati={confirmed} "
+                summary = (f"{provider} richieste={requested} trasferimenti_segnalati={sorted(confirmed)} "
                            f"successi_nativi={len(getattr(report, 'succeeded', []) or [])} "
                            f"identificate={sorted(t['number'] for t in matched.values())} "
                            f"validate={sorted(verified)} pubblicate={sorted(published)} "
@@ -3451,8 +3547,12 @@ async def download_mornye(
                 failures.append(f"{provider}: {detail}")
                 paused = getattr(reporter, "mornye_verification_paused", None)
                 snapshot = suspended_sources("atmos")
-                if (codes & {"verification", "suspended", "rate_limited"}
-                        or (scope and paused and paused(scope[0]))
+                reported_pause = codes & {"verification", "suspended", "rate_limited"}
+                if provider == "ext:amazon":
+                    # A verification error on one recording is not itself a
+                    # provider backoff. The signed gateway owns that decision.
+                    reported_pause = gateway_paused or (not native_events and reported_pause)
+                if (reported_pause or (scope and paused and paused(scope[0]))
                         or any(row["provider"] == provider for row in snapshot["sources"])):
                     cause = snapshot.get("reasons", {}).get(provider) or next(
                         (c for c in ("temporary_gateway", "rate_limited", "verification") if c in codes), "suspended")
@@ -3460,13 +3560,16 @@ async def download_mornye(
                     if scope and (gateway_paused or (paused and paused(scope[0])) or
                                   snapshot.get("scopes", {}).get(provider) == "gateway"):
                         paused_scopes[scope] = cause
-                    logger.info("Atmos job=%s provider=%s sospese=%s causa=%s", job_id, provider, sorted(pending), cause)
+                    logger.info("Atmos job=%s provider=%s pausa_provider=%s in_attesa=%s",
+                                job_id, provider, cause, sorted(pending))
             note_outcome = getattr(reporter, "note_atmos_outcome", None)
             if note_outcome is not None and (pending or attempts):
                 note_outcome(atmos_outcomes.aggregate(attempts, ATMOS_SERVICES, single=kind == "track"))
             if pending and suspended_sources("atmos").get("global_until"):
                 raise VerificationPaused("Sospensione globale", providers, "rate_limited")
-            if pending and paused_providers:
+            active_pause = set(paused_providers).intersection(a["provider"] for a in attempts)
+            amazon_available = amazon_native_ran and "ext:amazon" not in paused_providers
+            if pending and paused_providers and (not amazon_available or active_pause):
                 detail = "; ".join(failures)
                 raise VerificationPaused(f"Tracce sospese: {sorted(pending)}. {detail}".rstrip(), list(paused_providers),
                                          next(iter(paused_providers.values())))

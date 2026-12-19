@@ -37,7 +37,7 @@ def test_classification(reason, code):
     ("HTTP 503", "temporary_gateway"),
 ])
 def test_only_scoped_unanimous_denials_confirm_unavailability(monkeypatch, tmp_path, exceptional, code):
-    url = "https://open.spotify.com/track/1mItEeAlTepKfWUOpu8h6b"
+    url = "https://music.amazon.it/tracks/B093JDNKFD"
     track = {"number": 1, "title": "Track", "url": url}
     candidate = {"kind": "track", "item": {"url": url},
                  "preview": {"title": "Track", "artist": "Artist", "tracks": [track]}}
@@ -46,9 +46,6 @@ def test_only_scoped_unanimous_denials_confirm_unavailability(monkeypatch, tmp_p
     monkeypatch.setattr(ms, "_tidal_is_suspended", lambda: False)
 
     candidate["atmos_evidence"] = {"observations": []}
-
-    async def amazon(*args, **kwargs):
-        return ["https://music.amazon.it/tracks/B093JDNKFD"]
 
     async def apple(*args, **kwargs):
         return "https://music.apple.com/it/song/fixture/1234"
@@ -62,7 +59,6 @@ def test_only_scoped_unanimous_denials_confirm_unavailability(monkeypatch, tmp_p
         failure = SimpleNamespace(provider=provider, reason=reason, source=kwargs["urls"][0])
         return SimpleNamespace(failed=[failure], succeeded=[]), []
 
-    monkeypatch.setattr(ms, "_amazon_atmos_sources", amazon)
     monkeypatch.setattr(ms, "_resolve_apple_music_url", apple)
     monkeypatch.setattr(ms, "_resolve_tidal_tracks", tidal)
     monkeypatch.setattr(ms, "_run_mornye_download_request", download)

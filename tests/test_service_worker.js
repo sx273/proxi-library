@@ -3,6 +3,26 @@ const assert = require("node:assert/strict");
 const vm = require("node:vm");
 const fs = require("node:fs");
 
+test("the dashboard updates its script and revalidates the notification worker", async () => {
+  const html = fs.readFileSync("app/static/index.html", "utf8");
+  assert.match(html, /\/static\/app\.js\?v=50"/);
+  assert.match(html, /\/static\/device-profile\.js\?v=3"/);
+  const source = fs.readFileSync("app/static/device-profile.js", "utf8");
+  const registrations = [];
+  const worker = {};
+  const context = {
+    isSecureContext: true,
+    navigator: { serviceWorker: { register: async (url, options) => {
+      registrations.push([url, options.updateViaCache]);
+      return worker;
+    } } },
+  };
+  vm.runInNewContext(source.slice(source.indexOf("let workerRegistration;"), source.indexOf("let installPrompt;")), context);
+  assert.equal(await context.registerProxiWorker(), worker);
+  assert.equal(await context.registerProxiWorker(), worker);
+  assert.deepEqual(registrations, [["/service-worker.js", "none"]]);
+});
+
 test("notification worker tags summaries and opens direct links with no tab", async () => {
   const handlers = {};
   const history = [];

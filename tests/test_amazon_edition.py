@@ -116,7 +116,7 @@ def test_partial_selection_never_uses_album_or_reorders_tracks(amazon):
     assert actual == [album["tracks"][-1]["external_urls"], album["tracks"][-6]["external_urls"]]
 
 
-def test_only_amazon_attempt_receives_native_url(amazon, monkeypatch, tmp_path):
+def test_amazon_attempt_preserves_original_url(amazon, monkeypatch, tmp_path):
     candidate = fixture(amazon)
     original = candidate["preview"]["tracks"][0]["url"]
     requests = []
@@ -137,9 +137,10 @@ def test_only_amazon_attempt_receives_native_url(amazon, monkeypatch, tmp_path):
     with pytest.raises(RuntimeError):
         asyncio.run(ms.download_mornye(candidate, [1], tmp_path, "atmos", reporter))
     assert requests == [
-        (["ext:amazon"], ["https://music.amazon.it/tracks/B0D968D6LQ"]),
+        (["ext:amazon"], [original]),
         (["ext:apple-music"], [original]), (["ext:tidal-web"], [original]),
     ]
+    amazon.check_availability.assert_not_called()
 
 
 def test_edition_trace_reports_rejection_verification_and_cache(amazon, monkeypatch, caplog):

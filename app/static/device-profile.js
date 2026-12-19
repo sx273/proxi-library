@@ -28,7 +28,7 @@ function saveDeviceName(value) {
 let workerRegistration;
 function registerProxiWorker() {
   if (!isSecureContext || !("serviceWorker" in navigator)) return Promise.resolve(null);
-  workerRegistration ??= navigator.serviceWorker.register("/service-worker.js").catch(error => {
+  workerRegistration ??= navigator.serviceWorker.register("/service-worker.js", { updateViaCache: "none" }).catch(error => {
     workerRegistration = undefined;
     throw error;
   });
