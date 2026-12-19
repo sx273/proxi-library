@@ -73,3 +73,15 @@ test("an active Mornye circuit wait counts down independently of suspension retr
   assert.equal(ctx.circuitWaitText(state), "Qobuz · in attesa di Mornye");
   assert.equal(state.can_retry, undefined);
 });
+
+test("Turnstile uses the server deadline even without a circuit breaker", () => {
+  const source = fs.readFileSync("app/static/app.js", "utf8");
+  let tick = 0;
+  const ctx = vm.createContext({ performance: { now: () => tick }, providerNames: { "ext:amazon": "Amazon" },
+    formatSeconds: seconds => String(seconds) });
+  vm.runInContext(source.slice(source.indexOf("function withLocalDeadlines("), source.indexOf("function circuitWaitText(")), ctx);
+  const pause = ctx.withLocalDeadlines({ sources: [{ provider: "ext:amazon", until: 400, reason: "verification" }], server_time: 100 });
+  assert.equal(ctx.pauseText(pause), "Amazon · Verifica sospesa · 300");
+  tick += 299000;
+  assert.equal(ctx.pauseText(pause), "Amazon · Verifica sospesa · 1");
+});

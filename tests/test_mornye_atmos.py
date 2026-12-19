@@ -362,6 +362,8 @@ def test_album_validates_each_success_and_only_retries_missing(monkeypatch, tmp_
         assert track["disc_number"] == 2
         assert track["track_number"] == int(path.stem[0])
         checked.append(path.name)
+        if path.name == "4-incomplete.m4a":
+            raise ValueError("File troncato")
         if path.name == "2-invalid.m4a":
             raise ValueError("JOC assente")
         return path
@@ -395,7 +397,7 @@ def test_album_validates_each_success_and_only_retries_missing(monkeypatch, tmp_
         assert all(p.read_text() == "ext:amazon" for p in saved)
 
     assert checked[:3] == ["1.m4a", "2-invalid.m4a", "3.m4a"]
-    assert "4-incomplete.m4a" not in checked
+    assert "4-incomplete.m4a" in checked
     assert calls[0] == ("ext:amazon", [candidate["item"]["album_url"]], [1, 2, 3, 4])
     assert len(calls) == (2 if recover else 3)
     assert all(urls == [tracks[1]["url"], tracks[3]["url"]] and numbers == [2, 4]
@@ -451,15 +453,22 @@ def test_atmos_publication_after_fallbacks(monkeypatch, tmp_path, outcome, count
     if outcome in {"empty", "cancel"}:
         with pytest.raises(asyncio.CancelledError if outcome == "cancel" else RuntimeError):
             asyncio.run(run)
-        assert not list(library.rglob("*"))
+        # Cancellation during the next provider preserves the prior atomic batch.
+        assert len(list(library.rglob("*.m4a"))) == (15 if outcome == "cancel" else 0)
         return
 
-    saved = asyncio.run(run)
+    if outcome == "suspension":
+        with pytest.raises(ms.VerificationPaused) as pause:
+            asyncio.run(run)
+        assert pause.value.providers == ["ext:apple-music"] and len(calls) == 2
+        saved = list(map(str, library.rglob("*.m4a")))
+    else:
+        saved = asyncio.run(run)
     assert len(saved) == len(set(saved)) == count
     assert set(map(Path, saved)) == set(library.rglob("*.m4a"))
     assert all(Path(path).with_suffix(".lrc").read_text().strip() == "[00:10.99]Parola" for path in saved)
     assert [int(key) for key, ok, _ in reporter.finished if ok] == list(range(1, count + 1))
-    assert len(calls) == (1 if outcome == "complete" else 3)
+    assert len(calls) == {"complete": 1, "suspension": 2}.get(outcome, 3)
 
     index = ms.intelligence.LibraryIndex(
         tmp_path / "library.sqlite", lambda: [library], lambda parts: ("", "", parts[-1]),
@@ -525,10 +534,10 @@ def test_shared_verification_backoff_skips_only_matching_gateway(monkeypatch, tm
         {"create_file": "verified.m4a"},
     ])
     reporter = _DummyReporter()
-    saved = asyncio.run(ms.download_mornye(_sample_candidate(), [1], tmp_path, "atmos", reporter))
-    assert saved
-    assert [call["services"] for call in calls] == [["ext:amazon"], ["ext:tidal-web"]]
-    assert any("ext:apple-music: sospensione" in line for line in reporter.logs)
+    with pytest.raises(ms.VerificationPaused) as pause:
+        asyncio.run(ms.download_mornye(_sample_candidate(), [1], tmp_path, "atmos", reporter))
+    assert pause.value.providers == ["ext:amazon"]
+    assert [call["services"] for call in calls] == [["ext:amazon"]]
 
 
 def test_enhanced_lyrics_keep_spacing_metadata_and_crlf(tmp_path):
@@ -586,10 +595,12 @@ def test_pink_floyd_all_ten_reported_files_reach_publication(tmp_path, monkeypat
     assert len(set(saved)) == 10 and all(Path(path).exists() for path in saved)
 
 
-def test_complete_amazon_atmos_album_with_sparse_and_edition_specific_tags(monkeypatch, tmp_path):
+@pytest.mark.parametrize("partial_report", [False, True])
+def test_complete_amazon_atmos_album_with_sparse_and_edition_specific_tags(monkeypatch, tmp_path, partial_report):
     title = "Happier Than Ever"
     tracks = [
         {"number": number, "title": name, "artist": "Billie Eilish",
+         "url": f"https://music.apple.com/us/song/{100000+number}",
          "isrc": f"USABC21000{number:02}", "duration_ms": 240000}
         for number, name in enumerate(["Getting Older", *(f"Fixture {n}" for n in range(2, 17))], 1)
     ]
@@ -615,7 +626,8 @@ def test_complete_amazon_atmos_album_with_sparse_and_edition_specific_tags(monke
                 tags[path] = {"title": [track["title"]]} if number % 3 == 1 else {}
             paths.append(path)
         # Some files can be present without an individual success in the album report.
-        return SimpleNamespace(succeeded=[SimpleNamespace(file_path=path) for path in paths[:12]], failed=[]), []
+        return SimpleNamespace(succeeded=[SimpleNamespace(file_path=path) for path in paths[:12]],
+                               failed=[SimpleNamespace(reason="postprocessing")] if partial_report else []), []
 
     monkeypatch.setattr(ms, "_ensure_valid_registry_settings", lambda: None)
     monkeypatch.setattr(ms, "suspended_sources", lambda *_: {"sources": []})

@@ -183,7 +183,7 @@ body.splash-active.splash-revealing .layout {
   display: inline-block;
   opacity: 0;
   filter: blur(8px);
-  transform: translateX(-6px);
+  transform: translateX(var(--letter-offset, -6px));
   will-change: opacity, filter, transform;
   animation: splashCharReveal 0.34s cubic-bezier(0.22, 1, 0.36, 1) forwards;
   animation-delay: calc(1.6s + var(--i) * 30ms);
@@ -223,7 +223,7 @@ body.splash-active.splash-revealing .layout {
   from {
     opacity: 0;
     filter: blur(8px);
-    transform: translateX(-6px);
+    transform: translateX(var(--letter-offset, -6px));
   }
   to {
     opacity: 1;
@@ -3446,42 +3446,51 @@ body:has(#settingsDialog[open], #cloudflare-modal[open]) #confirmDialog .shimmer
   }
 }
 
-#profileIntro[open] {
+body.introducing { overflow: hidden; background: white; }
+body.introducing:not(.revealing-store) > :not(#profileIntro, #splashOverlay) {
+  visibility: hidden !important;
+}
+body.introducing > :not(#profileIntro, #splashOverlay) { pointer-events: none; }
+#profileIntro {
+  color-scheme: light;
   position: fixed;
   inset: var(--profile-top, 0px) 0 auto;
-  width: 100%;
-  max-width: none;
+  z-index: 1189;
   height: var(--profile-height, 100dvh);
-  max-height: none;
-  margin: 0;
-  padding: max(20px, env(safe-area-inset-top)) max(16px, env(safe-area-inset-right))
-    max(20px, env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left));
-  border: 0;
-  background: transparent;
-  color: var(--ink);
+  padding: max(20px, env(safe-area-inset-top)) max(20px, env(safe-area-inset-right))
+    max(20px, env(safe-area-inset-bottom)) max(20px, env(safe-area-inset-left));
+  background: white;
+  color: #1d1d1f;
+  display: grid;
+  grid-template-rows: minmax(0, 1fr) auto minmax(210px, 1fr);
+  justify-items: center;
   overflow: auto;
   overscroll-behavior: contain;
-  display: flex;
-  flex-direction: column;
+  transition: opacity .8s cubic-bezier(.4,0,.2,1);
 }
-#profileIntro::backdrop {
-  background: rgb(15 12 22 / .45);
-  -webkit-backdrop-filter: blur(12px);
-  backdrop-filter: blur(12px);
-  animation: profile-shade-in 340ms ease both;
+#profileIntroTitle {
+  --letter-offset: 0px;
+  grid-row: 2;
+  font: 700 clamp(26px, 8.5vw, 56px)/1.2 -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
+  letter-spacing: -.045em;
+  white-space: nowrap;
+  margin: 0;
 }
-.profile-card {
-  width: min(100%, 410px);
-  flex: none;
-  margin: auto;
-  padding: clamp(20px, 5vw, 32px);
+#profileIntroForm {
+  grid-row: 3;
+  width: min(100%, 340px);
+  align-self: start;
   display: grid;
-  gap: 12px;
-  background: color-mix(in srgb, var(--bg) 84%, var(--glass-bg));
-  animation: profile-card-in 340ms cubic-bezier(.22,.74,.24,1) both;
+  gap: 14px;
+  padding-top: 24px;
+  text-align: center;
+  animation: profile-focus .55s cubic-bezier(.22,1,.36,1) backwards;
 }
-.profile-card h2, .profile-card p { margin: 0; }
-.profile-card input, #profileSettingsName {
+#profileIntroForm .field-hint { color: #636367; margin: 0; }
+#profileIntroForm .dialog-actions { margin: 0; justify-content: center; }
+#profileIntroForm .button-secondary { background: #f5f5f7; color: #1d1d1f; }
+#profileIntroForm .button-primary { background: #1d1d1f; color: white; }
+#profileIntroName, #profileSettingsName {
   min-width: 0;
   width: 100%;
   font-size: 16px;
@@ -3490,24 +3499,22 @@ body:has(#settingsDialog[open], #cloudflare-modal[open]) #confirmDialog .shimmer
   border-radius: 12px;
   background: var(--surface-subtle);
 }
-#profileIntro.profile-leaving::backdrop { animation: profile-shade-in 260ms ease both reverse; }
-#profileIntro.profile-leaving .profile-card { animation: profile-card-in 260ms ease both reverse; }
-@keyframes profile-card-in {
-  from { transform: translateY(28px); opacity: 0; filter: blur(8px); }
-  to { transform: none; opacity: 1; filter: none; }
+#profileIntroName { color: #1d1d1f; background: #f5f5f7; border-color: #dedee2; }
+#profileIntro.profile-leaving { opacity: 0; }
+.profile-leaving > * { filter: blur(24px); transition: filter .8s cubic-bezier(.4,0,.2,1); }
+body.revealing-store > :not(#profileIntro, script) {
+  animation: profile-focus .8s cubic-bezier(.4,0,.2,1) both;
 }
-@keyframes profile-shade-in {
-  from { opacity: 0; }
-  to { opacity: 1; }
+@keyframes profile-focus {
+  from { opacity: 0; filter: blur(26px); }
+  to { opacity: 1; filter: none; }
 }
 @media (prefers-reduced-motion: reduce) {
-  #profileIntro::backdrop, #profileIntro .profile-card { animation: none; }
+  #profileIntroForm, body.revealing-store > *, #profileIntro .splash-char {
+    animation: none; opacity: 1; filter: none; transform: none;
+  }
 }
 /* Keep a single small blur surface on memory-constrained browsers. */
 .limited-motion-effects body.splash-active .layout,
 .limited-motion-effects .splash-overlay.is-leaving,
 .limited-motion-effects .splash-aura { filter: none; }
-.limited-motion-effects #profileIntro::backdrop {
-  -webkit-backdrop-filter: blur(5px);
-  backdrop-filter: blur(5px);
-}

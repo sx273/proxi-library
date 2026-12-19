@@ -22,10 +22,11 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from app.services import download_limits
+from app.services.download_queue import publication_stamp
 from app.services.timing import timed
 from app.services import provider_limits
 from app.services import amazon_edition, atmos_outcomes, library_intelligence as intelligence, tidal_edition
-from app.services.audio_publication import Publication, recording_identity, title_variant
+from app.services.audio_publication import Publication, recording_identity, title_variant, write_journal
 from app.services.album_tags import apply_album_tags, edition_fields, match_edition_tracks
 from app.services.atmos_container import audio_packet_hash, finalize_container
 from app.services.atmos_validation import _run as _run_audio_tool, validate_atmos_file
@@ -1352,7 +1353,7 @@ def _finalize_atmos_track(src: Path, album_tags: dict | None = None, track: dict
 
 
 async def _finalize_atmos_files(
-    edition: dict | None, matched: dict[Path, dict], provider: str, reporter: Any, *, issues=None,
+    edition: dict | None, matched: dict[Path, dict], provider: str, reporter: Any, *, issues=None, rejected=None,
 ) -> dict[int, Path]:
     started = perf_counter()
     downloaded = list(matched)
@@ -1378,6 +1379,14 @@ async def _finalize_atmos_files(
                     ) else "validation"
                     if isinstance(result, AtmosFinalizationError):
                         code = "finalization"
+                    if isinstance(result, OSError) or "Validatore mancante" in str(result):
+                        code = "local_io"
+                    elif code == "validation" and isinstance(result, ValueError):
+                        code = "integrity"
+                    elif not isinstance(result, (ValueError, AtmosFinalizationError)):
+                        code = "finalization"
+                    if rejected is not None:
+                        rejected[matched[src]["number"]] = code
                     issues.append({"code": code, "http": None})
                 reporter.status(str(matched[src]["number"]), "Validazione non riuscita")
                 reporter.log(f"{provider}: {src.name} — {result}")
@@ -1386,14 +1395,14 @@ async def _finalize_atmos_files(
                 raise result
             validated[matched[src]["number"]] = result
             reporter.status(str(matched[src]["number"]), "Validata")
-            reporter.log(f"{provider}: {src.name} — E-AC-3 JOC verificato")
+
     reporter.log(f"Validazione e finalizzazione Atmos: {len(validated)} tracce in {perf_counter() - started:.2f} s")
     return validated
 
 
 def _match_atmos_successes(
     report: Any, attempt: Path, tracks: list[dict], pending: set[int], kind: str, reporter: Any,
-    *, tidal_tracks=None, tidal_paths=None, strict_single=False, album_scan=False,
+    *, tidal_tracks=None, tidal_paths=None, strict_single=False, album_scan=False, rejected=None,
 ) -> dict[Path, dict]:
     root = attempt.resolve()
     tracks_by_number = {track["number"]: track for track in tracks}
@@ -1408,17 +1417,23 @@ def _match_atmos_successes(
     excluded = {Path(r.file_path) for r in skipped if getattr(r, "file_path", None)}
     excluded.update(Path(r.file_path) for r in results if r.file_path and getattr(r, "skipped", False))
     paths = [Path(r.file_path) for r in results if r.file_path and Path(r.file_path) not in excluded]
-    # The legacy engine can leave files without an individual success in a
-    # clean album run. A failed or skipped result may leave a partial file.
-    if album_scan and not (getattr(report, "failed", None) or skipped or excluded):
-        paths.extend(_collect_audio_files(attempt))
-    for path in paths:
+
+    # Post-processing can fail after a complete transfer. The report alone
+    # cannot establish which files survived. Never trust a file without validation.
+    def candidates():
+        yield from paths
+        # A stale path or an unmatchable success can hide another valid file.
+        # Enumerate staging at most once and only for unresolved results.
+        if album_scan and pending.difference(by_number):
+            yield from _collect_audio_files(attempt)
+
+    for path in candidates():
         try:
             src = path.resolve(strict=True)
             if src in seen_paths:
                 continue
             seen_paths.add(src)
-            if not src.is_relative_to(root) or not src.is_file():
+            if path.is_symlink() or not src.is_relative_to(root) or not src.is_file():
                 raise ValueError("File non valido nella directory del tentativo")
             if (tidal_paths or {}).get(src) in replacements:
                 original, native_isrc = replacements[tidal_paths[src]]
@@ -1432,6 +1447,12 @@ def _match_atmos_successes(
                 track = match_edition_tracks([src], tracks, bound=True)[src]
         except (ValueError, OSError) as exc:
             reporter.log(f"Risultato Atmos ignorato: {exc}")
+            if rejected is not None:
+                title = re.sub(r"^\d+(?:-\d+)?[. _-]+", "", path.stem)
+                numbers = [t["number"] for t in tracks if intelligence.normalized(t["title"]) ==
+                           intelligence.normalized(title)]
+                if len(numbers) == 1 and numbers[0] in pending:
+                    rejected[numbers[0]] = "identity" if isinstance(exc, ValueError) else "missing_file"
             continue
         if track["number"] in pending:
             by_number.setdefault(track["number"], []).append(src)
@@ -1441,6 +1462,8 @@ def _match_atmos_successes(
         if len(paths) == 1:
             matched[paths[0]] = tracks_by_number[number]
         else:
+            if rejected is not None:
+                rejected[number] = "ambiguous_identity"
             reporter.log(f"Risultati Atmos ambigui per la traccia {number}")
     return matched
 
@@ -1887,7 +1910,7 @@ def _relay_mornye_progress(reporter, selected_tracks):
         try:
             result = await original_download(local, metadata, *args, **kwargs)
             if key and active.get(key) is attempt:
-                reporter.status(key, "Trasferimento completato" if result.success else "In attesa di fallback")
+                reporter.status(key, "Trasferimento completato" if result.success else "Verifica esito del provider")
             return result
         finally:
             closed = True
@@ -2128,7 +2151,7 @@ def suspended_sources(audio_format: str, flac_providers=None) -> dict[str, Any]:
     relevant = [p for p in providers if (root / "extensions" / p.removeprefix("ext:") / "manifest.json").is_file()]
     for provider in relevant:
         row = by_provider.get(provider)
-        if row and row.get("state") in ("active", "refresh_due"):
+        if row and row.get("state") in ("active", "refresh_due") and not row.get("auth_paused_s"):
             available.append(provider)
             continue
         if row:
@@ -2158,24 +2181,34 @@ def suspended_sources(audio_format: str, flac_providers=None) -> dict[str, Any]:
             else:
                 available.append(provider)
     deadlines = {row["provider"]: row["until"] for row in sources}
+    reasons = {p: "verification" for p in deadlines}
+    scopes = {p: "gateway" for p in deadlines}
+    global_limit = provider_limits.until("global")
     for provider in providers:
         deadline = provider_limits.until(provider)
         circuit = mornye_circuit_remaining(provider)
+        if deadline > deadlines.get(provider, 0):
+            reasons[provider] = "rate_limited"
+            scopes[provider] = "global" if global_limit and global_limit + .001 >= deadline else "provider"
+        if circuit and circuit > 0 and now.timestamp() + circuit > max(deadline, deadlines.get(provider, 0)):
+            reasons[provider], scopes[provider] = "circuit", "provider"
         if circuit and circuit > 0:
             deadline = max(deadline, now.timestamp() + circuit)
         if deadline > now.timestamp():
             deadlines[provider] = max(deadlines.get(provider, 0), deadline)
     return {
         "sources": [{"provider": provider, "until": deadline} for provider, deadline in deadlines.items()],
+        "reasons": reasons, "scopes": scopes,
         "blocked": all(provider in deadlines for provider in (relevant or providers)),
         "known": known, "available": [p for p in available if p not in deadlines],
     }
 
 
 class VerificationPaused(RuntimeError):
-    def __init__(self, detail: str, providers: list[str]):
+    def __init__(self, detail: str, providers: list[str], reason="verification"):
         super().__init__(detail)
         self.providers = providers
+        self.reason = reason
 
 
 def _format_mornye_failures(report: Any, fallback_msg: str) -> str:
@@ -2204,6 +2237,9 @@ def _log_mornye_report_details(
     for skipped in getattr(report, "skipped", None) or []:
         provider = getattr(skipped, "provider", None) or "mornye"
         reason = getattr(skipped, "reason", None) or "già presente"
+        if quality == "DOLBY_ATMOS":
+            provider = services[0]
+            reason = atmos_outcomes.classify(reason)["code"]
         reporter.log(f"Saltata ({provider}): {reason}")
         logger.debug(
             "Mornye skipped [services=%s quality=%s provider=%s]: %s",
@@ -2215,11 +2251,15 @@ def _log_mornye_report_details(
     for failure in getattr(report, "failed", None) or []:
         provider = getattr(failure, "provider", None) or "mornye"
         reason = getattr(failure, "reason", None) or "download non riuscito"
+        if quality == "DOLBY_ATMOS":
+            provider = services[0]
         if services == ["ext:tidal-web"] and quality == "DOLBY_ATMOS":
             reason = _tidal_failure(reason)
+        elif quality == "DOLBY_ATMOS" and reason != "download_failed":
+            reason = atmos_outcomes.classify(reason)["code"]
         attempts = getattr(failure, "attempts", None)
         retryable = getattr(failure, "retryable", None)
-        source = _sanitize_log_url(getattr(failure, "source", None) or (urls[0] if urls else ""))
+        source = "omitted" if quality == "DOLBY_ATMOS" else _sanitize_log_url(getattr(failure, "source", None) or (urls[0] if urls else ""))
         reporter.log(f"Errore ({provider}): {reason}")
         logger.warning(
             "Mornye download failure [services=%s quality=%s allow_fallback=%s provider=%s attempts=%s retryable=%s source=%s]: %s",
@@ -2721,9 +2761,43 @@ async def _run_mornye_download_request(**kwargs):
         available = [service for service in services if service in acquired and not provider_limits.until(service)]
         if not available:
             raise VerificationPaused("Sorgenti temporaneamente sospese.", services)
+        if kwargs.get("quality") == "DOLBY_ATMOS":
+            if any(row["provider"] == available[0] for row in suspended_sources("atmos")["sources"]):
+                raise VerificationPaused("Sorgente temporaneamente sospesa.", available)
+            if started := getattr(reporter, "atmos_request_started", None):
+                started(available[0])
         scope = getattr(reporter, "mornye_transfer_scope", contextlib.nullcontext)
         with scope():
             return await _execute_mornye_download_request(**{**kwargs, "services": available})
+
+
+async def _atmos_requests(download, request, provider, check_cancelled):
+    """Keep the one native album request. Individual URLs are sequential in
+    Mornye 2.3.6, so recheck the runtime between them on the same client."""
+    from mornye import DownloadRequest
+
+    report = None
+    for index, url in enumerate(request.sources):
+        if index:
+            if check_cancelled:
+                check_cancelled()
+            if any(row["provider"] == provider for row in suspended_sources("atmos")["sources"]):
+                break
+        result = await download(request if len(request.sources) == 1 else
+                                DownloadRequest(sources=[url], config=request.config))
+        if report is None:
+            report = result
+        else:
+            for field in ("succeeded", "failed", "skipped"):
+                getattr(report, field).extend(getattr(result, field))
+        stop = False
+        for failure in getattr(result, "failed", None) or []:
+            provider_limits.observe(provider, failure)
+            if atmos_outcomes.classify(failure.reason)["code"] in {"suspended", "verification", "timeout", "rate_limited"}:
+                stop = True
+        if stop:
+            break
+    return report
 
 
 async def _execute_mornye_download_request(
@@ -2810,7 +2884,8 @@ async def _execute_mornye_download_request(
                     )
                     req = DownloadRequest(sources=urls, config=MornyeConfig.from_legacy_options(options))
                     with _observe_amazon_atmos(tmp_path, len(selected_tracks) == 1) as trace:
-                        report = await DownloadService.from_legacy_options(options).download(req)
+                        report = await _atmos_requests(DownloadService.from_legacy_options(options).download,
+                                                       req, services[0], check_cancelled)
                         if trace:
                             with contextlib.suppress(Exception):
                                 with trace.lock:
@@ -2821,13 +2896,17 @@ async def _execute_mornye_download_request(
                     config.download.max_concurrent = min(download_limits.tracks(service) for service in services)
                     req = DownloadRequest(sources=urls, config=config)
                     with _observe_flac_circuit(reporter, flac):
-                        report = await client.download_request(req)
+                        if flac:
+                            report = await client.download_request(req)
+                        else:
+                            report = await _atmos_requests(client.download_request, req, services[0], check_cancelled)
                     if trace:
                         logger.info("%s stage=report transferred=%s failures=%s", label,
                                     len(report.succeeded), [trace_error(f.reason) for f in report.failed])
     if check_cancelled is not None:
         check_cancelled()
-    for failure in getattr(report, "failed", []) or []:
+    failures = getattr(report, "failed", []) if flac else []
+    for failure in failures or []:
         source = getattr(failure, "provider", "") or ""
         if len(services) == 1:
             source = services[0]
@@ -2975,6 +3054,81 @@ def download_publication(destination, preview, tracks, check_storage=None):
     return publication, target, identities
 
 
+class LocalPublicationError(RuntimeError):
+    """The provider is done. Only local work can remedy this failure."""
+
+
+def _atmos_workspace(job_id):
+    return Path(os.environ.get("DASHBOARD_DATA", "/data/dashboard")) / ".atmos-recovery" / job_id
+
+
+@contextlib.contextmanager
+def _download_workspace(job_id):
+    if not job_id:
+        with tempfile.TemporaryDirectory(prefix="mornye_") as folder:
+            yield Path(folder)
+        return
+    root = _atmos_workspace(job_id)
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        yield root
+    finally:
+        if not (root / "validated.json").exists():
+            shutil.rmtree(root, ignore_errors=True)
+
+
+async def _publish_atmos_batch(verified, publication, target, identities, reporter, root, provider):
+    # The per-job staging directory survives a restart. The volume's existing
+    # publication journal remains the authority for committed files.
+    manifest = root / "validated.json"
+    files = {path: identities[n] for n, path in verified.items()}
+    for n in verified:
+        reporter.status(str(n), "Pubblicazione")
+
+    @timed("atmos_publication")
+    def commit():
+        if not manifest.exists():
+            record = {"provider": provider, "paths": {
+                n: [str(path.relative_to(root)), publication_stamp(path)] for n, path in verified.items()}}
+            write_journal(manifest, record)
+        for retry in range(2):
+            try:
+                _publish_audio_files(list(files), target, getattr(reporter, "begin_publication", None),
+                                     getattr(reporter, "check_cancelled", None), suffix=".m4a",
+                                     publication=publication, identities=files)
+                saved = publication.existing({n: identities[n] for n in verified}, ".m4a", target)
+                if saved.keys() != verified.keys():
+                    raise LocalPublicationError("Ricevute di pubblicazione incomplete")
+                manifest.unlink()
+                return saved
+            except OSError:
+                if retry:
+                    raise
+
+    task = asyncio.create_task(asyncio.to_thread(commit))
+    try:
+        saved = await asyncio.shield(task)
+    except asyncio.CancelledError:
+        await asyncio.gather(task, return_exceptions=True)
+        raise
+    except Exception as exc:
+        # Propagate storage guards without reclassifying them as provider errors.
+        if check := getattr(reporter, "check_cancelled", None):
+            check()
+        logger.warning("Atmos provider=%s pubblicazione locale sospesa tracce=%s errore=%s",
+                       provider, sorted(verified), type(exc).__name__)
+        raise LocalPublicationError("Pubblicazione locale sospesa") from exc
+    finally:
+        if end := getattr(reporter, "end_publication", None):
+            end()
+    if note := getattr(reporter, "note_published", None):
+        note(saved)
+    for n in saved:
+        title = re.sub(r"^\d+[. _-]+", "", verified[n].stem)
+        reporter.finish(str(n), True, f"Completata: {title}")
+    return saved
+
+
 async def download_mornye(
     candidate: dict[str, Any],
     selected_numbers: list[int],
@@ -3002,15 +3156,27 @@ async def download_mornye(
         raise RuntimeError("Nessuna traccia selezionata per il download.")
 
     edition = candidate.get("album_edition") if kind == "album" else None
-    for tr in selected_tracks:
-        key = str(tr["number"])
-        reporter.start(key, f"{tr['number']:02d}. {tr['title']}")
-        reporter.status(key, "In attesa")
-
     suffix = ".m4a" if fmt == "atmos" else ".flac"
     publication, target_dir, identities = download_publication(
         destination, preview, selected_tracks, getattr(reporter, "check_storage", None),
     )
+    job_id = getattr(reporter, "atmos_job_id", None) if fmt == "atmos" else None
+    if not isinstance(job_id, str) or not re.fullmatch(r"[a-zA-Z0-9_-]+", job_id):
+        job_id = None
+    resume = getattr(reporter, "resume_provider", None)
+    if job_id and (manifest := _atmos_workspace(job_id) / "validated.json").exists():
+        record = json.loads(manifest.read_text())
+        recovered = {}
+        for key, (relative, stamp) in record["paths"].items():
+            path = (manifest.parent / relative).resolve()
+            if (int(key) not in identities or not path.is_relative_to(manifest.parent.resolve())
+                    or not path.is_file() or publication_stamp(path) != stamp):
+                raise LocalPublicationError("Recupero locale non associabile al job")
+            recovered[int(key)] = path
+        await _publish_atmos_batch(recovered, publication, target_dir, identities, reporter,
+                                   manifest.parent, record["provider"])
+        resume = record["provider"]
+        shutil.rmtree(manifest.parent, ignore_errors=True)
     already = await asyncio.to_thread(publication.existing, identities, suffix, target_dir)
     note_published = getattr(reporter, "note_published", None)
     if note_published and already:
@@ -3023,6 +3189,11 @@ async def download_mornye(
         if not selected_tracks:
             return list(dict.fromkeys(map(str, already.values())))
         individual_only = True
+
+    for tr in selected_tracks:
+        key = str(tr["number"])
+        reporter.start(key, f"{tr['number']:02d}. {tr['title']}")
+        reporter.status(key, "In attesa")
 
     album_url = str(
         item.get("album_url") or item.get("external_url") or item.get("url") or ""
@@ -3056,8 +3227,7 @@ async def download_mornye(
         raise RuntimeError("Nessun URL valido disponibile per il download Mornye.")
 
     saved_files: list[str] = []
-    with tempfile.TemporaryDirectory(prefix="mornye_") as tmp_dir:
-        tmp_path = Path(tmp_dir)
+    with _download_workspace(job_id) as tmp_path:
         if fmt == "atmos":
             album_tracks = [
                 {**tr, "album": preview.get("album") or preview.get("title"),
@@ -3065,34 +3235,32 @@ async def download_mornye(
                 for tr in preview["tracks"]
             ]
             pending = {tr["number"] for tr in selected_tracks}
-            validated: dict[int, Path] = {}
             track_sources = atmos_individual_sources(album_tracks)
             failures = []
             attempts = []
-            suspended_scopes = set()
-            paused_providers = []
-            for index, provider in enumerate(ATMOS_SERVICES):
+            published = {}
+            start = ATMOS_SERVICES.index(resume) if resume in ATMOS_SERVICES else 0
+            for index, provider in enumerate(ATMOS_SERVICES[start:], start):
                 scope = _signed_session_scope(provider)
                 tidal = provider == "ext:tidal-web"
                 outcome = {"provider": provider, "issues": [], "confirmed": False}
+                if observe := getattr(reporter, "select_atmos_provider", None):
+                    observe(provider)
+                snapshot = suspended_sources("atmos")
+                if any(row["provider"] == provider for row in snapshot["sources"]) or (tidal and _tidal_is_suspended()):
+                    raise VerificationPaused(f"{provider}: sospese {sorted(pending)}", [provider])
                 attempts.append(outcome)
-                suspended = {row["provider"] for row in suspended_sources("atmos")["sources"]}
-                if provider in suspended or scope in suspended_scopes or (tidal and _tidal_is_suspended()):
-                    reason = f"{provider}: sospensione temporanea del provider"
-                    failures.append(reason)
-                    outcome["issues"].append({"code": "suspended", "http": None})
-                    paused_providers.append(provider)
-                    reporter.log(reason)
-                    continue
+                report = None
+                reported_failures = []
+                rejected = {}
                 label = "eac3" if provider == "ext:amazon" else quality
-                attempt = tmp_path / provider.removeprefix("ext:")
-                attempt.mkdir()
+                attempt = Path(tempfile.mkdtemp(prefix=provider.removeprefix("ext:") + "-", dir=tmp_path))
                 tidal_tracks, tidal_paths = {}, {}
                 try:
                     attempt_tracks = selected_tracks
                     sources = list(urls)
-                    use_album_source = download_all_album and not validated
-                    if validated:
+                    use_album_source = download_all_album and not published
+                    if published:
                         attempt_tracks = [
                             tr for tr in selected_tracks
                             if tr["number"] in pending and tr["number"] in track_sources
@@ -3116,9 +3284,9 @@ async def download_mornye(
                                     duration_ms=meta.get("duration_ms") or 0,
                                     metadata={key: meta[key] for key in ("explicit", "version") if key in meta},
                                 )
-                                if resolved and (not (validated or individual_only) or _atmos_track_reference(resolved)):
+                                if resolved and (not (published or individual_only) or _atmos_track_reference(resolved)):
                                     sources[i] = resolved
-                    if validated or individual_only:
+                    if published or individual_only:
                         refs = [_atmos_track_reference(url) for url in sources]
                         if len(set(refs)) != len(refs):
                             sources = [track_sources[tr["number"]] for tr in attempt_tracks]
@@ -3163,72 +3331,96 @@ async def download_mornye(
                             and outcome["issues"][0]["code"] == "confirmed_unavailable"
                             and not getattr(report, "succeeded", None) and not getattr(report, "skipped", None)
                         )
-                    matched = _match_atmos_successes(
-                        report, attempt, album_tracks,
-                        {tr["number"] for tr in attempt_tracks} & pending, kind, reporter,
-                        tidal_tracks=tidal_tracks, tidal_paths=tidal_paths,
-                        strict_single=tidal and bool(candidate.get("atmos_evidence")),
-                        album_scan=provider == "ext:amazon" and use_album_source,
-                    )
-                    for tr in matched.values():
-                        reporter.status(str(tr["number"]), "Finalizzazione e validazione")
-                    if len(matched) < len(getattr(report, "succeeded", None) or []):
-                        outcome["issues"].append({"code": "resolution", "http": None})
-                    verified = await _finalize_atmos_files(edition, matched, provider, reporter, issues=outcome["issues"])
-                    if provider == "ext:apple-music" and os.environ.get("PROXI_APPLE_ATMOS_TRACE") == "1":
-                        logger.info("Apple Atmos trace stage=validation matched=%s joc_validated=%s",
-                                    len(matched), len(verified))
-                    if provider == "ext:tidal-web" and os.environ.get(_TIDAL_TRACE_ENV) == "1":
-                        logger.info("TIDAL Atmos trace stage=validation matched=%s joc_validated=%s",
-                                    len(matched), len(verified))
-                    validated.update(verified)
-                    pending.difference_update(validated)
-                    if not pending:
-                        break
-                    if tidal and getattr(report, "failed", None):
-                        raise ValueError("; ".join(dict.fromkeys(_tidal_failure(f.reason) for f in report.failed)))
-                    raise ValueError(_format_mornye_failures(
-                        report, f"Tracce senza file Atmos convalidato: {', '.join(map(str, sorted(pending)))}"
-                    ))
+                except VerificationPaused:
+                    if not any(attempt.iterdir()):
+                        raise
+                    outcome["issues"].append({"code": "suspended", "http": None})
                 except Exception as exc:
-                    check_cancelled = getattr(reporter, "check_cancelled", None)
-                    if check_cancelled is not None:
-                        check_cancelled()
-                    if not outcome["issues"]:
-                        provider_limits.observe(provider, exc)
-                        outcome["issues"].append(atmos_outcomes.classify(exc))
-                    failures.append(f"{provider}: {exc}")
-                    reporter.log(f"{provider} ({label}): {exc}")
-                    paused = getattr(reporter, "mornye_verification_paused", None)
-                    if (provider_limits.until(provider)
-                        or tidal and (isinstance(exc, VerificationPaused) or _tidal_is_suspended())
-                        or "verification paused after a failed attempt" in str(exc).lower() or (
-                        scope and paused is not None and paused(scope[0])
-                    )):
-                        outcome["confirmed"] = False
-                        if {"code": "suspended", "http": None} not in outcome["issues"]:
-                            outcome["issues"].append({"code": "suspended", "http": None})
-                        paused_providers.append(provider)
-                        if scope:
-                            suspended_scopes.add(scope)
-                    if index + 1 < len(ATMOS_SERVICES):
-                        next_provider = ATMOS_SERVICES[index + 1]
-                        if _signed_session_scope(next_provider) not in suspended_scopes:
-                            reporter.log(f"Fallback su {next_provider}")
+                    if check := getattr(reporter, "check_cancelled", None):
+                        check()
+                    if isinstance(exc, OSError) and not isinstance(exc, (TimeoutError, ConnectionError)):
+                        raise
+                    provider_limits.observe(provider, exc)
+                    outcome["issues"].append(atmos_outcomes.classify(exc))
+
+                matching_tracks = album_tracks
+                if provider == "ext:amazon" and (cached := candidate.get("_amazon_edition")):
+                    native = cached[1]
+                    if native["complete"] and (sources == [native["album"]] or
+                            sources == [native["tracks"].get(t["number"]) for t in attempt_tracks]):
+                        # Only bind alternate IDs verified in full album context,
+                        # and only when those exact native sources were used.
+                        matching_tracks = [{**t, "amazon_isrc": native.get("equivalent_isrcs", {}).get(t["number"])}
+                                           for t in album_tracks]
+                matched = _match_atmos_successes(
+                    report, attempt, matching_tracks,
+                    {tr["number"] for tr in attempt_tracks} & pending, kind, reporter,
+                    tidal_tracks=tidal_tracks, tidal_paths=tidal_paths,
+                    strict_single=tidal and bool(candidate.get("atmos_evidence")),
+                    album_scan=True, rejected=rejected,
+                )
+                for tr in matched.values():
+                    reporter.status(str(tr["number"]), "Finalizzazione e validazione")
+                if len(matched) < len(getattr(report, "succeeded", None) or []):
+                    outcome["issues"].append({"code": "resolution", "http": None})
+                verified = await _finalize_atmos_files(edition, matched, provider, reporter, issues=outcome["issues"], rejected=rejected)
+                if provider == "ext:apple-music" and os.environ.get("PROXI_APPLE_ATMOS_TRACE") == "1":
+                    logger.info("Apple Atmos trace stage=validation matched=%s joc_validated=%s",
+                                len(matched), len(verified))
+                if provider == "ext:tidal-web" and os.environ.get(_TIDAL_TRACE_ENV) == "1":
+                    logger.info("TIDAL Atmos trace stage=validation matched=%s joc_validated=%s",
+                                len(matched), len(verified))
+                # No provider exception handler around the local commit.
+                if verified:
+                    published.update(await _publish_atmos_batch(
+                        verified, publication, target_dir, identities, reporter, tmp_path, provider))
+                    pending.difference_update(published)
+                codes = {issue["code"] for issue in outcome["issues"]}
+                reason = ",".join(sorted(codes)) or "nessun_file_associato"
+                missing = {n: rejected.get(n, reason) for n in sorted(pending)}
+                requested = sorted(t["number"] for t in attempt_tracks)
+                transfers = getattr(reporter, "native_transfers", None)
+                confirmed = sorted(transfers) if isinstance(transfers, set) else []
+                summary = (f"{provider} richieste={requested} trasferimenti_segnalati={confirmed} "
+                           f"successi_nativi={len(getattr(report, 'succeeded', []) or [])} "
+                           f"identificate={sorted(t['number'] for t in matched.values())} "
+                           f"validate={sorted(verified)} pubblicate={sorted(published)} "
+                           f"presenti={sorted(already)} mancanti={missing}")
+                reporter.log(summary)
+                logger.info("Atmos job=%s %s", job_id, summary)
+                if not pending:
+                    break
+                if codes & {"local_io", "finalization"}:
+                    raise RuntimeError("Errore locale di finalizzazione Atmos")
+                detail = reason
+                if tidal and reported_failures:
+                    detail = _tidal_failure(reported_failures[0].reason)
+                elif reported_failures and reported_failures[0].reason == "download_failed":
+                    detail = "apple: download_failed" if provider == "ext:apple-music" else "download_failed"
+                failures.append(f"{provider}: {detail}")
+                paused = getattr(reporter, "mornye_verification_paused", None)
+                if (codes & {"verification", "suspended", "rate_limited", "timeout"}
+                        or (scope and paused and paused(scope[0]))
+                        or any(row["provider"] == provider for row in suspended_sources("atmos")["sources"])):
+                    cause = next((c for c in ("temporary_gateway", "rate_limited", "timeout") if c in codes), "verification")
+                    logger.info("Atmos job=%s provider=%s sospese=%s causa=%s", job_id, provider, sorted(pending), cause)
+                    raise VerificationPaused(f"{provider}: sospese {sorted(pending)} ({detail})", [provider], cause)
+                if index + 1 < len(ATMOS_SERVICES):
+                    following = ATMOS_SERVICES[index + 1]
+                    reporter.log(f"Fallback su {following}: {missing}")
+                    logger.info("Atmos job=%s fallback=%s motivi=%s", job_id, following, missing)
             note_outcome = getattr(reporter, "note_atmos_outcome", None)
             if pending and note_outcome is not None:
                 note_outcome(atmos_outcomes.aggregate(attempts, ATMOS_SERVICES, single=kind == "track"))
-            if not validated:
+            if not published and not already:
                 failure_reasons = "; ".join(failures)
-                if paused_providers:
-                    raise VerificationPaused(failure_reasons, paused_providers)
                 for tr in selected_tracks:
                     reporter.finish(str(tr["number"]), False, failure_reasons)
                 raise RuntimeError(failure_reasons)
-            if pending and paused_providers:
-                note_suspension = getattr(reporter, "note_mornye_suspension", None)
-                if note_suspension is not None:
-                    note_suspension(paused_providers)
+            for number in sorted(pending):
+                reporter.finish(str(number), False, f"File non pubblicato: {number}")
+            return list(dict.fromkeys(str(path) for n in selected_numbers
+                                      if (path := published.get(n) or already.get(n))))
 
         else:
             ordered = flac_provider_order(flac_providers)
@@ -3343,7 +3535,6 @@ async def download_mornye(
                 reporter.status(str(number), "Pubblicazione")
             paths = [validated[tr["number"]] for tr in selected_tracks if tr["number"] in validated]
             files = {path: identities[number] for number, path in validated.items()}
-            started = perf_counter()
             task = asyncio.create_task(asyncio.to_thread(
                 _publish_audio_files, paths, target_dir, begin_commit,
                 getattr(reporter, "check_cancelled", None),
@@ -3359,8 +3550,6 @@ async def download_mornye(
             except asyncio.CancelledError:
                 await asyncio.gather(task, return_exceptions=True)
                 raise
-            if fmt == "atmos":
-                reporter.log(f"Pubblicazione Atmos: {perf_counter() - started:.2f} s")
 
         for tr in selected_tracks:
             key = str(tr["number"])
@@ -3369,6 +3558,4 @@ async def download_mornye(
             else:
                 reporter.finish(key, False, f"File non pubblicato: {tr['title']}")
 
-    if fmt == "atmos":
-        reporter.log(f"{len(saved_files)} M4A, Dolby Atmos E-AC-3 JOC verificato")
     return list(dict.fromkeys([*map(str, already.values()), *saved_files]))

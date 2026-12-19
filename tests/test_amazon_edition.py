@@ -305,6 +305,7 @@ def test_full_album_can_match_native_atmos_isrc_with_independent_context(amazon)
     album["release_date"] = candidate["album_edition"]["tags"]["DATE"] = "2021-07-30"
     album["tracks"][0]["isrc"] = "USABC2100099"
     assert resolve(candidate, full=True) == [album["album_url"]]
+    assert candidate["_amazon_edition"][1]["equivalent_isrcs"] == {1: "USABC2100099"}
     candidate.pop("_amazon_edition")
     album["tracks"][0]["duration_ms"] += 5000
     assert resolve(candidate, full=True) == ["original"]

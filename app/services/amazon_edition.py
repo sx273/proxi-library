@@ -162,6 +162,7 @@ def _verify_album(album, candidate, title, artist, barcode, trace=None, *, get_t
                      and date == str(album.get("release_date") or "")[:10])
     urls = {}
     contextual = {}
+    equivalent_isrcs = {}
     asin_counts = Counter(row.get("id") for row in native_tracks)
     failures = []
     for track in tracks:
@@ -209,6 +210,8 @@ def _verify_album(album, candidate, title, artist, barcode, trace=None, *, get_t
                     url = _url(possible, "track")
                     if url and asin_counts[possible["id"]] == 1:
                         contextual[track["number"]] = url
+                        if right["isrc"]:
+                            equivalent_isrcs[track["number"]] = right["isrc"]
                         continue
         if row is None:
             failures.append(("track_mismatch", "multiple_recordings" if matches else "recording_identity"))
@@ -231,7 +234,10 @@ def _verify_album(album, candidate, title, artist, barcode, trace=None, *, get_t
             trace.update(reason=failures[0][0], detail=failures[0][1])
     if not urls:
         return {}
-    return {"album": _url(album, "album"), "tracks": urls, "complete": len(urls) == len(tracks)}
+    result = {"album": _url(album, "album"), "tracks": urls, "complete": len(urls) == len(tracks)}
+    if result["complete"] and equivalent_isrcs:
+        result["equivalent_isrcs"] = equivalent_isrcs
+    return result
 
 
 def resolve(candidate, cancelled, trace=None):

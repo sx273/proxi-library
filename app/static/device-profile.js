@@ -79,40 +79,40 @@ function bindDeviceProfile() {
   void registerProxiWorker().catch(() => {});
 }
 
-function openDeviceProfile() {
+function prepareDeviceProfile() {
   if (deviceProfile.introduced) return;
-  const openDialog = document.querySelector("dialog[open]");
-  if (openDialog) {
-    openDialog.addEventListener("close", openDeviceProfile, { once: true });
-    return;
-  }
-  const dialog = document.querySelector("#profileIntro");
+  const intro = document.querySelector("#profileIntro");
+  const title = document.querySelector("#profileIntroTitle");
   const input = document.querySelector("#profileIntroName");
-  const viewport = window.visualViewport;
-  const fitViewport = () => {
-    dialog.style.setProperty("--profile-height", `${viewport.height}px`);
-    dialog.style.setProperty("--profile-top", `${viewport.offsetTop}px`);
-  };
-  if (viewport) {
-    fitViewport();
-    viewport.addEventListener("resize", fitViewport);
-    viewport.addEventListener("scroll", fitViewport);
-  }
-  dialog.addEventListener("close", () => {
-    viewport?.removeEventListener("resize", fitViewport);
-    viewport?.removeEventListener("scroll", fitViewport);
-  }, { once: true });
   const form = document.querySelector("#profileIntroForm");
-  const finish = name => {
-    if (dialog.classList.contains("profile-leaving")) return;
+  const reduced = matchMedia("(prefers-reduced-motion: reduce)");
+  const viewport = window.visualViewport;
+  const fit = () => {
+    if (!viewport) return;
+    intro.style.setProperty("--profile-height", viewport.height + "px");
+    intro.style.setProperty("--profile-top", viewport.offsetTop + "px");
+  };
+  fit();
+  viewport?.addEventListener("resize", fit);
+  viewport?.addEventListener("scroll", fit);
+  document.body.classList.add("introducing");
+  intro.hidden = false;
+
+  function finish(name) {
+    if (intro.classList.contains("profile-leaving")) return;
     saveDeviceName(name);
     input.blur();
-    if (matchMedia("(prefers-reduced-motion: reduce)").matches) dialog.close();
-    else {
-      dialog.classList.add("profile-leaving");
-      setTimeout(() => dialog.close(), 280);
-    }
-  };
+    const close = () => {
+      viewport?.removeEventListener("resize", fit);
+      viewport?.removeEventListener("scroll", fit);
+      intro.hidden = true;
+      document.body.classList.remove("introducing", "revealing-store");
+    };
+    if (reduced.matches) return close();
+    intro.classList.add("profile-leaving");
+    document.body.classList.add("revealing-store");
+    setTimeout(close, 820);
+  }
   input.addEventListener("input", () => input.setCustomValidity(""));
   form.addEventListener("submit", event => {
     event.preventDefault();
@@ -124,9 +124,32 @@ function openDeviceProfile() {
     }
   });
   document.querySelector("#profileSkip").addEventListener("click", () => finish(""));
-  dialog.addEventListener("cancel", event => {
-    event.preventDefault();
-    finish("");
-  });
-  dialog.showModal();
+
+  return () => {
+    const phrase = title.getAttribute("aria-label");
+    if (reduced.matches) {
+      title.textContent = phrase;
+      form.hidden = false;
+      return;
+    }
+    let delay = 0;
+    for (const char of phrase) {
+      if (char === " ") {
+        title.append(" ");
+        delay += 310;
+        continue;
+      }
+      const letter = document.createElement("span");
+      letter.textContent = char;
+      letter.setAttribute("aria-hidden", "true");
+      letter.className = "splash-char";
+      letter.style.animationDelay = delay + "ms";
+      title.append(letter);
+      delay += 65;
+    }
+    const show = () => { form.hidden = false; };
+    title.lastElementChild.addEventListener("animationend", show, { once: true });
+    // Preserve access if styles are unavailable or the OS cancels motion.
+    setTimeout(show, delay + 500);
+  };
 }

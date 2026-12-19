@@ -69,7 +69,7 @@ def _text(value) -> str:
 
 
 def _track_key(value: str) -> str:
-    return " ".join(re.sub(r"[^\w]+", " ", unicodedata.normalize("NFKC", value).casefold()).split())
+    return " ".join(re.sub(r"[\W_]+", " ", unicodedata.normalize("NFKC", value).casefold()).split())
 
 
 def match_edition_tracks(
@@ -87,41 +87,45 @@ def match_edition_tracks(
         mp4 = isinstance(audio, MP4)
         title = _text((tags.get("©nam") if mp4 else None) or tags.get("title"))
         artist = _track_key(_text((tags.get("©ART") if mp4 else None) or tags.get("artist")))
-        album = _track_key(_text((tags.get("©alb") if mp4 else None) or tags.get("album")))
+        album_title = _text((tags.get("©alb") if mp4 else None) or tags.get("album"))
+        album = _track_key(re.sub(r"\s*\[explicit\]$", "", album_title, flags=re.I))
         isrc = _key(_text((tags.get("----:com.apple.iTunes:ISRC") if mp4 else None) or tags.get("isrc")))
         name = re.sub(r"^\d+(?:-\d+)?[. _-]+", "", path.stem)
-        by_isrc = [t for t in tracks if isrc and _key(t.get("isrc") or "") == isrc]
+        by_isrc = [t for t in tracks if isrc and isrc in (_key(t.get("isrc") or ""), t.get("amazon_isrc"))]
         by_title = [t for t in tracks if title and _track_key(title) == _track_key(t["title"])]
         by_filename = [t for t in tracks if _track_key(name) == _track_key(t["title"])]
-        if by_isrc:
-            candidates = by_isrc
-        elif by_title:
-            candidates = by_title
-        elif not title:
-            candidates = by_filename or (tracks if bound else [])
-        else:
-            candidates = []
+        # As in newEngine, narrow ambiguous IDs by title then filename.
+        # A conflicting known title cannot be repaired by the filename.
+        candidates = by_isrc or by_title or by_filename or (tracks if bound and not title else [])
+        if by_title:
+            candidates = [t for t in candidates if t in by_title]
+        if by_filename:
+            candidates = [t for t in candidates if t in by_filename]
 
         duration = library.duration_ms(getattr(getattr(audio, "info", None), "length", 0), 1000)
         compatible = []
         for track in candidates:
             expected_artist = _track_key(track.get("artist") or "")
-            expected_album = _track_key(track.get("album") or "")
+            expected_album = _track_key(re.sub(r"\s*\[explicit\]$", "", track.get("album") or "", flags=re.I))
             expected_isrc = _key(track.get("isrc") or "")
+            variant = title_variant(track["title"])
             if title and track not in by_title:
+                # A numbered native title is also used as a filename by Mornye.
+                bare = re.sub(r"^\d+(?:-\d+)?[. _-]+", "", title)
+                if track not in by_filename or _track_key(bare) != _track_key(track["title"]):
+                    continue
+            if title_variant(name) and title_variant(name) != variant:
                 continue
-            if (by_filename and track not in by_filename) or (
-                title_variant(name) and title_variant(name) != title_variant(track["title"])
-            ):
+            if album and expected_album and title_variant(album_title) != title_variant(track["album"]):
                 continue
             if artist and expected_artist and artist != expected_artist:
                 continue
-            if isrc and expected_isrc and isrc != expected_isrc:
+            if isrc and expected_isrc and isrc not in (expected_isrc, track.get("amazon_isrc")):
                 expected_duration = library.describe(track)["duration"]
                 # A stereo/Atmos ISRC change needs independent recording
                 # evidence from the delivered file.
                 if not (track in by_title and artist and artist == expected_artist and
-                        album and album == expected_album and duration and expected_duration and
+                        (not album or album == expected_album) and duration and expected_duration and
                         abs(duration - expected_duration) <= 2000):
                     continue
             compatible.append(track)
@@ -168,6 +172,9 @@ def apply_album_tags(audio, fields: dict, track: dict) -> bool:
         assign(target, [value.encode("utf-8") if mp4 and target.startswith("----:") else value] if value else None)
 
     for number, total, atom in (("track_number", "track_total", "trkn"), ("disc_number", "disc_total", "disk")):
+        if mp4 and not track.get(number):
+            # Keep native numbering when the catalogue omitted this position.
+            continue
         current = track[number]
         count = track.get(total, 0)
         if mp4:

@@ -21,7 +21,6 @@
       }
       @media (prefers-reduced-motion: reduce) {
         html.app-boot #splashOverlay { display: none; }
-        html.app-boot body > :not(#splashOverlay) { opacity: revert !important; }
       }
     </style>
     <noscript><style>
@@ -42,7 +41,7 @@
     <link rel="manifest" href="/static/manifest.webmanifest?v=4" />
     <link rel="apple-touch-icon" sizes="180x180" href="/static/app-icon.png" />
     <link rel="preload" href="/static/note_home-splash.png" as="image" media="(prefers-reduced-motion: no-preference)">
-    <link rel="stylesheet" href="/static/styles.css?v=32" />
+    <link rel="stylesheet" href="/static/styles.css?v=33" />
     <link rel="stylesheet" href="/static/artist.css?v=3" />
     <link rel="stylesheet" href="/static/downloads.css?v=2" />
   </head>
@@ -457,23 +456,22 @@
       </div>
     </dialog>
 
-    <dialog id="profileIntro" aria-labelledby="profileIntroTitle">
-      <form class="profile-card glass-card" id="profileIntroForm">
-        <h2 id="profileIntroTitle" tabindex="-1" autofocus>Come ti chiami?</h2>
-        <label for="profileIntroName">Nome</label>
-        <input id="profileIntroName" autocomplete="given-name" maxlength="64" required />
+    <section id="profileIntro" aria-labelledby="profileIntroTitle" hidden>
+      <h1 id="profileIntroTitle" aria-label="Come ti chiami?"></h1>
+      <form id="profileIntroForm" hidden>
+        <input id="profileIntroName" aria-label="Nome" placeholder="Nome" autocomplete="given-name" maxlength="64" required />
         <p class="field-hint">Il tuo nome comparirà accanto ai download che richiedi.</p>
         <div class="dialog-actions">
           <button type="button" class="button-secondary" id="profileSkip">Salta</button>
           <button type="submit" class="button-primary">Continua</button>
         </div>
       </form>
-    </dialog>
+    </section>
     <div class="toast" id="toast" role="status" aria-live="polite"></div>
     <script src="/static/artist.js?v=5" defer></script>
     <script src="/static/follow.js?v=1" defer></script>
-    <script src="/static/device-profile.js?v=1" defer></script>
+    <script src="/static/device-profile.js?v=2" defer></script>
     <script src="/static/notifications.js?v=4" defer></script>
-    <script src="/static/app.js?v=48" defer></script>
+    <script src="/static/app.js?v=49" defer></script>
   </body>
 </html>

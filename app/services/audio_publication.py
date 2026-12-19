@@ -60,7 +60,7 @@ def _sync_dir(path):
         os.close(fd)
 
 
-def _write_json(path, value):
+def write_journal(path, value):
     temporary = path.with_suffix(".tmp")
     with temporary.open("w", encoding="utf-8") as file:
         json.dump(value, file, ensure_ascii=False)
@@ -157,7 +157,7 @@ class Publication:
         known = {entry["path"] for entry in additions}
         if additions:
             receipts[:] = [entry for entry in receipts if entry["path"] not in known] + additions
-            _write_json(self.receipts, receipts)
+            write_journal(self.receipts, receipts)
         self._clear_pending(stage)
 
     def _clear_pending(self, stage):
@@ -284,7 +284,7 @@ class Publication:
                             os.fsync(file.fileno())
                     _sync_dir(stage)
                     _sync_dir(target)
-                    _write_json(self.pending, transaction)
+                    write_journal(self.pending, transaction)
                     self._commit(transaction, receipts)
                 return list(dict.fromkeys(saved))
             finally:

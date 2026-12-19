@@ -98,12 +98,13 @@ const PAUSE_ICON_SVG = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7.
 /** Reveal the Store on the intro's timeline while its requests run in the background. */
 function initSplash() {
   const overlay = document.querySelector("#splashOverlay");
+  const intro = typeof prepareDeviceProfile === "function" && prepareDeviceProfile();
   const finish = () => {
     overlay?.remove();
     document.documentElement.classList.remove("app-boot");
     document.body.classList.remove("splash-active", "splash-revealing");
     document.body.classList.add("cards-reveal-ready");
-    if (typeof openDeviceProfile === "function") openDeviceProfile();
+    if (intro) intro();
   };
 
   clearTimeout(window.splashWatchdog);
@@ -2157,10 +2158,13 @@ function suspensionRemaining(state, until) {
 }
 
 function pauseText(state) {
+  if (state?.reason === "publication") return "Pubblicazione locale sospesa.";
   if (state?.reason === "storage") return "In attesa del volume o di spazio disponibile.";
   if (!state?.sources.length) return "Tempo residuo non disponibile.";
-  return state.sources.map(({ provider, until }) => {
-    const name = providerNames[provider] || provider;
+  return state.sources.map(({ provider, until, reason, scope }) => {
+    const cause = { verification: "Verifica sospesa", rate_limited: "Limite richieste",
+      circuit: "Circuit breaker", temporary_gateway: "Errore temporaneo", timeout: "Timeout" }[reason];
+    const name = [scope === "global" ? "Tutti i provider" : providerNames[provider] || provider, cause].filter(Boolean).join(" · ");
     if (!until) return `${name} · sospensione temporanea`;
     const remaining = suspensionRemaining(state, until);
     return `${name} · ${remaining ? formatSeconds(Math.ceil(remaining / 1000)) : "Verifica disponibilità…"}`;
@@ -2243,7 +2247,7 @@ function updateSuspensionDisplay() {
   for (const [id, state] of pausedJobs) {
     const row = document.querySelector(`[data-job="${id}"]`);
     const counter = row?.querySelector("[data-job-pause]");
-    if (counter) counter.textContent = state.can_retry ? "Puoi riprovare il download." : pauseText(state);
+    if (counter) counter.textContent = state.reason === "publication" ? "Riprova la pubblicazione locale." : state.can_retry ? "Puoi riprovare il download." : pauseText(state);
     const retry = row?.querySelector('[data-job-action="retry"]');
     if (retry) retry.disabled = !state.can_retry || jobActions.has(id);
   }
@@ -2268,7 +2272,7 @@ function scheduleSuspensionTick() {
       }
     }
     for (const [id, state] of pausedJobs) {
-      if (!jobActions.has(id) && due(state)) refreshPausedJob(id);
+      if (!jobActions.has(id) && due(state) && !activeJobs.has(id)) refreshPausedJob(id);
     }
     updateSuspensionDisplay();
     scheduleSuspensionTick();
@@ -2437,7 +2441,7 @@ function updateJob(job, notify = true) {
   } else {
     activeCircuitWaits.delete(job.id);
   }
-  if (job.status === "paused") {
+  if (job.status === "paused" || (job.status === "downloading" && job.pause)) {
     pausedJobs.set(job.id, withLocalDeadlines(job.pause));
     scheduleSuspensionTick();
   } else {
@@ -2466,6 +2470,8 @@ let queuePoll;
 let queueRefresh;
 let deferredQueueSnapshot;
 const queueStates = new Map();
+// The POST response may arrive before a deferred SSE/poll snapshot of the old run.
+const retryGenerations = new Map();
 
 function applyQueue(snapshot) {
   if (!Array.isArray(snapshot.jobs) || snapshot.revision <= queueRevision) return;
@@ -2475,8 +2481,10 @@ function applyQueue(snapshot) {
     }
     return;
   }
+  if (snapshot.jobs.some(job => (job.generation || 0) < (retryGenerations.get(job.id) || 0))) return;
   deferredQueueSnapshot = undefined;
   queueRevision = snapshot.revision;
+  retryGenerations.clear();
   const ids = new Set(snapshot.jobs.map(job => job.id));
   for (const id of queueStates.keys()) {
     if (ids.has(id)) continue;
@@ -2564,6 +2572,9 @@ function atmosIssueMessage(code) {
     resolution: "Non è stato possibile verificare l’identità della pubblicazione.",
     invalid_joc: "Il file ricevuto non ha superato la verifica Dolby Atmos JOC.",
     validation: "Il file ricevuto non ha superato la validazione.",
+    integrity: "Il file è incompleto o danneggiato.",
+    finalization: "Finalizzazione locale non riuscita.",
+    local_io: "Errore locale di lettura o scrittura.",
     mixed: "I tentativi presso i provider hanno avuto esiti diversi.",
   }[code] || "Trasferimento Atmos non riuscito.";
 }
@@ -2603,6 +2614,11 @@ async function actOnJob(button) {
       await request(`/api/jobs/${id}/move/${action}`, { method: "POST" });
     } else {
       const result = await request(`/api/jobs/${id}/${action}`, { method: "POST" });
+      if (action === "retry") {
+        retryGenerations.set(id, result.job.generation || 0);
+        pausedJobs.delete(id);
+        activeCircuitWaits.delete(id);
+      }
       if (action === "retry" && result.job.status === "queued") showNewDownload(result);
       else if (action === "retry") updateJob(result.job);
       else updateJob(result);
@@ -2696,6 +2712,11 @@ function renderActiveTrack(row, frame) {
 
 function renderActiveJob(row, job) {
   const album = job.kind === "album" || job.track_numbers?.length > 1;
+  if (row.dataset.generation !== String(job.generation || 0)) {
+    row.removeAttribute("data-active-card");
+    row.removeAttribute("data-finished");
+    row.dataset.generation = job.generation || 0;
+  }
   if (!row.hasAttribute("data-active-card")) {
     row.terminalKey = undefined;
     row.setAttribute("data-active-card", "");
@@ -2739,9 +2760,9 @@ function renderActiveJob(row, job) {
   albumProgress.hidden = !album;
   if (album) {
     const tracks = Object.values(job.tracks);
-    const received = tracks.filter(t => t.transferred || ["transferred", "validated", "publishing", "complete", "owned"].includes(t.phase)).length;
+    const received = tracks.filter(t => (t.phase !== "queued" && t.transferred) || ["transferred", "validated", "publishing", "complete", "owned"].includes(t.phase)).length;
     const validated = tracks.filter(t => ["validated", "publishing", "complete", "owned"].includes(t.phase)).length;
-    const percent = received && received < tracks.length ? Math.floor(100 * received / tracks.length) : null;
+    const percent = received < tracks.length ? Math.floor(100 * received / tracks.length) : null;
     const label = received === tracks.length && received
       ? (validated === received ? "Pubblicazione" : `Verifica · ${validated}/${received} pronte`)
       : `Trasferite o già presenti · ${received}/${tracks.length}`;
@@ -2756,13 +2777,13 @@ function renderActiveJob(row, job) {
   circuitWarning.hidden = !circuit;
   if (circuit) circuitWarning.querySelector("[data-job-circuit]").textContent = circuitWaitText(circuit);
   warning.hidden = !paused;
-  if (paused) warning.querySelector("[data-job-pause]").textContent = paused.can_retry
+  if (paused) warning.querySelector("[data-job-pause]").textContent = paused.reason === "publication" ? "Riprova la pubblicazione locale." : paused.can_retry
     ? "Puoi riprovare il download." : pauseText(paused);
   const verification = row.querySelector(".job-verification");
   verification.textContent = jobVerificationMessage(job) || "";
   verification.hidden = Boolean(paused) || !verification.textContent;
   const retry = row.querySelector('[data-job-action="retry"]');
-  retry.hidden = !paused;
+  retry.hidden = !paused || job.status !== "paused";
   retry.disabled = !paused?.can_retry || jobActions.has(job.id);
   const cancel = row.querySelector('[data-job-action="cancel"]');
   cancel.hidden = job.status === "cancelling" || job.can_cancel === false;
@@ -2919,7 +2940,7 @@ function renderJob(job, artwork) {
     </div>
     ${allTracks.length > 1 ? `<div class="download-meter album-meter"><span style="transform:scaleX(${(completed + (job.summary?.owned || 0)) / allTracks.length})"></span></div>` : ""}
     ${paused
-      ? `<p class="job-warning">Verifica temporaneamente sospesa. <span data-job-pause>${escapeHtml(paused.can_retry ? "Puoi riprovare il download." : pauseText(paused))}</span></p>`
+      ? `<p class="job-warning">Download sospeso. <span data-job-pause>${escapeHtml(paused.can_retry ? "Puoi riprovare il download." : pauseText(paused))}</span></p>`
       : job.status === "partial" && job.suspended_providers?.length
         ? '<p class="job-warning">Verifica temporaneamente sospesa per alcune sorgenti.</p>'
       : verification ? `<p class="job-verification">${escapeHtml(verification)}</p>` : ""}

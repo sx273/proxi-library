@@ -80,3 +80,12 @@ test("Atmos confirmation explains each probe outcome and partial album coverage"
   }
   assert.doesNotMatch(context.atmosConfirmationText({ kind: "track" }, 1), /alcune tracce/);
 });
+
+test("a deferred queue event before retry cannot replace the next generation", () => {
+  const script = fs.readFileSync("app/static/app.js", "utf8");
+  const ctx = vm.createContext({ queueRevision: 10, jobActions: new Map() });
+  vm.runInContext(script.slice(script.indexOf("const queueStates ="), script.indexOf("function refreshQueue(")), ctx);
+  vm.runInContext('retryGenerations.set("A", 2)', ctx);
+  ctx.applyQueue({ revision: 11, jobs: [{ id: "A", generation: 1 }] });
+  assert.equal(ctx.queueRevision, 10);
+});

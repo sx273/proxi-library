@@ -107,6 +107,9 @@ class DownloadQueue:
                 candidate["track_urls"] = {int(key): url for key, url in candidate["track_urls"].items()}
             if edition := candidate.get("album_edition"):
                 edition["tracks"] = {int(key): value for key, value in edition["tracks"].items()}
+            evidence = candidate.get("atmos_evidence") or {}
+            if isinstance(evidence.get("tracks"), dict):
+                evidence["tracks"] = {int(k): v for k, v in evidence["tracks"].items() if k.isdecimal()}
             return job, candidate
 
     def revision(self):
@@ -119,6 +122,12 @@ class DownloadQueue:
             revision = db.execute("SELECT revision FROM queue_revision").fetchone()[0]
             jobs = [json.loads(row[0]) for row in db.execute("SELECT snapshot FROM queue_jobs WHERE visible=1 ORDER BY COALESCE(queue_order, seq), seq")]
         return revision, jobs
+
+    def due_pauses(self, now):
+        with closing(self.connect()) as db:
+            return [json.loads(row[0]) for row in db.execute(
+                "SELECT snapshot FROM queue_jobs WHERE status='paused' "
+                "AND json_extract(snapshot, '$.resume_at') <= ?", (now,))]
 
     def pending(self, *statuses):
         marks = ",".join("?" for _ in statuses)

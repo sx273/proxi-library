@@ -123,7 +123,7 @@ def test_partial_retry_keeps_progress_edition_and_history(monkeypatch, tmp_path,
         return callback(*args)
 
     monkeypatch.setattr(main.asyncio, "to_thread", inline)
-    monkeypatch.setattr(main.mornye_service, "suspended_sources", lambda _: {"sources": [], "blocked": False})
+    monkeypatch.setattr(main.mornye_service, "suspended_sources", lambda _: {"sources": [], "blocked": False, "available": [], "known": True})
     indexed = []
     checked = []
     calls = []
@@ -146,7 +146,7 @@ def test_partial_retry_keeps_progress_edition_and_history(monkeypatch, tmp_path,
             for n in ("2", "3"):
                 reporter.finish(n, False, "")
             return ["1.m4a"]
-        assert main._atmos_job_summary(job)["transferred"] == 2
+        assert main._atmos_job_summary(reporter.job)["transferred"] == 1
         if retry_outcome == "suspended":
             raise main.mornye_service.VerificationPaused("sospensione", ["ext:amazon"])
         if retry_outcome == "cancelled":
@@ -169,7 +169,7 @@ def test_partial_retry_keeps_progress_edition_and_history(monkeypatch, tmp_path,
             assert result["job"]["status"] == "complete"
         else:
             assert result["job"]["status"] == "queued"
-            assert result["job"]["summary"]["transferred"] == 2
+            assert result["job"]["summary"]["transferred"] == 1
             main._schedule_job(job["id"])
             await main._job_tasks[job["id"]]
 
@@ -178,7 +178,7 @@ def test_partial_retry_keeps_progress_edition_and_history(monkeypatch, tmp_path,
     assert checked == [2, 3]
     assert calls == [([1, 2, 3], False)] + ([] if retry_outcome == "owned" else [([3], True)])
     assert job["status"] == {"published": "complete", "owned": "complete",
-                             "suspended": "partial", "cancelled": "cancelled"}[retry_outcome]
+                             "suspended": "paused" if audio_format == "atmos" else "partial", "cancelled": "cancelled"}[retry_outcome]
     assert job["track_numbers"] == [1, 2, 3]
     assert job["tracks"]["1"]["phase"] == "complete"
     assert job["tracks"]["2"]["phase"] == "owned"
@@ -204,3 +204,50 @@ def test_flac_recovery_clears_failed_verification_and_ignores_late_logs(monkeypa
     handler.emit(record)
     assert "verification_status" not in job
     assert "browser_error" not in job
+
+
+def test_retry_generation_discards_old_album_telemetry_and_callbacks():
+    job = _job()
+    previous = main.JobReporter(job)
+    previous.begin_transfer("1", "ext:amazon")
+    previous.progress("1", 50, 100)
+    job["tracks"]["1"].update(bytes_per_second=125, eta_seconds=12, transferred=True)
+    job["tracks"]["2"].update(phase="validation_failed", transferred=True)
+    job.update(status="paused", verification_status="backoff", circuit_wait_active=True)
+    main._reset_retry(job)
+    previous.begin_transfer("1", "ext:tidal-web")
+    previous.progress("1", 98, 100)
+    previous.status("2", "Trasferimento completato")
+    previous.finish("2", True, "late")
+    assert main._atmos_job_summary(job)["transferred"] == 0
+    assert all(t["phase"] == "queued" and t["progress"] is None for t in job["tracks"].values())
+    assert not set(job["tracks"]["1"]).intersection(
+        {"provider", "bytes_received", "bytes_total", "eta_seconds", "bytes_per_second", "attempt"})
+    assert not job["circuit_wait_active"]
+    current = main.JobReporter(job)
+    current.begin_transfer("1", "ext:amazon")
+    current.progress("1", 2, 100)
+    previous.finish("1", False, "late error")
+    assert job["tracks"]["1"]["progress"] == 2
+
+
+def test_active_turnstile_without_namespace_uses_real_deadline(monkeypatch):
+    import logging
+
+    job = _job()
+    job.update(active_provider="ext:amazon")
+    monkeypatch.setattr(main, "_browser_status", lambda: {})
+    monkeypatch.setattr(main, "_mornye_browser_job", job)
+    monkeypatch.setattr(main.time, "time", lambda: 100)
+    monkeypatch.setattr(main.mornye_service, "_signed_session_scope", lambda _: ("session", "gateway"))
+    monkeypatch.setattr(main.mornye_service, "suspended_sources", lambda _: {
+        "sources": [{"provider": "ext:amazon", "until": 400}], "known": True, "blocked": False,
+        "available": ["ext:tidal-web"], "scopes": {"ext:amazon": "gateway"}})
+    main._cloudflare_log_handler.emit(logging.LogRecord(
+        "mornye", logging.WARNING, "", 0, "verification paused after a failed attempt", (), None))
+    payload = main._job_status_payload(job)
+    assert payload["verification_backoff"] == "session"
+    assert payload["pause"]["sources"] == [
+        {"provider": "ext:amazon", "reason": "verification", "scope": "gateway", "until": 400}]
+    assert payload["pause"]["server_time"] == 100
+    assert not payload["pause"]["can_retry"]

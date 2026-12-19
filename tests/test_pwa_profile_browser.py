@@ -82,14 +82,41 @@ def test_pwa_profile_and_cold_splash():
                 release_css.set()
             await navigation
             await page.wait_for_function("document.querySelector('#splashOverlay.is-leaving') !== null", timeout=6500)
-            assert not await page.locator("#profileIntro").is_visible()
             intro = page.locator("#profileIntro")
             await intro.wait_for()
-            assert await page.locator("#splashOverlay").count() == 0
+            assert await intro.evaluate("n => getComputedStyle(n).backgroundColor") == "rgb(255, 255, 255)"
+            assert await page.locator(".dock").is_hidden()
+            assert await page.locator("#profileIntroForm").is_hidden()
+            await page.locator("#splashOverlay").wait_for(state="detached")
+            letters = page.locator("#profileIntroTitle span")
+            assert await letters.count() == 13
+            assert await page.locator("#profileIntroTitle").text_content() == "Come ti chiami?"
+            await page.wait_for_function("getComputedStyle(document.querySelector('#profileIntroTitle span')).opacity === '1'")
+            assert await letters.last.evaluate("n => getComputedStyle(n).opacity") == "0"
+            assert await page.locator("#profileIntroForm").is_hidden()
+            assert await page.evaluate("document.activeElement.tagName !== 'INPUT'")
+            await page.locator("#profileIntroForm").wait_for()
+            assert await letters.last.evaluate("n => getComputedStyle(n).opacity") == "1"
             await page.locator("#profileIntroName").fill("<Marta>")
             await page.set_viewport_size({"width": 390, "height": 460})
             await intro.get_by_role("button", name="Continua").click()
+            await page.locator("body.revealing-store").wait_for()
             await intro.wait_for(state="hidden")
+            assert await page.evaluate("""() => {
+                const row = document.createElement('article');
+                const job = { id: 'retry', kind: 'album', title: 'Album', artist: 'Artist', status: 'downloading',
+                  tracks: {1: {title: 'A', phase: 'transferred'}, 2: {title: 'B', phase: 'queued'}} };
+                const value = () => row.querySelector('.album-progress progress').getAttribute('value');
+                renderActiveJob(row, job);
+                if (value() !== '50') return false;
+                job.tracks[1] = {title: 'A', phase: 'queued', transferred: true};
+                renderActiveJob(row, job);
+                if (value() !== '0') return false;
+                job.tracks[1].phase = 'complete';
+                job.tracks[2].phase = 'publishing';
+                renderActiveJob(row, job);
+                return value() === null;
+            }""")
             initial = await page.evaluate("({ ...deviceProfile })")
             assert initial["name"] == "<Marta>"
             await page.get_by_text("Scaricato da <Marta>", exact=True).wait_for(state="attached")

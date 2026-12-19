@@ -95,3 +95,16 @@ def test_actual_native_http_retry_cannot_send_early(clock, status):
             assert not limits.until("tidal-web")
 
     asyncio.run(run())
+
+
+def test_atmos_deadline_reasons_and_global_scope(clock, monkeypatch):
+    monkeypatch.setattr(ms, "mornye_circuit_remaining", lambda p: 30 if p == "ext:amazon" else 0)
+    state = ms.suspended_sources("atmos")
+    assert state["reasons"]["ext:amazon"] == "circuit"
+    limits.observe("amazon", "HTTP 429 Retry-After: 700")
+    state = ms.suspended_sources("atmos")
+    assert state["reasons"]["ext:amazon"] == "rate_limited"
+    assert state["scopes"]["ext:amazon"] == "provider"
+    limits.observe("global", "HTTP 429 Retry-After: 900")
+    state = ms.suspended_sources("atmos")
+    assert state["blocked"] and set(state["scopes"].values()) == {"global"}

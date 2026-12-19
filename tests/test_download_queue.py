@@ -110,3 +110,14 @@ def test_reorder_updates_snapshot_and_claim_order_after_restart(tmp_path):
     terminal["status"] = "downloading"
     reopened.save(terminal)
     assert not reopened.move("3", 1)
+
+
+def test_preserves_atmos_evidence_by_track_across_reopen(tmp_path):
+    queue = DownloadQueue(tmp_path / "queue.sqlite")
+    queue.initialize()
+    candidate = {"atmos_evidence": {"tracks": {1: {"duration_ms": 240000, "explicit": False}}},
+                 "album_edition": {"tracks": {1: {"disc_number": 1, "track_number": 1}}}}
+    item = job("atmos", "edition")
+    item["format"] = "atmos"
+    queue.submit(item, candidate, identities(1), "request")
+    assert DownloadQueue(queue.path).get("atmos")[1] == candidate

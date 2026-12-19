@@ -90,12 +90,17 @@ def test_partial_album_tidal_native_id_end_to_end(monkeypatch, tmp_path, effecti
     monkeypatch.setattr("app.services.album_tags.mutagen.File", tagged)
     reporter = MagicMock()
     reporter.mornye_verification_paused.return_value = False
-    saved = asyncio.run(ms.download_mornye(candidate, [1, 2], tmp_path, "atmos", reporter))
+    if suspended:
+        with pytest.raises(ms.VerificationPaused) as pause:
+            asyncio.run(ms.download_mornye(candidate, [1, 2], tmp_path, "atmos", reporter))
+        assert pause.value.providers == ["ext:tidal-web"]
+        saved = list(tmp_path.rglob("*.m4a"))
+    else:
+        saved = asyncio.run(ms.download_mornye(candidate, [1, 2], tmp_path, "atmos", reporter))
     assert len(saved) == count
     assert seen[:2] == [("ext:amazon", [original]), ("ext:apple-music", [tracks[1]["url"]])]
     if suspended:
         assert len(seen) == 2
-        reporter.note_mornye_suspension.assert_called_once_with(["ext:tidal-web"])
     else:
         assert seen[2] == ("ext:tidal-web", [tidal.track_url("192569889")])
 
