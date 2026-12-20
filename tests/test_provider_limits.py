@@ -98,6 +98,23 @@ def test_retry_after_report_and_native_cooldown_reuse_original_deadline(clock, m
                           reported=False) == 500000
 
 
+def test_equal_retry_after_reports_suspend_each_provider_independently(clock):
+    start = clock[0]
+    limits.observe("apple", "HTTP 429 Retry-After: 50212")
+    clock[0] += 60
+    replay = SimpleNamespace(response=SimpleNamespace(status_code=429, headers={"Retry-After": "50212"}))
+    assert limits.observe("ext:amazon", replay) == 50212
+    assert limits.until("apple-music") == start + 50212
+    assert limits.until("amazon") == start + 50272
+
+    clock[0] += 289
+    limits._live.clear()
+    assert limits.observe("amazon", replay) == 50212 - 289
+    assert limits.observe("ext:apple-music", replay) == 50212 - 349
+    assert limits.observe("global", replay) == 50212 - 289
+    assert not limits.until("global")
+
+
 @pytest.mark.parametrize("status", [429, 503])
 def test_actual_native_http_retry_cannot_send_early(clock, status):
     import httpx

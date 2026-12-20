@@ -173,9 +173,12 @@ def observe(provider, error, *, status=None, retry_after=None, reported=True, or
         if reported or original_deadline is not None:
             # A report can arrive via the bridge, the provider adapter and the
             # native global limiter. Reuse its deadline without moving scopes.
-            scopes = {key, "global"}
-            scopes.update(p.name for p in (_root() / ".proxi-limits").glob("*") if p.is_dir())
-            scopes.update(p.name for p in (_root() / "extensions").glob("*") if p.is_dir())
+            # Only the anonymous native report can refer to a scoped event.
+            # Named providers own independent timers, including bridge markers.
+            scopes = {key}
+            if key == "global":
+                scopes.update(p.name for p in (_root() / ".proxi-limits").glob("*") if p.is_dir())
+                scopes.update(p.name for p in (_root() / "extensions").glob("*") if p.is_dir())
             matching = [
                 stamp for scope in scopes for marker_dir in _marker_dirs(scope)
                 for stamp, record in _markers(marker_dir) if stamp > now - _REPORT_TOLERANCE and (
@@ -190,7 +193,7 @@ def observe(provider, error, *, status=None, retry_after=None, reported=True, or
             ]
             if matching:
                 return max(0, max(matching) - now)
-            if original_deadline is not None and reported:
+            if original_deadline is not None and key == "global":
                 return max(0, original_deadline - now)
         if hasattr(response, "extensions"):
             response.extensions["proxi_retry_deadline"] = deadline
