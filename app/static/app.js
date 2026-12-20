@@ -1125,7 +1125,7 @@ function syncStoreVisibility() {
   for (const [section, [selector]] of Object.entries(storeSections)) {
     const visible = storeVisible(section);
     document.querySelector(selector).classList.toggle("store-offscreen", !visible);
-    if (!visible) cancelStoreRequest(section);
+    if (!visible && !(section === "artists" && pendingStoreRefresh.has(section) && storeUncovered())) cancelStoreRequest(section);
     else loadStoreSection(section);
   }
   scheduleStoreExpiry();
@@ -1255,7 +1255,8 @@ function transitionReleases(grid, artist, key) {
 }
 
 async function loadStoreSection(section) {
-  if (!storeSource || (section !== "latest" && !storeVisible(section))) return;
+  const refreshArtists = section === "artists" && pendingStoreRefresh.has(section);
+  if (!storeSource || (section !== "latest" && !storeVisible(section) && !(refreshArtists && storeUncovered()))) return;
   const artist = section === "latest" ? storeArtists[activeArtistIndex]?.name : null;
   if (section === "latest" && !artist) return;
   const mode = section === "recommended" ? storeMode : "random";
@@ -1301,7 +1302,8 @@ async function loadStoreSection(section) {
       : `/api/store/discover?${new URLSearchParams({ section, mode, refresh: String(refresh) })}`;
     const payload = await request(path, { signal: controller.signal });
     if (section === "latest" && releaseExit) await releaseExit.done;
-    if (storeRequests.get(section) !== operation || !storeVisible(section)) return;
+    if (storeRequests.get(section) !== operation ||
+        (!storeVisible(section) && !(refreshArtists && storeUncovered()))) return;
     if (payload.service && payload.service !== storeSource) return;
     if (section === "latest" && artist !== storeArtists[activeArtistIndex]?.name) return;
     pendingStoreRefresh.delete(section);
@@ -3511,9 +3513,11 @@ function bindEvents() {
   });
 
   document.querySelector("#refreshStoreBtn").addEventListener("click", () => {
-    pendingStoreRefresh.add("recommended");
-    cancelStoreRequest("recommended");
-    loadStoreSection("recommended");
+    for (const section of ["recommended", "artists"]) {
+      pendingStoreRefresh.add(section);
+      cancelStoreRequest(section);
+      loadStoreSection(section);
+    }
   });
 
   const recScroller = document.querySelector("#recommendedScroller");

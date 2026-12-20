@@ -18,7 +18,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 import threading
 import math
 import time
@@ -44,6 +44,7 @@ from lucidadl.session import (
     load_clearance,
 )
 
+from app.services import store_rotation
 from app.services.audio_publication import Publication, recording_identity
 from app.services.library_storage import StorageUnavailable, configured as library_storages, fingerprint
 from app.services.download_queue import DownloadQueue, InsufficientSpace, ReservationConflict, encode, publication_stamp
@@ -355,6 +356,7 @@ _preview_cache: dict[tuple[str, str], tuple[float, str]] = {}
 _preview_requests: dict[tuple[str, str], asyncio.Task[str]] = {}
 _library_cache: dict[str, Any] = {"data": None}
 _artist_info_cache: dict[str, tuple[float, dict[str, Any]]] = {}
+_store_rotation_lock = asyncio.Lock()
 _store_cache: dict[tuple[str, str, str, str], tuple[float, dict[str, Any]]] = {}
 _library_worker: asyncio.Task | None = None
 _library_wakeup = asyncio.Event()
@@ -2793,19 +2795,13 @@ async def _store_discover(mode: str, refresh: bool, artist: str, section: str) -
 
     library = await _scan_store_library(refresh and section == "all")
 
-    artist_names = list(library["artist_names"])
-    if len(artist_names) < 4:
-        existing_norm = {_normalized_text(name) for name in artist_names}
-        for seed in FALLBACK_ARTISTS:
-            if _normalized_text(seed) not in existing_norm:
-                artist_names.append(seed)
-                existing_norm.add(_normalized_text(seed))
-    carousel_names = artist_names[:8]
-    if refresh and len(artist_names) > 8:
-        top_slice = artist_names[:4]
-        extra_pool = artist_names[4:20]
-        random.shuffle(extra_pool)
-        carousel_names = top_slice + extra_pool[:4]
+    history_path = DATA_DIR / "store-rotation.json"
+    artist_names = list({_normalized_text(name): name for name in
+                         (library["artist_names"] or FALLBACK_ARTISTS) if _normalized_text(name)}.values())
+    carousel_bucket = f"carousel:{service}"
+    shown_artists = store_rotation.history(history_path).get(carousel_bucket, [])
+    carousel_names = store_rotation.carousel(artist_names, shown_artists, refresh, _normalized_text)
+    taste_names = [name for _, name in store_rotation.weighted(list(enumerate(artist_names)))[:5]]
 
     active_artist = artist.strip() or (carousel_names[0] if carousel_names else FALLBACK_ARTISTS[0])
     if _normalized_text(active_artist) not in {_normalized_text(n) for n in carousel_names}:
@@ -2819,6 +2815,14 @@ async def _store_discover(mode: str, refresh: bool, artist: str, section: str) -
         )
         counts = {entry["norm"]: entry["count"] for entry in library["artists"]}
         artist_cards = _carousel_artist_cards(carousel_names, artist_infos, counts)
+        try:
+            anchors = {_normalized_text(name) for name in artist_names[:3]}
+            store_rotation.remember(history_path, carousel_bucket, [
+                _normalized_text(card["name"]) for card in artist_cards
+                if _normalized_text(card["name"]) not in anchors
+            ])
+        except OSError:
+            logger.warning("Impossibile salvare la rotazione del carosello")
         if artist_cards and not any(_normalized_text(card["name"]) == _normalized_text(active_artist)
                                     for card in artist_cards):
             active_artist = artist_cards[0]["name"]
@@ -2884,7 +2888,7 @@ async def _store_discover(mode: str, refresh: bool, artist: str, section: str) -
         rec_queries: list[str] = []
         if service == "proxi-mornye":
             if include_recommended and mode == "taste":
-                for name in carousel_names[:5]:
+                for name in taste_names:
                     if _normalized_text(name) not in {_normalized_text(q) for q in rec_queries}:
                         rec_queries.append(name)
             genre_pool = list(RANDOM_DISCOVERY_QUERIES)
@@ -2901,9 +2905,10 @@ async def _store_discover(mode: str, refresh: bool, artist: str, section: str) -
             if include_recommended and mode == "taste":
                 if not artist_infos:
                     artist_infos = await asyncio.gather(
-                        *(_fetch_deezer_artist_info(name) for name in carousel_names[:4])
+                        *(_fetch_deezer_artist_info(name) for name in taste_names[:4])
                     )
                 related_pool: list[str] = []
+                random.shuffle(artist_infos)
                 for info in artist_infos[:4]:
                     related_pool.extend(info.get("related", [])[:4])
                 random.shuffle(related_pool)
@@ -2913,7 +2918,8 @@ async def _store_discover(mode: str, refresh: bool, artist: str, section: str) -
                     if len(rec_queries) >= 6:
                         break
                 for info in artist_infos[:3]:
-                    for alb in info.get("albums", [])[:3]:
+                    albums = info.get("albums", [])
+                    for alb in random.sample(albums, min(6, len(albums))):
                         if not _is_owned(library, alb["title"], info["name"], alb["title"], kind="album"):
                             rec_queries.append(f"{info['name']} {alb['title']}")
                             break
@@ -2946,19 +2952,22 @@ async def _store_discover(mode: str, refresh: bool, artist: str, section: str) -
         search_results = await asyncio.gather(
             *(_search_lucida_safe(client, q, service, sem) for q in all_queries[:10])
         )
-        if service == "proxi-mornye" and not any(res for res, _exc in search_results):
+        if service == "proxi-mornye" and len(search_results) < 10 and not any(res for res, _exc in search_results):
             charts = await _fetch_deezer_charts()
             deezer_seeds = [f"{item['artist']} {item['title']}" for item in charts.get("albums", [])[:4]]
             deezer_seeds += [f"{item['artist']} {item['title']}" for item in charts.get("tracks", [])[:4]]
             if deezer_seeds:
-                search_results = await asyncio.gather(
-                    *(_search_lucida_safe(client, q, service, sem) for q in deezer_seeds[:6])
-                )
+                search_results.extend(await asyncio.gather(
+                    *(_search_lucida_safe(client, q, service, sem) for q in deezer_seeds[:10 - len(search_results)])
+                ))
 
-        rec_pairs: list[tuple[str, dict[str, Any]]] = []
-        rec_seen: set[tuple[str, str, str]] = set()
+        rec_pool = []
+        rec_bucket = f"recommended:{service}:{mode}"
+
+        def card_key(kind, title, artist):
+            return json.dumps([kind, _normalized_text(title), _normalized_text(artist or "Artista sconosciuto")], ensure_ascii=False)
         random_track_pairs: list[tuple[str, dict[str, Any]]] = []
-        random_seen: set[tuple[str, str]] = set()
+        random_seen: set[str] = set()
         any_session_err = latest_session_err
         any_success = bool(latest_releases)
 
@@ -2981,9 +2990,9 @@ async def _store_discover(mode: str, refresh: bool, artist: str, section: str) -
         for (_, item, _), match in zip(pairs_to_check, possession):
             owned_by_item[id(item)] = match["status"] in {"present", "complete"}
 
-        for res in valid_responses:
-            albums = list(res.get("albums") or [])[:4]
-            tracks = list(res.get("tracks") or [])[:6]
+        for query, res in enumerate(valid_responses):
+            albums = list(res.get("albums") or [])
+            tracks = list(res.get("tracks") or [])
             interleaved: list[tuple[str, dict[str, Any]]] = []
             for idx in range(max(len(albums), len(tracks))):
                 if idx < len(albums):
@@ -2997,39 +3006,34 @@ async def _store_discover(mode: str, refresh: bool, artist: str, section: str) -
                     continue
                 if owned_by_item[id(item)]:
                     continue
-                key = (kind, _normalized_text(title), _normalized_text(item_artist))
-                if include_recommended and key not in rec_seen and len(rec_pairs) < 18:
-                    rec_seen.add(key)
-                    rec_pairs.append((kind, item))
-                elif include_random and kind == "track":
-                    tkey = (_normalized_text(title), _normalized_text(item_artist))
-                    if tkey not in random_seen and len(random_track_pairs) < 10:
-                        random_seen.add(tkey)
-                        random_track_pairs.append(("track", item))
+                if include_recommended:
+                    rec_pool.append((card_key(kind, title, item_artist), _normalized_text(item_artist),
+                                     query, (kind, item)))
 
-        # Backfill random_tracks from unused tracks if needed
-        if include_random and len(random_track_pairs) < 8:
-            for res in valid_responses:
-                for item in res.get("tracks") or []:
-                    title = str(item.get("title") or "").strip()
-                    item_artist = str(item.get("artist") or "").strip()
-                    if not title or not item.get("url"):
-                        continue
-                    if owned_by_item[id(item)]:
-                        continue
-                    tkey = (_normalized_text(title), _normalized_text(item_artist))
-                    if tkey not in random_seen:
-                        random_seen.add(tkey)
+        async with (_store_rotation_lock if include_recommended else nullcontext()):
+            recent = store_rotation.history(history_path).get(rec_bucket, [])
+            rec_pairs = store_rotation.recommendations(rec_pool, recent)
+            selected = {card_key(kind, item["title"], item.get("artist") or "") for kind, item in rec_pairs}
+            if include_random:
+                tracks = [item for res in valid_responses for item in (res.get("tracks") or [])
+                          if item.get("title") and item.get("url") and not owned_by_item[id(item)]]
+                tracks.sort(key=lambda item: card_key("track", item["title"], item.get("artist") or "") in selected)
+                for item in tracks:
+                    key = card_key("track", item["title"], item.get("artist") or "")
+                    if key not in random_seen:
+                        random_seen.add(key)
                         random_track_pairs.append(("track", item))
-                    if len(random_track_pairs) >= 10:
+                    if len(random_track_pairs) == 10:
                         break
-                if len(random_track_pairs) >= 10:
-                    break
-
-        recommended, random_tracks = await asyncio.gather(
-            _enrich_store_items(rec_pairs[:18], service),
-            _enrich_store_items(random_track_pairs[:10], service),
-        )
+            recommended, random_tracks = await asyncio.gather(
+                _enrich_store_items(rec_pairs, service), _enrich_store_items(random_track_pairs, service),
+            )
+            try:
+                store_rotation.remember(history_path, rec_bucket, [
+                    card_key(card["kind"], card["title"], card.get("artist") or "") for card in recommended
+                ])
+            except OSError:
+                logger.warning("Impossibile salvare la rotazione dei consigliati")
 
         if service != "proxi-mornye" and any_session_err and not any_success:
             return {

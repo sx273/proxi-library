@@ -239,3 +239,79 @@ def test_artist_navigation_and_edge_to_edge_panels():
             await browser.close()
 
     asyncio.run(run())
+
+
+def test_store_refresh_and_artist_hero_mobile_and_desktop():
+    async def run():
+        async with async_api.async_playwright() as pw:
+            browser = await pw.chromium.launch(args=["--no-sandbox"])
+            for width, height, inset in ((402, 874, 59), (1440, 900, 0)):
+                page = await browser.new_page(viewport={"width": width, "height": height},
+                                              is_mobile=bool(inset), reduced_motion="reduce")
+                await page.add_init_script("""localStorage.setItem("proxi-device-profile", JSON.stringify({
+                    deviceId: "00000000-0000-4000-8000-000000000001", name: "", introduced: true
+                }));""")
+                picture = asyncio.Event()
+                calls = []
+
+                async def routes(route):
+                    url = urlsplit(route.request.url)
+                    path, query = url.path, parse_qs(url.query)
+                    if url.hostname != "proxi.test":
+                        return await route.abort()
+                    if path == "/":
+                        return await route.fulfill(path=STATIC / "index.html")
+                    if path == "/static/artist.css":
+                        css = (STATIC / "artist.css").read_text().replace("env(safe-area-inset-top)", f"{inset}px")
+                        return await route.fulfill(body=css, content_type="text/css")
+                    if path.startswith("/static/"):
+                        return await route.fulfill(path=STATIC / path.removeprefix("/static/"))
+                    if path == "/api/artwork":
+                        await picture.wait()
+                        return await route.fulfill(body=SVG, content_type="image/svg+xml")
+                    if path == "/api/settings":
+                        payload = {"service": "proxi-mornye"}
+                    elif path.endswith("/discover"):
+                        section = query["section"][0]
+                        refreshed = query["refresh"] == ["true"]
+                        calls.append((section, refreshed))
+                        payload = {"artists": [OTHER] if refreshed else [ARTIST],
+                                   "recommended": [], "random_tracks": [], "lucida_ready": True}
+                    elif path.endswith("/artist-releases"):
+                        name = query["artist"][0]
+                        calls.append(("latest", name))
+                        payload = {"artist": name, "releases": []}
+                    elif path == "/api/artists/deezer/41":
+                        payload = ARTIST
+                    else:
+                        payload = {"items": [], "jobs": [], "ownership": [], "ready": True}
+                    await route.fulfill(json=payload)
+
+                await page.route("**/*", routes)
+                await page.goto("https://proxi.test/", wait_until="domcontentloaded")
+                await page.locator("#artistStage [data-artist-index]").first.wait_for()
+                await page.locator("#refreshStoreBtn").click()
+                await page.locator("#latestReleasesGrid").scroll_into_view_if_needed()
+                await page.wait_for_function("document.querySelector('#latestArtistName').textContent === 'Artista Due'")
+                assert ("artists", True) in calls and ("recommended", True) in calls
+                await page.wait_for_timeout(50)
+                assert ("latest", OTHER["name"]) in calls
+                await page.evaluate("artist => showArtist(artist)", ARTIST)
+                hero = page.locator(".artist-hero")
+                before = await hero.bounding_box()
+                back = await page.locator(".artist-back").bounding_box()
+                heading = await hero.locator("h1").bounding_box()
+                assert (before["x"], before["y"], before["width"]) == (0, 0, width)
+                assert height * .54 < before["height"] < height * .66
+                assert back["y"] >= inset
+                assert heading["y"] > before["height"] * .70
+                picture.set()
+                await page.wait_for_function("document.querySelector('.artist-portrait')?.naturalWidth > 0")
+                assert await hero.bounding_box() == before
+                await page.evaluate("artist => setArtistProfile(artist)", OTHER)
+                await hero.locator(".artist-portrait-fallback").wait_for()
+                assert await hero.bounding_box() == before
+                await page.close()
+            await browser.close()
+
+    asyncio.run(run())
