@@ -246,6 +246,75 @@ body[data-screen="artist-page"] > .topbar { display: none; }
   grid-template-columns: repeat(auto-fill, minmax(106px, 1fr));
   overflow: visible;
 }
+#artist-page.artist-collection-mode {
+  background:
+    radial-gradient(ellipse at 87% 14%, color-mix(in srgb, var(--artist-light) 27%, transparent), transparent 49%),
+    radial-gradient(ellipse at 6% 45%, color-mix(in srgb, var(--artist-base) 78%, transparent), transparent 65%),
+    linear-gradient(#140e18, #0d0a11);
+}
+.artist-collection-header {
+  width: min(100%, 1024px);
+  margin: 0 auto;
+  padding: clamp(16px, 4vw, 36px) var(--artist-side) 17px;
+}
+.artist-collection-header .artist-collection-title {
+  margin: 0;
+  padding: 0;
+  font-size: clamp(2.5rem, 11vw, 4rem);
+  line-height: 1;
+  letter-spacing: -.05em;
+}
+.artist-collection-header p { color: var(--artist-muted); margin: 10px 0 15px; }
+.artist-collection-sort {
+  color: inherit;
+  background: none;
+  border: 0;
+  padding: 8px 8px 8px 0;
+  font: inherit;
+  font-size: .88rem;
+}
+.artist-collection-sort span:first-child { margin-right: 5px; font-size: 1rem; }
+.artist-collection-options { position: relative; }
+.artist-collection-options summary { cursor: pointer; list-style: none; letter-spacing: .12em; }
+.artist-collection-options summary::-webkit-details-marker { display: none; }
+.artist-collection-options > button {
+  position: absolute;
+  inset: calc(100% + 8px) 0 auto auto;
+  width: max-content;
+  background: var(--artist-surface);
+}
+.artist-collection-mode .artist-shelf {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 20px 14px;
+}
+.artist-collection-mode .artist-shelf .artist-item { position: relative; }
+.artist-collection-mode .artist-shelf .artist-item-art img,
+.artist-collection-mode .artist-shelf .artist-art-placeholder { aspect-ratio: 1; border-radius: 14px; }
+.artist-collection-mode .artist-shelf .artist-item-copy > .music-link {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.artist-collection-mode .artist-shelf [data-artist-ownership]:not(:empty) {
+  position: absolute;
+  inset: 8px 8px auto auto;
+  border-radius: 999px;
+  padding: 3px 6px;
+  background: #100e17d9;
+  pointer-events: none;
+}
+@media (min-width: 700px) {
+  .artist-collection-mode .artist-shelf { grid-template-columns: repeat(auto-fill, minmax(160px, 1fr)); gap: 24px; }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .artist-collection-enter { animation: artist-collection-enter .28s ease-out var(--artist-enter-delay) both; }
+}
+@keyframes artist-collection-enter {
+  from { transform: translateY(9px); opacity: .66; }
+  to { transform: none; opacity: 1; }
+}
 .artist-search-results {
   padding: 2px 0 14px;
   margin-bottom: 12px;
@@ -356,7 +425,8 @@ body[data-screen="artist-page"] > .topbar { display: none; }
   color: white;
   font-size: .85rem;
 }
-.artist-follow[aria-pressed="true"] { background: var(--artist-glass); }
+.artist-follow { min-width: 6rem; }
+.artist-follow[aria-pressed="true"] { background: color-mix(in srgb, var(--artist-light) 28%, #24202b); }
 .artist-follow[hidden], .followed-releases[hidden] { display: none; }
 .followed-releases { padding: clamp(16px, 3vw, 24px); }
 .followed-releases h2 { margin: 0 0 12px; }

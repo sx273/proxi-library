@@ -114,7 +114,7 @@ def test_artist_navigation_and_edge_to_edge_panels():
 
             await page.route("**/*", routes)
             await page.goto("https://proxi.test/")
-            assert await page.evaluate("getComputedStyle(document.documentElement).backgroundColor") == "rgb(245, 245, 247)"
+            await page.wait_for_function('getComputedStyle(document.documentElement).backgroundColor === "rgb(245, 245, 247)"')
             await page.emulate_media(color_scheme="dark")
             await page.wait_for_function('getComputedStyle(document.documentElement).backgroundColor === "rgb(5, 5, 6)"')
             await page.emulate_media(color_scheme="light")
@@ -151,7 +151,7 @@ def test_artist_navigation_and_edge_to_edge_panels():
             await dialog.locator(".sheet-track button[data-music-panel]").click()
             await page.locator("#confirmTitle").get_by_text("Brano Uno").wait_for()
             release_probe.set()
-            await dialog.locator("#confirmSubtitle button").get_by_text("Disco Uno").wait_for()
+            await dialog.locator("#confirmAlbumLink button").get_by_text("Disco Uno").wait_for()
             await page.keyboard.press("Escape")
             await page.locator("#confirmTitle").get_by_text("Disco Uno").wait_for()
             await page.locator("#rejectDownload").click()
@@ -181,7 +181,7 @@ def test_artist_navigation_and_edge_to_edge_panels():
             await page.evaluate("() => searchMusic('Brano')")
             await page.locator(".result-row .preview-button").click()
             await page.locator("#confirmTitle").get_by_text("Brano Uno").wait_for()
-            await dialog.locator("#confirmSubtitle button").click()
+            await dialog.locator("#confirmAlbumLink button").click()
             await page.locator("#confirmTitle").get_by_text("Disco Uno").wait_for()
             await dialog.locator(".sheet-artist button").click()
             await page.locator("#artist-page h1").get_by_text("Artista Uno").wait_for()
@@ -312,6 +312,220 @@ def test_store_refresh_and_artist_hero_mobile_and_desktop():
                 await hero.locator(".artist-portrait-fallback").wait_for()
                 assert await hero.bounding_box() == before
                 await page.close()
+            await browser.close()
+
+    asyncio.run(run())
+
+
+def test_store_sheet_and_artist_collections():
+    async def run():
+        albums = [
+            {**ALBUM, "title": f"Disco {i}", "album": f"Disco {i}", "release_date": f"2025-03-{20-i:02d}",
+             "artwork_url": f"{ARTIST['picture_url']}/album{i}",
+             "navigation": {**ALBUM["navigation"], "ref": {"catalog": "deezer", "id": str(70+i)}}}
+            for i in range(8)
+        ]
+        singles = [
+            {**item, "title": f"Singolo {i}", "release_type": "single",
+             "navigation": {**item["navigation"], "ref": {"catalog": "deezer", "id": str(90+i)}}}
+            for i, item in enumerate(albums)
+        ]
+        recommended = {"id": "store-card", **TRACK}
+        async with async_api.async_playwright() as pw:
+            browser = await pw.chromium.launch(args=["--no-sandbox"])
+            for width, height, inset in ((402, 874, 59), (1440, 900, 0)):
+                page = await browser.new_page(viewport={"width": width, "height": height}, is_mobile=bool(inset),
+                                              has_touch=bool(inset))
+                page.set_default_timeout(6500)
+                await page.add_init_script("""Object.defineProperty(navigator, "onLine", {value: true});
+                localStorage.setItem("proxi-device-profile", JSON.stringify({
+                    deviceId: "00000000-0000-4000-8000-000000000001", name: "", introduced: true
+                }));""")
+                following = False
+                requests = []
+                ownership_requests = []
+                errors = []
+                page.on("pageerror", lambda error: errors.append(str(error)))
+
+                async def routes(route):
+                    nonlocal following
+                    url = urlsplit(route.request.url)
+                    path = url.path
+                    if url.hostname != "proxi.test":
+                        return await route.abort()
+                    if path == "/":
+                        return await route.fulfill(path=STATIC / "index.html")
+                    if path in {"/static/artist.css", "/static/styles.css"}:
+                        css = (STATIC / Path(path).name).read_text().replace("env(safe-area-inset-top)", f"{inset}px")
+                        return await route.fulfill(body=css, content_type="text/css")
+                    if path.startswith("/static/"):
+                        return await route.fulfill(path=STATIC / path.removeprefix("/static/"))
+                    if path == "/api/artwork":
+                        requests.append(url.query)
+                        return await route.fulfill(body=SVG, content_type="image/svg+xml")
+                    if path == "/api/settings":
+                        payload = {"service": "proxi-mornye"}
+                    elif path.endswith("/discover"):
+                        payload = {"artists": [ARTIST], "recommended": [recommended], "random_tracks": [],
+                                   "lucida_ready": True}
+                    elif path.endswith("/artist-releases"):
+                        payload = {"artist": ARTIST["name"], "releases": []}
+                    elif path == "/api/artists/deezer/41":
+                        payload = ARTIST
+                    elif path.endswith("/releases") and path.startswith("/api/artists/"):
+                        payload = {"items": albums + singles, "next_page": None}
+                    elif path == "/api/follow/artists/41":
+                        if route.request.method != "GET":
+                            following = route.request.method == "PUT"
+                        payload = {"following": following}
+                    elif path == "/api/library/ownership":
+                        def ownership(item):
+                            state = {"Brano Uno": "present", "Disco 0": "complete", "Disco 1": "partial"}
+                            return {"status": state.get(item["title"], "absent"), "formats": ["flac"]}
+                        ownership_requests.extend(route.request.post_data_json)
+                        payload = {"ownership": [ownership(item) for item in route.request.post_data_json]}
+                    elif path == "/api/candidates/store-card/preview":
+                        payload = {**TRACK, "id": "preview-card", "available_count": 1,
+                                   "ownership": {"status": "present", "formats": ["flac"]},
+                                   "tracks": [{**TRACK, "number": 1, "available": True}], "dolby_atmos": False}
+                    else:
+                        payload = {"items": [], "downloads": [], "ready": True, "library_revision": 1}
+                    await route.fulfill(json=payload)
+
+                await page.route("**/*", routes)
+                await page.goto("https://proxi.test/")
+                await page.locator("#splashOverlay").wait_for(state="hidden")
+                await page.locator("#recommendedSection").scroll_into_view_if_needed()
+                card = page.locator("#recommendedPages .store-card").first
+                title = card.get_by_role("button", name="Brano Uno", exact=True)
+                await title.scroll_into_view_if_needed()
+                try:
+                    await card.get_by_role("img", name="Già presente").wait_for()
+                except async_api.TimeoutError as error:
+                    state = await page.evaluate("""() => ({
+                        online: navigator.onLine, libraryRevision, visible: [...visibleStoreSections], ownershipUpdating,
+                        item: storeItemMap.get('store-card'), covered: !storeUncovered()
+                    })""")
+                    raise AssertionError((state, ownership_requests, errors)) from error
+                panel = page.locator("#confirmDialog")
+                initial_route = await page.evaluate("history.state.proxi.key")
+                for dismiss in ("button", "backdrop", "back"):
+                    await title.click()
+                    await panel.locator("#confirmTitle").get_by_text("Brano Uno").wait_for()
+                    await panel.locator("#confirmAlbumLink button").get_by_text("Disco Uno").wait_for()
+                    assert await panel.locator("#confirmAlbumLink").evaluate("(e) => parseFloat(getComputedStyle(e).fontSize)") >= 15
+                    assert await panel.locator(".sheet-hero").evaluate("(e) => e.clientHeight / innerHeight") >= .55
+                    if dismiss == "button":
+                        await panel.locator("#rejectDownload").click()
+                    elif dismiss == "backdrop":
+                        await panel.dispatch_event("click")
+                    else:
+                        await page.go_back()
+                    await panel.wait_for(state="hidden")
+                    assert await page.evaluate("history.state.proxi.key") == initial_route
+                    assert not await panel.evaluate("(node) => node.open")
+                    await card.get_by_role("img", name="Già presente").wait_for()
+
+                await page.evaluate("(artist) => openMusicArtist(artist)", ARTIST)
+                follow = page.get_by_role("button", name="Segui +", exact=True)
+                await follow.click()
+                followed = page.get_by_role("button", name="Segui ✓", exact=True)
+                await followed.wait_for()
+                assert await followed.get_attribute("aria-pressed") == "true"
+                await followed.click()
+                await follow.wait_for()
+                assert await follow.get_attribute("aria-pressed") == "false"
+                shelf = page.locator('[data-artist-section="albums"]')
+                await shelf.get_by_role("img", name="Già presente", exact=True).wait_for()
+                await shelf.get_by_role("img", name="Presente in parte", exact=True).wait_for()
+                await shelf.scroll_into_view_if_needed()
+                image = shelf.locator("article").nth(1).locator("img")
+                await image.evaluate("(e) => e.decode()")
+                await image.evaluate("(e) => window.originalCover = e")
+                url = await image.get_attribute("src")
+                encoded = url.split("?", 1)[1]
+                before = requests.count(encoded)
+                await shelf.get_by_role("button", name="Vedi tutto").click()
+                await page.get_by_role("heading", name="Album", exact=True).wait_for()
+                await page.get_by_text("Artista Uno · 8 album", exact=True).wait_for()
+                grid = page.locator(".artist-collection-mode .artist-shelf")
+                assert await grid.evaluate("(e) => getComputedStyle(e).gridTemplateColumns.split(' ').length") == (2 if inset else 5)
+                await grid.locator("article").nth(1).locator("img").evaluate("(e) => e.decode()")
+                assert await grid.locator("article").nth(1).locator("img").evaluate("(e) => e === window.originalCover")
+                assert requests.count(encoded) == before
+                assert await grid.locator("article").nth(2).locator("[data-artist-ownership]").inner_text() == ""
+                assert await grid.locator("article").nth(3).evaluate("(e) => getComputedStyle(e).getPropertyValue('--artist-enter-delay')") == "96ms"
+                await page.get_by_role("button", name="Dal più recente").click()
+                await grid.locator("article").first.get_by_role("button", name="Disco 7", exact=True).first.wait_for()
+                await page.get_by_role("button", name="Dal più vecchio").wait_for()
+                assert await page.locator("[data-artist-back]").evaluate("(e) => e.getBoundingClientRect().top") >= inset
+                await page.get_by_role("button", name="Indietro").click()
+                await page.emulate_media(reduced_motion="reduce")
+                await page.locator('[data-artist-section="singles"]').get_by_role("button", name="Vedi tutto").click()
+                await page.get_by_role("heading", name="Singoli ed EP").wait_for()
+                assert await page.locator(".artist-collection-mode article").first.evaluate(
+                    "(e) => getComputedStyle(e).animationName") == "none"
+                assert not errors
+                await page.close()
+            await browser.close()
+
+    asyncio.run(run())
+
+
+def test_boot_scroll_and_profile_keyboard():
+    async def run():
+        async with async_api.async_playwright() as pw:
+            browser = await pw.chromium.launch(args=["--no-sandbox"])
+            page = await browser.new_page(viewport={"width": 402, "height": 874}, is_mobile=True, has_touch=True)
+            await page.add_init_script("""localStorage.setItem("proxi-device-profile", JSON.stringify({
+                deviceId: "00000000-0000-4000-8000-000000000001", name: "",
+                introduced: !sessionStorage.getItem("show-intro")
+            }));""")
+
+            async def routes(route):
+                url = urlsplit(route.request.url)
+                if url.hostname != "proxi.test":
+                    return await route.abort()
+                if url.path == "/":
+                    html = (STATIC / "index.html").read_text().replace(
+                        "</head>", "<style>body { min-height: 2200px }</style></head>")
+                    return await route.fulfill(body=html, content_type="text/html")
+                if url.path == "/static/styles.css":
+                    css = (STATIC / "styles.css").read_text().replace("env(safe-area-inset-top)", "59px")
+                    return await route.fulfill(body=css, content_type="text/css")
+                if url.path.startswith("/static/"):
+                    return await route.fulfill(path=STATIC / url.path.removeprefix("/static/"))
+                await route.fulfill(json={"ready": True, "items": [], "downloads": [], "artists": []})
+
+            await page.route("**/*", routes)
+            await page.clock.install()
+            await page.goto("https://proxi.test/")
+            await page.reload()
+            assert await page.evaluate("() => { scrollTo(0, 360); return window.scrollY; }") == 360
+            assert await page.evaluate("history.scrollRestoration") == "manual"
+            await page.clock.run_for(5800)
+            await page.locator("#splashOverlay").wait_for(state="hidden")
+            assert await page.evaluate("window.scrollY") == 0
+            await page.evaluate('sessionStorage.setItem("show-intro", "1")')
+            await page.reload()
+            await page.clock.run_for(5800)
+            await page.locator("#profileIntroTitle .splash-char").last.wait_for()
+            await page.clock.run_for(1100)
+            await page.locator("#profileIntroForm").wait_for()
+            assert await page.evaluate("window.scrollY") == 0
+            assert await page.locator("#profileIntroTitle").evaluate("(e) => e.getBoundingClientRect().top") < 120
+            assert await page.locator("#profileIntroTitle .splash-char").last.evaluate(
+                "(e) => parseFloat(e.style.animationDelay)") < 600
+            await page.evaluate("""() => {
+                Object.defineProperty(visualViewport, "height", {value: 350});
+                visualViewport.dispatchEvent(new Event("resize"));
+            }""")
+            await page.locator("#profileIntroName").focus()
+            assert await page.locator("#profileIntro").evaluate("(e) => e.clientHeight") == 350
+            assert await page.locator("#profileSkip").evaluate("(e) => e.getBoundingClientRect().bottom") < 350
+            await page.locator("#profileSkip").click()
+            await page.clock.fast_forward(1000)
+            await page.locator("#profileIntro").wait_for(state="hidden")
             await browser.close()
 
     asyncio.run(run())

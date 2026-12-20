@@ -100,3 +100,42 @@ def test_catalogue_resolution_verifies_deezer_and_issues_a_standard_candidate(mo
         )))
     assert error.value.status_code == 422
     fetch.assert_awaited_once()
+
+
+def test_sparse_card_ownership_uses_verified_release_and_track_metadata(monkeypatch, tmp_path):
+    root = tmp_path / "music"
+    root.mkdir()
+    tags = {
+        "one.flac": {"title": "First", "artist": "Artist", "album": "Release", "isrc": "USUM72113423"},
+        "two.flac": {"title": "Second", "artist": "Artist", "album": "Release", "isrc": "USUM72105922"},
+    }
+    for name in tags:
+        (root / name).write_bytes(b"fixture")
+    index = main.intelligence.LibraryIndex(tmp_path / "library.db", lambda: [root],
+                                          lambda parts: ("", "", parts[-1]),
+                                          lambda path: ({**tags[path.name], "format": "flac"}, "ok"))
+    monkeypatch.setattr(main, "_library_index", index)
+    index.reconcile()
+
+    def track(native, name, isrc, position):
+        return {"id": native, "title": name, "artist": {"name": "Artist"}, "isrc": isrc,
+                "track_position": position, "disk_number": 1}
+
+    first = track(5, "First", "USUM72113423", 1)
+    second = track(6, "Second", "USUM72105922", 2)
+    missing = track(7, "Missing", "USUM72100000", 3)
+    release = {"title": "Release", "artist": {"name": "Artist"}}
+    payload = {
+        "/track/5": {**first, "album": {"id": 11, "title": "Release"}},
+        "/album/11": {**release, "id": 11, "nb_tracks": 2, "tracks": {"data": [first, second]}},
+        "/album/12": {**release, "id": 12, "nb_tracks": 3, "tracks": {"data": [first, second, missing]}},
+    }
+    monkeypatch.setattr(catalog, "_read", AsyncMock(side_effect=lambda path, **kwargs: payload[path]))
+    cards = [
+        {"title": "First", "artist": "Artist", "kind": "track", "catalog": "deezer:track:5"},
+        {"title": "Release", "artist": "Artist", "kind": "album", "catalog": "deezer:album:11"},
+        {"title": "Release", "artist": "Artist", "kind": "album", "catalog": "deezer:album:12"},
+        {"title": "Missing release", "artist": "Artist", "kind": "album", "catalog": "deezer:album:13"},
+    ]
+    ownership = asyncio.run(main.library_ownership(cards))["ownership"]
+    assert [row["status"] for row in ownership] == ["present", "complete", "partial", "absent"]

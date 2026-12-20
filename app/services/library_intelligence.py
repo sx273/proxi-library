@@ -583,9 +583,14 @@ class LibraryIndex:
                 return ownership("unknown")
             names = equivalent_artist_names(query["artist"])
             slots = ",".join("?" for _ in names)
-            exists = db.execute(f"SELECT 1 FROM files WHERE album=? AND artist IN ({slots}) LIMIT 1",
-                                (query["album"], *names)).fetchone()
-            return ownership("unknown" if exists or not ready else "absent")
+            rows = db.execute(
+                f"""SELECT root FROM files WHERE album=? AND (artist IN ({slots})
+                    OR json_extract(data, '$.album_artist') IN ({slots}))""",
+                (query["album"], *names, *names),
+            )
+            if any(row["root"] in ready_roots for row in rows):
+                return ownership("unknown", reason="album_metadata_needed")
+            return ownership("absent" if ready else "unknown")
         rows = {}
         for key in ("isrc", "recording", "catalog"):
             if query[key]:
@@ -599,6 +604,7 @@ class LibraryIndex:
         strongest = 0
         matches = []
         plausible = False
+        needs_metadata = False
         conflicts = False
         for row in rows.values():
             if row["root"] not in ready_roots or row["status"] == "retry":
@@ -610,6 +616,7 @@ class LibraryIndex:
                 local.update(describe(local["tags"]))
             rank, possible, conflict = track_evidence(query, local)
             plausible |= possible
+            needs_metadata |= possible
             conflicts |= conflict
             if rank and rank >= strongest:
                 if rank > strongest:
@@ -639,7 +646,8 @@ class LibraryIndex:
             return ownership("present", (fmt for _, fmt in matches),
                              ("", "album_metadata", "edition_position", "duration", "catalog_id", "recording_id", "isrc")[strongest])
         return ownership("uncertain" if plausible or not ready or not query["artist"] else "absent",
-                         reason="insufficient_evidence" if plausible or not ready else "")
+                         reason="track_metadata_needed" if needs_metadata else
+                         "insufficient_evidence" if plausible or not ready else "")
 
 
 def same_artist_credits(left, right):

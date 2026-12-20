@@ -136,7 +136,7 @@ function prepareDeviceProfile() {
     for (const char of phrase) {
       if (char === " ") {
         title.append(" ");
-        delay += 310;
+        delay += 65;
         continue;
       }
       const letter = document.createElement("span");
@@ -145,7 +145,7 @@ function prepareDeviceProfile() {
       letter.className = "splash-char";
       letter.style.animationDelay = delay + "ms";
       title.append(letter);
-      delay += 65;
+      delay += 38;
     }
     const show = () => { form.hidden = false; };
     title.lastElementChild.addEventListener("animationend", show, { once: true });

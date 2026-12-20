@@ -3518,3 +3518,32 @@ body.revealing-store > :not(#profileIntro, script) {
 .limited-motion-effects body.splash-active .layout,
 .limited-motion-effects .splash-overlay.is-leaving,
 .limited-motion-effects .splash-aura { filter: none; }
+
+/* Keep the square cover intact and extend the palette behind it. */
+.sheet-hero { height: clamp(310px, 59svh, 560px); max-height: none; }
+.hero-image .sheet-cover { object-fit: contain; object-position: center top; }
+.sheet-hero-fade {
+  background: linear-gradient(transparent 73%, color-mix(in srgb, var(--wash) 58%, transparent) 91%, var(--wash));
+}
+.sheet-header h2 { margin-top: clamp(-70px, -7svh, -42px); }
+.sheet-album-link { margin: 8px 0 3px; font-size: clamp(15px, 4vw, 16px); font-weight: 650; }
+.sheet-album-link .music-link { text-decoration: underline; text-underline-offset: .2em; overflow-wrap: anywhere; }
+.ownership-partial { opacity: .63; }
+.card-ownership > .ownership-partial {
+  inset-inline: 8px auto;
+  padding: 3px 6px;
+  border-radius: 999px;
+  background: #100e17d9;
+  color: white;
+  pointer-events: none;
+}
+#profileIntro {
+  grid-template-rows: auto auto;
+  align-content: start;
+  padding-top: max(28px, calc(env(safe-area-inset-top) + clamp(16px, var(--profile-height, 100dvh) * .05, 48px)));
+}
+#profileIntroTitle { grid-row: 1; }
+#profileIntroForm { grid-row: 2; padding-top: 16px; }
+@media (max-height: 500px) and (orientation: landscape) {
+  .sheet-hero { height: 62svh; }
+}

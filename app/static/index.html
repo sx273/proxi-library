@@ -28,7 +28,28 @@
       html.app-boot body > :not(#splashOverlay) { opacity: revert !important; }
     </style></noscript>
     <script>
+      if ("scrollRestoration" in history) history.scrollRestoration = "manual";
+      (() => {
+        let active = true;
+        const events = ["pointerdown", "touchstart", "keydown", "wheel", "popstate"];
+        function release() {
+          active = false;
+          for (const event of events) window.removeEventListener(event, release, true);
+        }
+        for (const event of events) window.addEventListener(event, release, { capture: true, passive: true });
+        window.resetBootScroll = (done = false) => {
+          if (active && (!document.body?.dataset.screen || document.body.dataset.screen === "home")) {
+            window.scrollTo({ top: 0, left: 0, behavior: "instant" });
+          }
+          if (done) release();
+        };
+        window.resetBootScroll();
+        window.addEventListener("pageshow", event => {
+          if (!event.persisted) window.resetBootScroll();
+        }, { once: true });
+      })();
       window.splashWatchdog = setTimeout(() => {
+        window.resetBootScroll(true);
         document.documentElement.classList.remove("app-boot");
         document.body?.classList.remove("splash-active", "splash-revealing");
         document.getElementById("splashOverlay")?.remove();
@@ -41,8 +62,8 @@
     <link rel="manifest" href="/static/manifest.webmanifest?v=4" />
     <link rel="apple-touch-icon" sizes="180x180" href="/static/app-icon.png" />
     <link rel="preload" href="/static/note_home-splash.png" as="image" media="(prefers-reduced-motion: no-preference)">
-    <link rel="stylesheet" href="/static/styles.css?v=33" />
-    <link rel="stylesheet" href="/static/artist.css?v=4" />
+    <link rel="stylesheet" href="/static/styles.css?v=34" />
+    <link rel="stylesheet" href="/static/artist.css?v=5" />
     <link rel="stylesheet" href="/static/downloads.css?v=2" />
   </head>
   <body data-screen="home">
@@ -468,10 +489,10 @@
       </form>
     </section>
     <div class="toast" id="toast" role="status" aria-live="polite"></div>
-    <script src="/static/artist.js?v=5" defer></script>
-    <script src="/static/follow.js?v=1" defer></script>
-    <script src="/static/device-profile.js?v=3" defer></script>
+    <script src="/static/artist.js?v=6" defer></script>
+    <script src="/static/follow.js?v=2" defer></script>
+    <script src="/static/device-profile.js?v=4" defer></script>
     <script src="/static/notifications.js?v=4" defer></script>
-    <script src="/static/app.js?v=52" defer></script>
+    <script src="/static/app.js?v=53" defer></script>
   </body>
 </html>

@@ -160,6 +160,7 @@ function dismissMusicPanel() {
     albumPreviewRequest?.abort();
     albumMotion?.cancel();
     confirmDialog.close();
+    confirmDialog.classList.remove("is-leaving");
     unlockBodyScroll();
   }
 }
@@ -180,13 +181,20 @@ function openMusicArtist(artist, collection = "") {
   if (!artist?.name) return;
   if (screen === "artist-page" && !activeMusicRoute?.panel &&
       artistKey(artistState?.profile) === artistKey(artist) && (activeMusicRoute.collection || "") === collection) return;
+  const snapshot = screen === "artist-page" && artistKey(artistState?.profile) === artistKey(artist)
+    ? artistState : null;
   pushMusicRoute({ screen: "artist-page", artist, collection });
   dismissMusicPanel();
-  showArtist(artist, collection);
+  showArtist(artist, collection, snapshot);
 }
 
+let panelBackPending = false;
+
 function goBackMusicPanel() {
+  if (panelBackPending) return true;
   if (!restoringMusicRoute && activeMusicRoute?.panel) {
+    panelBackPending = true;
+    albumPreviewRequest?.abort();
     history.back();
     return true;
   }
@@ -194,6 +202,7 @@ function goBackMusicPanel() {
 }
 
 function restoreMusicRoute(destination) {
+  panelBackPending = false;
   captureMusicRoute();
   const cached = musicSnapshots.get(destination.key);
   const route = cached?.route || destination;
@@ -293,6 +302,11 @@ function bindMusicNavigation() {
     if (follow) void changeArtistFollow(follow);
     else if (event.target.closest("[data-artist-back]")) returnFromArtist();
     else if (viewAll) openMusicArtist(artistState.profile, viewAll.dataset.artistCollection);
+    else if (event.target.closest("[data-artist-sort]")) {
+      artistState.oldestFirst = !artistState.oldestFirst;
+      artistView.querySelector(".artist-collection-options").open = false;
+      renderArtistSections();
+    }
     else if (play) {
       const item = readMusicAttribute(play, "artistPlay");
       if (item) toggleAudioPreview({ ...item, key: play.dataset.previewKey });
@@ -457,18 +471,35 @@ function setArtistProfile(profile) {
 }
 
 function mountArtistPage(artist, collection, snapshot, routeScroll = 0) {
+  const sameArtist = artistKey(artistState?.profile) === artistKey(artist);
+  const artwork = new Map();
+  if (sameArtist) {
+    const shelf = [...artistView.querySelectorAll("[data-artist-section]")]
+      .find(section => section.dataset.artistSection === collection);
+    const images = [...(shelf?.querySelectorAll("[data-artist-src]") || []),
+      ...artistView.querySelectorAll("[data-artist-src]")];
+    for (const image of images) {
+      if (image.complete && image.naturalWidth && !artwork.has(image.dataset.artistSrc)) {
+        artwork.set(image.dataset.artistSrc, image);
+      }
+    }
+  }
   stopArtistRequests();
   const controller = new AbortController();
   artistRequest = controller;
   const state = artistState = snapshot
-    ? { ...snapshot, loading: {}, errors: {}, requested: artist, collection }
+    ? { ...snapshot, loading: {}, errors: {}, loaded: { ...snapshot.loaded },
+        next: { ...snapshot.next }, scrolls: { ...snapshot.scrolls }, requested: artist, collection }
     : { requested: artist, profile: artist, collection, releases: [], top: [], related: [], collaborations: [],
         next: {}, loaded: {}, loading: {}, errors: {}, scrolls: {} };
   state.unresolved = false;
   state.autoPages = 0;
   state.animated = new Set();
-  artistView.style.removeProperty("--artist-light");
-  artistView.style.removeProperty("--artist-base");
+  state.paletteSource = null;
+  if (!sameArtist) {
+    artistView.style.removeProperty("--artist-light");
+    artistView.style.removeProperty("--artist-base");
+  }
   artistView.classList.toggle("artist-collection-mode", Boolean(collection));
   artistView.classList.toggle("artist-compact", Boolean(collection));
   const parts = collection ? [collection] :
@@ -477,10 +508,20 @@ function mountArtistPage(artist, collection, snapshot, routeScroll = 0) {
     <div class="artist-page-bar">
       <button class="artist-back" type="button" data-artist-back aria-label="Indietro"><svg viewBox="0 0 24 24"><path d="m15 4-8 8 8 8"/></svg></button>
       <strong class="artist-compact-title"></strong>
+      ${collection ? `<details class="artist-collection-options">
+        <summary class="artist-back" aria-label="Opzioni raccolta">•••</summary>
+        <button type="button" class="glass-pill" data-artist-sort>Inverti ordinamento</button>
+      </details>` : ""}
     </div>
-    ${collection ? `<h1 class="artist-collection-title">${escapeHtml(artistSections[collection])}</h1>` : `
+    ${collection ? `<header class="artist-collection-header">
+      <h1 class="artist-collection-title">${escapeHtml(artistSections[collection])}</h1>
+      <p data-artist-collection-subtitle></p>
+      <button type="button" class="artist-collection-sort" data-artist-sort>
+        <span aria-hidden="true">⇅</span> <span data-artist-sort-label></span>
+      </button>
+    </header>` : `
       <div class="artist-hero"><div class="artist-hero-art"></div><div class="artist-hero-light"></div>
-        <div class="artist-heading"><h1></h1><button type="button" class="glass-pill artist-follow" data-follow-artist aria-pressed="false" hidden>Segui</button></div>
+        <div class="artist-heading"><h1></h1><button type="button" class="glass-pill artist-follow" data-follow-artist aria-pressed="false" hidden>Segui +</button></div>
       </div>`}
     <div class="artist-message" aria-live="polite"></div>
     <dialog class="artist-picker" aria-labelledby="artistPickerTitle"></dialog>
@@ -488,10 +529,10 @@ function mountArtistPage(artist, collection, snapshot, routeScroll = 0) {
       ${parts.map(part => `<section class="artist-section" data-artist-section="${part}"></section>`).join("")}
     </div>`;
   setArtistProfile(state.profile);
-  renderArtistSections();
+  renderArtistSections(null, artwork);
   window.scrollTo(0, routeScroll || 0);
   artistScrollUpdate();
-  if (!reducedMotion.matches) artistEntrance = artistTransition(true);
+  if (!collection && !reducedMotion.matches) artistEntrance = artistTransition(true);
   void prepareArtistPage(state, controller, routeScroll);
 }
 
@@ -600,9 +641,9 @@ async function loadArtistPart(part, page) {
   }
 }
 
-function artistItemArt(item) {
+function artistItemArt(item, deferSource = false) {
   return item.artwork_url
-    ? `<img loading="lazy" decoding="async" src="/api/artwork?url=${encodeURIComponent(item.artwork_url)}" alt="">`
+    ? `<img loading="lazy" decoding="async" ${deferSource ? "data-artist-src" : "src"}="/api/artwork?url=${encodeURIComponent(item.artwork_url)}" alt="">`
     : '<span class="artist-art-placeholder" aria-hidden="true">♫</span>';
 }
 
@@ -621,8 +662,8 @@ function artistPlay(item) {
   return `<button class="artist-play" type="button" data-artist-play="${musicData(musicDescriptor(item))}" data-preview-key="artist:${escapeHtml(musicPanelKey(item))}" aria-label="Anteprima ${escapeHtml(item.title)}">${PLAY_ICON_SVG}</button>`;
 }
 
-function artistItem(item, index, mode) {
-  const art = artistItemArt(item);
+function artistItem(item, index, mode, deferSource = false) {
+  const art = artistItemArt(item, deferSource);
   const meta = mode === "top" || mode === "collaborations"
     ? musicArtistsMarkup(item) || escapeHtml(item.artist)
     : escapeHtml([mode === "albums" ? "" : artistType(item), artistDate(item, mode === "featured")].filter(Boolean).join(" · "));
@@ -636,7 +677,7 @@ function artistItem(item, index, mode) {
   </article>`;
 }
 
-function renderArtistSections(changed) {
+function renderArtistSections(changed, artwork) {
   const state = artistState;
   const recent = state.releases.filter(item => item.release_date).sort((a, b) => b.release_date.localeCompare(a.release_date));
   const rows = { featured: recent.slice(0, 1), latest: recent,
@@ -653,6 +694,17 @@ function renderArtistSections(changed) {
     if (changed && part !== changed) continue;
     const primary = ["featured", "top", "related", "collaborations"].includes(key) || state.collection;
     const values = rows[key];
+    if (state.collection) {
+      const noun = ({ albums: ["album", "album"], singles: ["singolo o EP", "singoli ed EP"],
+        discography: ["uscita", "uscite"], related: ["artista", "artisti"] })[key] || ["brano", "brani"];
+      artistView.querySelector("[data-artist-collection-subtitle]").textContent =
+        `${state.profile.name} · ${values.length} ${noun[values.length === 1 ? 0 : 1]}`;
+      artistView.querySelector("[data-artist-sort-label]").textContent =
+        state.oldestFirst ? "Dal più vecchio" : "Dal più recente";
+      const canSort = values.some(item => item.release_date);
+      artistView.querySelector(".artist-collection-sort").hidden = !canSort;
+      artistView.querySelector(".artist-collection-options").hidden = !canSort;
+    }
     // Unknown release types remain accessible in the complete discography.
     if (key === "discography" && !state.collection &&
         values.every(item => ["album", "single", "ep"].includes(item.release_type))) {
@@ -668,29 +720,80 @@ function renderArtistSections(changed) {
     }
     section.hidden = false;
     const limit = key === "top" ? 8 : key === "featured" ? 1 : 6;
-    const displayed = state.collection ? values : values.slice(0, limit);
+    const displayed = state.collection ? [...values].sort((a, b) => {
+      const left = a.release_date || "";
+      const right = b.release_date || "";
+      if (!left || !right) return Number(!left) - Number(!right);
+      return state.oldestFirst ? left.localeCompare(right) : right.localeCompare(left);
+    }) : values.slice(0, limit);
     const hasMore = key !== "featured" && (values.length > limit || state.next[part] != null);
     const previous = section.querySelector("[data-artist-rail]")?.scrollLeft ?? state.scrolls[key] ?? 0;
     const rowClass = ["top", "featured", "collaborations"].includes(key) ? "artist-list" :
       key === "related" ? "artist-related" : "artist-shelf";
     const controls = state.collection && state.next[part] != null && !state.loading[part] && !state.errors[part]
       ? `<button class="text-button artist-more" type="button" data-artist-next="${part}">Carica altri</button>` : "";
-    section.innerHTML = `
+    const existing = new Map([...section.querySelectorAll(".artist-item, .artist-related-person")]
+      .map(node => [node.dataset.artistItem || node.dataset.musicArtist, node]));
+    const next = document.createElement("template");
+    next.innerHTML = `
       ${state.collection ? "" : `<div class="artist-section-head"><h2>${key === "featured" ? "Ultima uscita" : artistSections[key]}</h2>
         ${hasMore ? `<button type="button" data-artist-collection="${key}">Vedi tutto <span aria-hidden="true">›</span></button>` : ""}</div>`}
       <div class="${rowClass}" data-artist-rail="${key}">
         ${displayed.map((item, index) => key === "related"
-          ? `<button class="artist-related-person" type="button" data-music-artist="${musicData(item)}">${artistItemArt({ artwork_url: item.picture_url })}<span>${escapeHtml(item.name)}</span></button>`
-          : artistItem(item, index, key)).join("")}
+          ? `<button class="artist-related-person" type="button" data-music-artist="${musicData(item)}">${artistItemArt({ artwork_url: item.picture_url }, true)}<span>${escapeHtml(item.name)}</span></button>`
+          : artistItem(item, index, key, true)).join("")}
         ${!values.length && !state.errors[part] && !state.loaded[part] ? '<div class="artist-skeleton shimmer" aria-label="Caricamento"></div>' : ""}
       </div>
       ${state.errors[part] && primary ? `<div class="artist-inline-status">${escapeHtml(state.errors[part])}
         <button class="text-button" type="button" data-artist-retry="${part}">Riprova</button></div>` : ""}
       ${controls}`;
+    let entering = 0;
+    for (const node of next.content.querySelectorAll(".artist-item, .artist-related-person")) {
+      const previousNode = existing.get(node.dataset.artistItem || node.dataset.musicArtist);
+      const image = node.querySelector("[data-artist-src]");
+      if (previousNode && previousNode.querySelector("[data-artist-src]")?.dataset.artistSrc === image?.dataset.artistSrc) {
+        for (const selector of [".artist-item-meta", ".artist-rank", "[data-artist-ownership]"]) {
+          const slot = previousNode.querySelector(selector);
+          const markup = node.querySelector(selector)?.innerHTML;
+          if (slot && markup != null && slot.innerHTML !== markup) slot.innerHTML = markup;
+        }
+        node.replaceWith(previousNode);
+        continue;
+      }
+      if (image) {
+        const source = image.dataset.artistSrc;
+        const loaded = artwork?.get(source);
+        if (loaded) {
+          artwork.delete(source);
+          image.replaceWith(loaded);
+        } else {
+          image.src = source;
+        }
+      }
+      if (state.collection && !reducedMotion.matches) {
+        node.classList.add("artist-collection-enter");
+        node.style.setProperty("--artist-enter-delay", `${Math.min(entering++, 9) * 32}ms`);
+        node.addEventListener("animationend", () => node.classList.remove("artist-collection-enter"), { once: true });
+      }
+    }
+    section.replaceChildren(next.content);
     section.querySelector("[data-artist-rail]").scrollLeft = previous;
     if (displayed.length && !state.collection && !state.animated?.has(key)) {
       (state.animated ??= new Set()).add(key);
       revealVisible(section, ".artist-item, .artist-related-person");
+    }
+  }
+  if (state.collection && !state.paletteSource && !artistView.style.getPropertyValue("--artist-light")) {
+    const image = artistView.querySelector("[data-artist-src]");
+    if (image) {
+      state.paletteSource = image;
+      whenLoaded(image, () => {
+        if (artistState !== state || !image.isConnected) return;
+        const palette = sampleArtwork(image);
+        if (!palette) return;
+        artistView.style.setProperty("--artist-light", palette.accent || "#ee377d");
+        artistView.style.setProperty("--artist-base", palette.base || "#2a1726");
+      });
     }
   }
   artistPageObserver?.disconnect();

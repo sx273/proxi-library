@@ -3439,6 +3439,9 @@ async def _preview_with_ownership(candidate_id: str, candidate: dict[str, Any]) 
     }
 
 
+_ownership_catalog_slots = asyncio.Semaphore(3)
+
+
 @app.post("/api/library/ownership")
 async def library_ownership(items: list[dict[str, Any]]):
     if len(items) > 30:
@@ -3451,7 +3454,45 @@ async def library_ownership(items: list[dict[str, Any]]):
             entries.append(_card_entry(candidate))
         else:
             entries.append(("album" if item.get("kind") == "album" else "track", item, str(item.get("service") or "")))
-    return {"ownership": await asyncio.to_thread(_card_matches, entries)}
+    matches = await asyncio.to_thread(_card_matches, entries)
+
+    async def resolve(index, kind, item):
+        match = matches[index]
+        needs_album = kind == "album" and match.get("reason") == "album_metadata_needed"
+        needs_track = kind == "track" and match.get("reason") == "track_metadata_needed"
+        if not (needs_album or needs_track):
+            return match
+        identity = intelligence.describe(item, kind)
+        ref = next((value for value in identity["references"] if value.startswith(f"deezer:{kind}:")), "")
+        try:
+            async with _ownership_catalog_slots:
+                if ref:
+                    native = await artist_catalog.native_deezer(kind, ref.rsplit(":", 1)[-1], _is_artwork_url)
+                    if native and artist_catalog.same_publication({**item, "catalog": ref}, native, kind):
+                        if needs_track:
+                            return (await asyncio.to_thread(_library_index.match_many, [(native, "track")]))[0]
+                        tracks = native.get("tracks") or []
+                        if tracks:
+                            tracks = [
+                                {**track, "title": track.get("title") or track.get("name", ""),
+                                 "album": native["title"], "barcode": native.get("barcode", ""),
+                                 "duration_seconds": track.get("duration"),
+                                 "artist": track["artist"].get("name") or native["artist"]
+                                 if isinstance(track.get("artist"), dict) else track.get("artist") or native["artist"]}
+                                for track in tracks
+                            ]
+                            owned = await asyncio.to_thread(_track_ownership, tracks)
+                            return _coverage(owned, len(tracks) == native.get("total_tracks"))
+                candidate_id = items[index].get("id")
+                if isinstance(candidate_id, str) and candidate_id in _candidates:
+                    return (await _load_candidate_preview(candidate_id))["ownership"]
+        except (HTTPException, artist_catalog.CatalogError):
+            pass
+        return match
+
+    return {"ownership": await asyncio.gather(
+        *(resolve(i, kind, item) for i, (kind, item, _) in enumerate(entries))
+    )}
 
 
 _metadata_cache = {}

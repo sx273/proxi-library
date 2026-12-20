@@ -21,7 +21,7 @@ function artistFollowButton(profile) {
 
 function paintArtistFollow(button, following) {
   button.setAttribute("aria-pressed", String(following));
-  button.textContent = following ? "Segui già" : "Segui";
+  button.textContent = following ? "Segui ✓" : "Segui +";
   delete button.dataset.loadFailed;
   button.disabled = false;
 }
