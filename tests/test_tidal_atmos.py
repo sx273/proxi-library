@@ -34,10 +34,7 @@ def test_tidal_502_and_rate_limit_are_distinct():
     assert "non disponibile" in ms._tidal_failure("ATMOS_UNAVAILABLE")
 
 
-@pytest.mark.parametrize("effective_id,suspended,count", [
-    ("192569889", False, 2), ("192576406", False, 1), ("", True, 1),
-])
-def test_partial_album_tidal_native_id_end_to_end(monkeypatch, tmp_path, effective_id, suspended, count):
+def test_partial_atmos_album_never_uses_tidal(monkeypatch, tmp_path):
     tracks = [
         {"number": index, "title": title, "artist": "Billie Eilish", "url": f"https://open.spotify.com/track/{index:022}",
          "isrc": isrc, "disc_number": 1, "track_number": index, "duration_ms": 244000}
@@ -49,16 +46,7 @@ def test_partial_album_tidal_native_id_end_to_end(monkeypatch, tmp_path, effecti
                  "preview": {"title": album, "album": album, "artist": "Billie Eilish", "tracks": tracks},
                  "album_edition": {"tags": {"ALBUM": album}, "tracks": {}},
                  "atmos_evidence": {}}
-    provider = MagicMock()
-    provider.custom_search.side_effect = lambda _, options: (
-        [{"id": "tidal:192569884", "name": album}] if options["filter"] == "album" else [])
-    provider.get_album.return_value = {"id": "tidal:192569884", "name": album, "tracks": [
-        {**tracks[1], "id": "tidal:192569889", "audio_modes": "DOLBY_ATMOS"},
-    ]}
-    monkeypatch.setitem(sys.modules, "mornye.extensions.provider",
-                        SimpleNamespace(JSExtensionProvider=lambda *a, **k: provider))
     monkeypatch.setattr(ms, "_ensure_valid_registry_settings", lambda: None)
-    monkeypatch.setattr(ms, "_tidal_is_suspended", lambda: suspended)
     monkeypatch.setattr(ms, "suspended_sources", lambda _: {"sources": [], "installed": ms.ATMOS_SERVICES})
 
     async def no_resolution(*args, **kwargs):
@@ -73,12 +61,9 @@ def test_partial_album_tidal_native_id_end_to_end(monkeypatch, tmp_path, effecti
         if name == "ext:apple-music":
             candidate["atmos_evidence"] = {"observations": []}
             return SimpleNamespace(succeeded=[], failed=[]), []
-        path = kwargs["tmp_path"] / ("1.m4a" if name == "ext:amazon" else "2.m4a")
+        assert name == "ext:amazon"
+        path = kwargs["tmp_path"] / "1.m4a"
         path.write_text(name)
-        if name == "ext:tidal-web":
-            kwargs["tidal_paths"][path.resolve()] = effective_id
-            assert kwargs["allow_fallback"] is False
-            assert kwargs["selected_tracks"] == [tracks[1]]
         return SimpleNamespace(succeeded=[SimpleNamespace(file_path=path)], failed=[]), [path]
 
     def tagged(path):
@@ -91,19 +76,9 @@ def test_partial_album_tidal_native_id_end_to_end(monkeypatch, tmp_path, effecti
     monkeypatch.setattr("app.services.album_tags.mutagen.File", tagged)
     reporter = MagicMock()
     reporter.mornye_verification_paused.return_value = False
-    if suspended:
-        with pytest.raises(ms.VerificationPaused) as pause:
-            asyncio.run(ms.download_mornye(candidate, [1, 2], tmp_path, "atmos", reporter))
-        assert pause.value.providers == ["ext:tidal-web"]
-        saved = list(tmp_path.rglob("*.m4a"))
-    else:
-        saved = asyncio.run(ms.download_mornye(candidate, [1, 2], tmp_path, "atmos", reporter))
-    assert len(saved) == count
-    assert seen[:2] == [("ext:amazon", [original]), ("ext:apple-music", [original])]
-    if suspended:
-        assert len(seen) == 2
-    else:
-        assert seen[2] == ("ext:tidal-web", [tidal.track_url("192569889")])
+    saved = asyncio.run(ms.download_mornye(candidate, [1, 2], tmp_path, "atmos", reporter))
+    assert len(saved) == 1
+    assert seen == [("ext:amazon", [original]), ("ext:apple-music", [original])]
 
 
 def test_effective_id_is_bound_to_the_actual_finished_file(monkeypatch, tmp_path):

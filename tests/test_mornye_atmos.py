@@ -168,7 +168,7 @@ def test_atmos_amazon_eac3_success(monkeypatch: pytest.MonkeyPatch, tmp_path: Pa
     assert reporter.finished == [("1", True, "Completata: Atmos Track")]
 
 
-def test_atmos_tidal_fallback_success(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def test_atmos_stops_after_apple_even_with_tidal_available(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     calls: list[dict] = []
     _install_fake_mornye(
         monkeypatch,
@@ -191,28 +191,19 @@ def test_atmos_tidal_fallback_success(monkeypatch: pytest.MonkeyPatch, tmp_path:
     )
     reporter = _DummyReporter()
 
-    saved = asyncio.run(
-        ms.download_mornye(
-            _sample_candidate("https://tidal.com/browse/track/999"),
-            [1],
-            tmp_path / "music",
-            "atmos",
-            reporter,
-        )
-    )
-
-    assert len(saved) == 1
-    assert len(calls) == 3
-    assert calls[0]["services"] == ["ext:amazon"]
-    assert calls[1]["services"] == ["apple"]
-    assert calls[2]["services"] == ["ext:tidal-web"]
+    with pytest.raises(RuntimeError, match="apple: download_failed"):
+        asyncio.run(ms.download_mornye(
+            _sample_candidate("https://tidal.com/browse/track/999"), [1], tmp_path / "music", "atmos", reporter,
+        ))
+    assert [call["services"] for call in calls] == [["ext:amazon"], ["apple"]]
+    assert not list((tmp_path / "music").rglob("*.m4a"))
     assert calls[1]["quality"] == "DOLBY_ATMOS"
     assert calls[1]["allow_fallback"] is False
     assert calls[1]["transcode_to"] is None
-    assert any("Fallback su ext:tidal-web" in line for line in reporter.logs)
+    assert not any("Fallback su ext:tidal-web" in line for line in reporter.logs)
 
 
-def test_atmos_tidal_502_and_token_redaction(
+def test_atmos_apple_502_and_token_redaction(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     calls: list[dict] = []
@@ -225,7 +216,7 @@ def test_atmos_tidal_502_and_token_redaction(
                 "failed": [
                     SimpleNamespace(
                         provider="apple",
-                        reason="download_failed",
+                        reason="Dolby Atmos is unavailable (HTTP 502 Bad Gateway)",
                         attempts=1,
                         retryable=False,
                         source="https://music.apple.com/us/song/123456?token=SECRET_TOK",
@@ -248,7 +239,7 @@ def test_atmos_tidal_502_and_token_redaction(
     reporter = _DummyReporter()
 
     with caplog.at_level(logging.WARNING, logger="proxi-library"):
-        with pytest.raises(RuntimeError, match=r"servizio remoto non riuscito \(HTTP 502\)"):
+        with pytest.raises(ms.VerificationPaused, match="temporary_gateway") as outcome:
             asyncio.run(
                 ms.download_mornye(
                     _sample_candidate("https://tidal.com/browse/track/999"),
@@ -261,8 +252,9 @@ def test_atmos_tidal_502_and_token_redaction(
 
     assert "SECRET_TOK" not in caplog.text
     assert "SECRET_TID" not in caplog.text
-    assert "servizio remoto non riuscito (HTTP 502)" in caplog.text
-    assert "download_failed" in caplog.text
+    assert outcome.value.providers == ["ext:apple-music"]
+    assert outcome.value.reason == "rate_limited"
+    assert len(calls) == 2
 
 
 def test_atmos_both_providers_fail(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -285,7 +277,7 @@ def test_atmos_both_providers_fail(monkeypatch: pytest.MonkeyPatch, tmp_path: Pa
 
     msg = str(exc_info.value)
     assert "ext:apple-music: apple: download_failed" in msg
-    assert "ext:tidal-web: formato Atmos non disponibile" in msg
+    assert "ext:tidal-web" not in msg and len(calls) == 2
     assert reporter.finished and reporter.finished[0][1] is False
 
 
@@ -399,10 +391,8 @@ def test_album_validates_each_success_and_only_retries_missing(monkeypatch, tmp_
     assert checked[:3] == ["1.m4a", "2-invalid.m4a", "3.m4a"]
     assert "4-incomplete.m4a" in checked
     assert calls[0] == ("ext:amazon", [candidate["item"]["album_url"]], [1, 2, 3, 4])
-    assert len(calls) == (2 if recover else 3)
+    assert len(calls) == 2
     assert calls[1] == ("ext:apple-music", [candidate["item"]["album_url"]], [2, 4])
-    if not recover:
-        assert calls[2] == ("ext:tidal-web", [tracks[1]["url"], tracks[3]["url"]], [2, 4])
 
 
 @pytest.mark.parametrize("outcome,count", [
@@ -463,7 +453,7 @@ def test_atmos_publication_after_fallbacks(monkeypatch, tmp_path, outcome, count
     assert set(map(Path, saved)) == set(library.rglob("*.m4a"))
     assert all(Path(path).with_suffix(".lrc").read_text().strip() == "[00:10.99]Parola" for path in saved)
     assert [int(key) for key, ok, _ in reporter.finished if ok] == list(range(1, count + 1))
-    assert len(calls) == (1 if outcome == "complete" else 3)
+    assert len(calls) == (1 if outcome == "complete" else 2)
 
     index = ms.intelligence.LibraryIndex(
         tmp_path / "library.sqlite", lambda: [library], lambda parts: ("", "", parts[-1]),
@@ -534,9 +524,9 @@ def test_shared_verification_backoff_skips_only_matching_gateway(monkeypatch, tm
         "scopes": {"ext:amazon": "gateway", "ext:apple-music": "gateway"},
     })
     reporter = _DummyReporter()
-    saved = asyncio.run(ms.download_mornye(_sample_candidate(), [1], tmp_path, "atmos", reporter))
-    assert len(saved) == 1
-    assert [call["services"] for call in calls] == [["ext:amazon"], ["ext:tidal-web"]]
+    with pytest.raises(ms.VerificationPaused):
+        asyncio.run(ms.download_mornye(_sample_candidate(), [1], tmp_path, "atmos", reporter))
+    assert [call["services"] for call in calls] == [["ext:amazon"]]
 
 
 def test_enhanced_lyrics_keep_spacing_metadata_and_crlf(tmp_path):

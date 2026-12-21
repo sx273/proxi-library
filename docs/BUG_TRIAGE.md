@@ -581,3 +581,7 @@ Stati ammessi: da verificare, confermato, parziale, corretto, falso positivo, su
 
 - Bordo copertina nello sheet da `8dd2cca` · la copertina quadrata terminava prima della sfumatura esterna. La maschera segue ora i bordi dell’immagine e il gradiente prosegue nello sfondo dello sheet. Estesa anche la dissolvenza della foto artista.
 - Logo artista · verifica offline con PNG trasparente, logo assente, omonimi, timeout e HTTP 429. Il nome rimane visibile durante il caricamento e in caso di esito inconclusivo. Gli esiti positivi e negativi e la sospensione dedicata sopravvivono al riavvio.
+
+- Coda persistente · le chiavi delle richieste concluse e le righe nascoste potevano conservare un effetto sulla deduplica. La migrazione ripulisce le chiavi orfane e conserva l'evidenza delle pubblicazioni con file presente. Il caso reale Drillionaire resta da riverificare sulla libreria interessata.
+- Atmos · escluso TIDAL dalla selezione di sorgenti e sospensioni. Le scadenze autentiche governano le riprese automatiche, con un limite persistente di tre. Il probe resta informativo.
+- Logo artista · il candidato Apple unico con nome esatto può essere usato anche con discografie divergenti. Le cache negative precedenti vengono rivalutate. Il crossfade usa blur e opacità, con filtro disattivato al termine sul logo.

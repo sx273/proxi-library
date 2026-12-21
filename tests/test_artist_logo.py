@@ -77,6 +77,7 @@ def test_fetch_cache_and_isolation(monkeypatch, tmp_path, scenario):
 
     async def run():
         service = artist_logo.ArtistLogos(path)
+        service._cache("41", save=(None, artist_logo.MISSING_TTL))
         outcome = scenario == "positive"
         assert await asyncio.gather(service.get("41", evidence), service.get("41", evidence)) == [outcome, outcome]
         assert sum(request.url.host == "music.apple.com" for request in calls) == (

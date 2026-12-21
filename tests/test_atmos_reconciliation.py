@@ -124,6 +124,8 @@ def test_atmos_reconciliation(monkeypatch, tmp_path, case):
            "track_numbers": numbers, "selection": case, "destination": str(library),
            "tracks": {str(n): {"title": TITLES[n-1], "phase": "queued"} for n in numbers},
            "files": [], "logs": []}
+    if case == "exhausted":
+        job["automatic_resume_count"] = 2
     queue.submit(job, candidate, {}, case)
     plain = tmp_path / "plain.m4a"
     subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "anullsrc=r=48000:cl=5.1",
@@ -280,6 +282,9 @@ def test_atmos_reconciliation(monkeypatch, tmp_path, case):
                 assert state["status"] == "paused" and not state.get("resume_at")
                 assert not state.get("atmos_outcome") and len(state["files"]) == 14
                 return
+        if case == "tidal_last":
+            assert state["status"] == "partial" and len(state["files"]) == 14
+            return
         assert state["status"] == "complete", (state, calls)
         assert main._atmos_job_summary(state) == dict(transferred=16, validated=16, published=16, owned=0, missing=0)
         assert len(set(state["files"])) == len(list(library.rglob("*.m4a"))) == 16
@@ -294,6 +299,4 @@ def test_atmos_reconciliation(monkeypatch, tmp_path, case):
         expected.extend(("ext:amazon", [n]) for n in (missing[:1] if case == "exhausted" else missing))
     if case in {"partial", "invalid", "apple_paused", "tidal_last"}:
         expected.append(("apple", numbers))
-    if case == "tidal_last":
-        expected.extend(("ext:tidal-web", [n]) for n in missing)
     assert calls == expected

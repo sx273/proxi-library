@@ -121,3 +121,24 @@ def test_preserves_atmos_evidence_by_track_across_reopen(tmp_path):
     item["format"] = "atmos"
     queue.submit(item, candidate, identities(1), "request")
     assert DownloadQueue(queue.path).get("atmos")[1] == candidate
+
+
+def test_reopen_releases_legacy_hidden_and_terminal_recordings(tmp_path):
+    queue = DownloadQueue(tmp_path / "queue.sqlite")
+    queue.initialize()
+    queue.submit(job("hidden", "original", (1, 2)), {}, identities(1, 2), "same-request")
+    queue.submit(job("partial", "partial", (3,)), {}, identities(3), "partial-request")
+    # Legacy rows can be hidden or terminal while their request keys still exist.
+    with queue.connect() as db:
+        db.execute("UPDATE queue_jobs SET visible=0 WHERE id='hidden'")
+        db.execute("UPDATE queue_jobs SET status='partial' WHERE id='partial'")
+    reopened = DownloadQueue(queue.path)
+    reopened.initialize()
+    assert reopened.pending("queued") == []
+    assert reopened.get("same-request", by_request=True) is None
+    assert reopened.get("partial-request", by_request=True) is None
+    new = job("new", "retry", (1, 3))
+    assert reopened.submit(new, {}, identities(1, 3), "same-request")[1]
+    assert reopened.submit(job("duplicate", "retry", (1, 3)), {}, identities(1, 3), "duplicate")[0]["id"] == "new"
+    reopened.remove("new")
+    assert reopened.submit(job("resubmit", "retry", (1, 3)), {}, identities(1, 3), "same-request")[1]

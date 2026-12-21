@@ -190,8 +190,10 @@ class ArtistLogos:
     async def get(self, native, load_evidence):
         try:
             cached = await asyncio.to_thread(self._cache, native)
-            if cached is not None:
-                return bool(cached[0])
+            if cached and cached[0]:
+                return True
+            if await asyncio.to_thread(self._cache, f"v2:{native}") is not None:
+                return False
             task = self.inflight.get(native)
             if task is None:
                 if len(self.inflight) >= 4:
@@ -214,9 +216,10 @@ class ArtistLogos:
                 except LogoCooldown:
                     return False
                 except (httpx.HTTPError, LogoUnavailable, ValueError, RecursionError):
-                    await asyncio.to_thread(self._cache, native, save=(None, TEMPORARY_TTL))
+                    await asyncio.to_thread(self._cache, f"v2:{native}", save=(None, TEMPORARY_TTL))
                     return False
-                await asyncio.to_thread(self._cache, native, save=(png, LOGO_TTL if png else MISSING_TTL))
+                await asyncio.to_thread(self._cache, native if png else f"v2:{native}",
+                                        save=(png, LOGO_TTL if png else MISSING_TTL))
                 return png is not None
         finally:
             self.inflight.pop(native, None)
@@ -243,8 +246,6 @@ class ArtistLogos:
             return bytes(body)
 
     async def _find(self, client, name, releases):
-        if not any(item.get("release_date") for item in releases):
-            return None
         storefront = {"country": "IT", "media": "music"}
         try:
             results = json.loads(await self._read(client, "https://itunes.apple.com/search", params={
@@ -261,14 +262,17 @@ class ArtistLogos:
                     candidates[artist_id] = row
             if not (1 <= len(candidates) <= 6):
                 return None
-            catalog = json.loads(await self._read(client, "https://itunes.apple.com/lookup", params={
-                **storefront, "id": ",".join(candidates), "entity": "album", "limit": 40,
-            }))
-            if not isinstance(catalog, dict) or not isinstance(catalog.get("results"), list):
-                raise LogoUnavailable
-            artist_id = match_artist(name, releases, candidates, catalog["results"])
-            if not artist_id:
-                return None
+            if len(candidates) == 1:
+                artist_id = next(iter(candidates))
+            else:
+                catalog = json.loads(await self._read(client, "https://itunes.apple.com/lookup", params={
+                    **storefront, "id": ",".join(candidates), "entity": "album", "limit": 40,
+                }))
+                if not isinstance(catalog, dict) or not isinstance(catalog.get("results"), list):
+                    raise LogoUnavailable
+                artist_id = match_artist(name, releases, candidates, catalog["results"])
+                if not artist_id:
+                    return None
             slug = re.sub(r"[^a-z0-9]+", "-", normalized(name)).strip("-") or "artist"
             link = urlsplit(str(candidates[artist_id].get("artistLinkUrl") or ""))
             if link.hostname == "music.apple.com" and (match := re.fullmatch(

@@ -210,14 +210,14 @@ def test_native_amazon_inputs_and_partial_album(monkeypatch, tmp_path):
             assert transfer["allowFallback"] is True
         if reference.is_file():
             assert inputs == stable_inputs
-        assert state["status"] == "partial", state
+        assert state["status"] == "paused", state
         assert len(state["files"]) == 10
         outcomes = state["atmos_attempts"][0]["tracks"]
         assert {int(n) for n, result in outcomes.items() if result["transferred"]} == set(tracks) - missing
         assert outcomes["1"]["issues"] == [{"code": "verification", "http": None}]
         for n in missing - {1}:
             assert outcomes[str(n)]["issues"] == [{"code": "not_found", "http": 404}]
-        assert not state.get("pause")
+        assert state["resume_at"] == pytest.approx(apple_deadline, abs=0.1, rel=0)
         assert main.provider_limits.until("apple-music") == pytest.approx(apple_deadline, abs=0.05, rel=0)
         for path in map(Path, state["files"]):
             assert MP4(path)["©day"] == ["2021"]
@@ -232,7 +232,14 @@ def test_native_amazon_inputs_and_partial_album(monkeypatch, tmp_path):
         phase = "retry"
         inputs.clear()
         resolutions.clear()
-        await main.retry_download(job["id"])
+        wall, monotonic = main.time.time, main.time.monotonic
+        advance = apple_deadline - wall() + 1
+        monkeypatch.setattr(main.time, "time", lambda: wall() + advance)
+        monkeypatch.setattr(main.provider_limits, "time", SimpleNamespace(
+            time=main.time.time, monotonic=lambda: monotonic() + advance,
+        ))
+        main._resume_due_pauses(queue)
+        assert queue.get(job["id"])[0]["status"] == "queued"
         main._schedule_job(job["id"])
         await main._job_tasks[job["id"]]
         finished = queue.get(job["id"])[0]

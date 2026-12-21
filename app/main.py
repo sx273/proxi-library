@@ -230,24 +230,65 @@ def _reset_retry(job):
         track.update(status="In attesa", phase="queued", progress=None)
 
 
+_MAX_AUTOMATIC_RESUMES = 3
+
+
+def _pause_for_suspension(job, snapshot, providers, reason):
+    now = time.time()
+    deadlines = {row["provider"]: row["until"] for row in snapshot["sources"]
+                 if row.get("until") and row["until"] > now}
+    recoverable = [provider for provider in providers if provider in deadlines]
+    provider = min(recoverable, key=deadlines.get) if recoverable else None
+    job.update(status="paused", error=None, pause_providers=providers, suspension_reason=reason,
+               suspended_providers=providers, resume_provider=provider)
+    job["pause"] = _read_job_pause(job, providers, snapshot)
+    job["resume_at"] = (deadlines[provider] if provider and
+                        job.get("automatic_resume_count", 0) < _MAX_AUTOMATIC_RESUMES else None)
+    job.pop("atmos_outcome", None)
+    for track in job["tracks"].values():
+        if track["phase"] not in {"complete", "owned", "validated"}:
+            track.update(phase="waiting", status="In attesa", progress=None)
+            track.pop("bytes_per_second", None)
+            track.pop("eta_seconds", None)
+
+
 def _resume_due_pauses(queue):
-    due = queue.due_pauses(time.time())
-    if not due:
-        return
-    snapshot = mornye_service.suspended_sources("atmos")
-    for job in due:
-        pause = _read_job_pause(job, job["pause_providers"], snapshot)
-        if not pause["can_retry"]:
+    for job in queue.due_pauses(time.time()):
+        if job["id"] in _job_tasks:
+            continue
+        if job.get("pause_reason") == "provider":
+            pause = _lucida_pause()
+            snapshot = {"sources": pause["sources"], "blocked": not pause["can_retry"]}
+        else:
+            snapshot = mornye_service.suspended_sources(job["format"])
+            pause = None
+        providers = job.get("pause_providers", [])
+        if job["format"] == "atmos":
+            providers = [p for p in providers if p in mornye_service.ATMOS_SERVICES]
+        if pause is None:
+            pause = _read_job_pause(job, providers, snapshot)
+        if not providers and not snapshot["blocked"] and not snapshot.get("global_until"):
+            pause["can_retry"] = True
+        if not pause["can_retry"] or snapshot.get("global_until"):
             job["pause"] = pause
-            job["resume_at"] = max((s["until"] or 0 for s in pause["sources"]), default=0) or None
+            deadlines = [row["until"] for row in snapshot["sources"] if row["until"] and row["until"] > time.time()]
+            job["resume_at"] = snapshot.get("global_until") or (min(deadlines) if deadlines else None)
+            queue.save(job)
+            continue
+        count = job.get("automatic_resume_count", 0)
+        if count >= _MAX_AUTOMATIC_RESUMES:
+            job["resume_at"] = None
             queue.save(job)
             continue
         _reset_retry(job)
-        job["automatic_resume"] = True
+        job.update(automatic_resume=True, automatic_resume_count=count + 1)
         try:
             _reserve_retry(job)
-        except HTTPException:
-            job.update(status="paused", pause_reason="storage", pause=_storage_pause(job))
+        except HTTPException as exc:
+            if "prenotata o pubblicata" in str(exc.detail):
+                job.update(status="partial" if job["files"] else "error", error=exc.detail)
+            else:
+                job.update(status="paused", pause_reason="storage", pause=_storage_pause(job))
             queue.save(job)
 
 
@@ -3882,56 +3923,36 @@ async def _run_download_serial(job, candidate, control: DownloadControl) -> None
             control.check()
             snapshot = mornye_service.suspended_sources(job["format"])
             providers = exc.providers or [entry["provider"] for entry in snapshot["sources"]]
-            if job["format"] == "atmos" and providers:
-                deadlines = {row["provider"]: row["until"] for row in snapshot["sources"]}
-                recoverable = [p for p in providers if p in deadlines and p not in job.get("recovered_providers", [])]
-                provider = min(recoverable, key=deadlines.get) if recoverable else providers[0]
-                job.update(status="paused", error=None, pause_providers=providers, resume_provider=provider,
-                           suspension_reason=exc.reason, suspended_providers=providers)
-                job.pop("atmos_outcome", None)
-                job["pause"] = _read_job_pause(job, providers, snapshot)
-                if added := [path for path in job["files"] if path not in previous_files]:
-                    _invalidate_library_cache(added)
-                job["resume_at"] = deadlines[provider] if recoverable else None
-                for track in job["tracks"].values():
-                    if track["phase"] not in {"complete", "owned"}:
-                        track.update(phase="waiting", status=f"In attesa di {provider.removeprefix('ext:')}", progress=None)
-                        track.pop("bytes_per_second", None)
-                        track.pop("eta_seconds", None)
-                job["logs"].append(_safe_job_text(exc))
-                return
-            if job["files"]:
+            deadlines = {row["provider"] for row in snapshot["sources"]
+                         if (row.get("until") or 0) > time.time()}
+            if job["format"] == "flac" and job["files"] and not deadlines.intersection(providers):
                 job.update(status="partial", error=None, suspended_providers=providers)
-                job["logs"].append(_safe_job_text(exc))
-                return
-            status = _read_job_pause(job, providers, snapshot)
-            job.update(status="paused", error=None, verification_status="backoff",
-                       pause_providers=providers, pause=status)
+            else:
+                _pause_for_suspension(job, snapshot, providers, exc.reason)
+            if added := [path for path in job["files"] if path not in previous_files]:
+                _invalidate_library_cache(added)
             job["logs"].append(_safe_job_text(exc))
         except Exception as exc:
             control.check()
             diagnostic = _safe_job_text(exc)
-            if job["files"]:
-                job.update(status="partial" if _atmos_job_summary(job)["missing"] else "complete", error=None)
-                if job.get("verification_status") in ("failed", "backoff"):
-                    snapshot = mornye_service.suspended_sources(job["format"])
-                    job["suspended_providers"] = [entry["provider"] for entry in snapshot["sources"]]
-                job["logs"].append(diagnostic)
-                return
-            verification_failed = job.get("verification_status") in ("failed", "backoff")
-            status = mornye_service.suspended_sources(job["format"]) if verification_failed else None
-            if not control.committing and status and status["blocked"]:
-                providers = [entry["provider"] for entry in status["sources"]]
-                job.update(status="paused", error=None, verification_status="backoff",
-                           pause_providers=providers, pause=_read_job_pause(job, providers, status))
-                job["logs"].append(diagnostic)
-            else:
-                job.update(status="error", error=diagnostic)
+            job.update(status="partial" if job["files"] else "error", error=diagnostic)
+            job["logs"].append(diagnostic)
+        if job["status"] in {"partial", "error"} and not control.committing:
+            snapshot = mornye_service.suspended_sources(job["format"])
+            providers = [entry["provider"] for entry in snapshot["sources"] if (entry.get("until") or 0) > time.time()]
+            if providers and _atmos_job_summary(job)["missing"]:
+                _pause_for_suspension(job, snapshot, providers, "suspended")
         return
 
     if job["format"] != "flac":
         raise RuntimeError("Dolby Atmos richiede Proxi-Mornye.")
     await _run_lucida_download(job, candidate, control, destination, selected_numbers)
+    if service == "amazon" and (job["status"] in {"partial", "error"} or job.get("pause_reason") == "provider"):
+        pause = _lucida_pause()
+        if pause["sources"]:
+            deadline = pause["sources"][0]["until"]
+            job.update(status="paused", error=None, pause_reason="provider", pause=pause,
+                       resume_at=deadline if job.get("automatic_resume_count", 0) < _MAX_AUTOMATIC_RESUMES else None)
 
 
 async def _run_lucida_download(job, candidate, control, destination, numbers):
@@ -4026,6 +4047,10 @@ async def _run_lucida_download(job, candidate, control, destination, numbers):
 def _read_job_pause(job, providers, snapshot=None):
     if snapshot is None:
         snapshot = mornye_service.suspended_sources(job["format"])
+    if job["format"] == "atmos":
+        providers = [p for p in providers if p in mornye_service.ATMOS_SERVICES]
+    if not providers and not snapshot["blocked"] and not snapshot.get("global_until"):
+        return {"sources": [], "can_retry": True, "server_time": time.time()}
     active = {entry["provider"]: entry["until"] for entry in snapshot["sources"]}
     observed = job.setdefault("pause_observed", {})
     now = time.time()
@@ -4104,7 +4129,7 @@ async def confirm_download(
     if any(track["ownership"]["status"] == "present" for track in owned_tracks):
         raise HTTPException(409, "Una traccia selezionata è già presente in libreria.")
 
-    if candidate["service"] == "proxi-mornye" and mornye_service.suspended_sources(audio_format)["blocked"]:
+    if candidate["service"] == "proxi-mornye" and audio_format != "atmos" and mornye_service.suspended_sources(audio_format)["blocked"]:
         raise HTTPException(409, "Tutte le sorgenti per questo formato sono temporaneamente sospese.")
     settings = _read_settings()
     storage, destination, stamp = _storage_destination(
@@ -4410,9 +4435,9 @@ async def job_pause(job_id: str) -> dict[str, Any]:
 async def retry_download(job_id: str) -> dict[str, Any]:
     async with _jobs_lock:
         job = _lookup_job(job_id)
-        if not job or job["status"] not in {"paused", "partial"}:
+        if not job or job["status"] not in {"paused", "partial", "error"}:
             raise HTTPException(409, "Il download non è in pausa o parziale.")
-        if job["status"] == "partial":
+        if job["status"] in {"partial", "error"}:
             return await _retry_partial_download(job)
         job["pause"] = _current_pause(job)
         if not job["pause"]["can_retry"]:
@@ -4422,6 +4447,7 @@ async def retry_download(job_id: str) -> dict[str, Any]:
         _reset_retry(job)
         job.pop("recovered_providers", None)
         job.pop("automatic_resume", None)
+        job.pop("automatic_resume_count", None)
         _reserve_retry(job)
         _queue_wakeup.set()
         return {"id": job_id, "job": job}
@@ -4473,6 +4499,7 @@ async def _retry_partial_download(job):
         raise HTTPException(409, "Tutte le sorgenti per questo formato sono temporaneamente sospese.")
 
     _reset_retry(job)
+    job.pop("automatic_resume_count", None)
     job.pop("resume_provider", None)
     job.pop("recovered_providers", None)
     for track in missing:

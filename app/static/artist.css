@@ -167,7 +167,12 @@ body[data-screen="artist-page"] > .topbar { display: none; }
 .artist-name-text { align-self: end; transition-property: none; }
 .artist-name.has-logo .artist-name-text { opacity: 0; }
 @media (prefers-reduced-motion: no-preference) {
+  .artist-name.has-logo .artist-name-text { animation: artist-name-out .38s cubic-bezier(.22,.7,.25,1) both; }
   .artist-logo { animation: artist-logo-in .38s cubic-bezier(.22,.7,.25,1) both; }
+}
+@keyframes artist-name-out {
+  from { opacity: 1; filter: none; }
+  to { opacity: 0; filter: blur(7px); }
 }
 @keyframes artist-logo-in {
   from { opacity: .55; filter: blur(7px); }

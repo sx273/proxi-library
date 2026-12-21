@@ -286,3 +286,9 @@ La pagina artista conserva l’hero mobile a 62svh con nome o logo centrati e il
 Lo sheet conserva la copertina grande. La dissolvenza è applicata anche all’interno dell’immagine quadrata e lo sfondo sfocato estende i suoi colori nel resto dello sheet. Nella pagina artista la foto sfuma dal 58% dell’hero. I contratti di download e notifica restano quelli della baseline.
 
 Verifica Docker isolata sulla baseline di lavoro `8dd2cca` con 297 test Python e 15 Node superati. Playwright ha verificato e acquisito schermate a 402×874 con inset superiore simulato di 59 px e a 1440×900. La risoluzione e la disponibilità dei loghi Apple sono state verificate con fixture.
+
+## Coda, sospensioni Atmos e loghi · baseline 98a23c1
+
+Le chiavi di richiesta vengono ripulite in SQLite al termine dei job e all'avvio per le righe orfane. I conflitti conservano le prenotazioni dei job visibili attivi e l'evidenza dei file pubblicati verificata con l'impronta. Atmos usa Amazon e Apple nello stesso ordine per probe, trasferimenti e sospensioni. Una scadenza nota può accodare fino a tre riprese automatiche, mantenendo i file pubblicati e il recupero locale.
+
+Verifica offline in Docker isolato con 299 test Python e 15 Node superati. Le fixture coprono la riapertura di SQLite, la deduplica attiva, la ripresa 10+6 con Apple sospesa, il tetto di tre riprese e l'esclusione di TIDAL da Atmos. I trasferimenti reali dei provider e la resa su iPhone fisico restano da verificare.

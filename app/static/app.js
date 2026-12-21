@@ -2202,23 +2202,18 @@ function currentSuspensions(state) {
   });
 }
 
-function pauseText(state) {
-  if (state?.reason === "publication") return "Pubblicazione locale sospesa.";
-  if (state?.reason === "storage") return "In attesa del volume o di spazio disponibile.";
-  const active = currentSuspensions(state);
-  if (!active.length) return state?.sources?.length ? "Verifica disponibilità…" : "Tempo residuo non disponibile.";
-  return active.map(({ provider, until, reason, scope, retry_after }) => {
-    const cause = { verification: "Verifica sospesa", rate_limited: "Limite richieste",
-      circuit: "Circuit breaker", temporary_gateway: "Errore temporaneo", timeout: "Timeout" }[reason];
-    const name = [scope === "global" ? "Tutti i provider" : providerNames[provider] || provider, cause].filter(Boolean).join(" · ");
-    if (!until) return `${name} · sospensione temporanea`;
-    const remaining = suspensionRemaining(state, until);
-    const seconds = retry_after ?? state.retry_details?.[provider]?.retry_after;
-    const declared = Number.isFinite(seconds) ? ` · Retry-After ${formatSeconds(Math.ceil(seconds))}` : "";
-    const date = new Date(until * 1000);
-    const expiry = Number.isFinite(date.getTime()) ? ` · fino al ${date.toISOString().slice(0, 19).replace("T", " ")} UTC` : "";
-    return `${name} · ${remaining ? formatSeconds(Math.ceil(remaining / 1000)) : "Verifica disponibilità…"}${declared}${expiry}`;
-  }).join(" · ");
+function pauseCountdown(state) {
+  const deadlines = currentSuspensions(state).filter(row => row.until)
+    .map(row => suspensionRemaining(state, row.until));
+  return deadlines.length ? Math.ceil(Math.min(...deadlines) / 1000) : 0;
+}
+
+function downloadPausedText(state) {
+  if (state.reason === "publication") return "Riprova la pubblicazione locale.";
+  if (state.reason === "storage") return "In attesa del volume o di spazio disponibile.";
+  if (state.can_retry) return "Puoi riprovare il download.";
+  const seconds = pauseCountdown(state);
+  return seconds ? `Download sospesi per ${formatSeconds(seconds)}` : "Download sospesi";
 }
 
 function circuitWaitText(state) {
@@ -2265,7 +2260,7 @@ async function refreshMenuSuspension(format) {
 function renderMenuSuspensions() {
   if (!confirmDialog.open) return;
   const formats = confirmDialog.dataset.dolbyAtmos === "true" ? ["flac", "atmos"] : ["flac"];
-  const blocked = (format) => Boolean(menuSuspensions.get(format)?.blocked);
+  const blocked = (format) => format === "flac" && Boolean(menuSuspensions.get(format)?.blocked);
   for (const button of confirmDialog.querySelectorAll("[data-choose-format]")) {
     const format = button.dataset.chooseFormat;
     button.disabled = downloadSubmitting || !confirmTrackNumbers.length || blocked(format)
@@ -2276,14 +2271,19 @@ function renderMenuSuspensions() {
   const mainNotice = confirmDialog.querySelector("#downloadPauseNotice");
   const pickerNotice = confirmDialog.querySelector("#formatPauseNotice");
   if (mainNotice) {
-    const lines = formats.filter((format) => currentSuspensions(menuSuspensions.get(format)).length)
-      .map((format) => `${format === "atmos" ? "Atmos" : "FLAC"} · ${pauseText(menuSuspensions.get(format))}`);
+    const seconds = state => state?.blocked ? pauseCountdown(state) : 0;
+    const countdown = seconds => `Download sospesi per ${formatSeconds(seconds)}`;
+    const timers = formats.map(format => [format, seconds(menuSuspensions.get(format))])
+      .filter(([, duration]) => Number.isFinite(duration) && duration > 0);
+    const separate = new Set(timers.map(([, duration]) => duration)).size > 1;
+    const lines = (separate ? timers : timers.slice(0, 1)).map(([format, duration]) =>
+      `${separate ? (format === "flac" ? "FLAC · " : "Atmos · ") : ""}${countdown(duration)}`);
     mainNotice.hidden = !lines.length;
     mainNotice.textContent = lines.join("\n");
     if (pickerNotice) {
-      const current = confirmPendingFormat && menuSuspensions.get(confirmPendingFormat);
-      pickerNotice.hidden = !(currentSuspensions(current).length || lines.length);
-      pickerNotice.textContent = currentSuspensions(current).length ? pauseText(current) : lines.join("\n");
+      const remaining = seconds(menuSuspensions.get(confirmPendingFormat));
+      pickerNotice.hidden = !remaining || !Number.isFinite(remaining);
+      pickerNotice.textContent = pickerNotice.hidden ? "" : countdown(remaining);
     }
   }
 }
@@ -2297,7 +2297,7 @@ function updateSuspensionDisplay() {
   for (const [id, state] of pausedJobs) {
     const row = document.querySelector(`[data-job="${id}"]`);
     const counter = row?.querySelector("[data-job-pause]");
-    if (counter) counter.textContent = state.reason === "publication" ? "Riprova la pubblicazione locale." : state.can_retry ? "Puoi riprovare il download." : pauseText(state);
+    if (counter) counter.textContent = downloadPausedText(state);
     const retry = row?.querySelector('[data-job-action="retry"]');
     if (retry) retry.disabled = !state.can_retry || jobActions.has(id);
   }
@@ -2409,7 +2409,7 @@ function closeFormatPickerOverlay() {
 
 /** Submit the user's explicit confirmation and start polling the new download. */
 async function startDownload(audioFormat = "flac") {
-  if (!confirmCandidate || downloadSubmitting || menuSuspensions.get(audioFormat)?.blocked) return;
+  if (!confirmCandidate || downloadSubmitting || (audioFormat === "flac" && menuSuspensions.get(audioFormat)?.blocked)) return;
   if (!confirmTrackNumbers.length) {
     showToast("Seleziona almeno una traccia.");
     return;
@@ -2692,7 +2692,7 @@ function currentJobTrack(job, previous) {
     || (c[id]?.phase !== "queued" && c[id]?.transferred));
   const downloading = ids.filter(id => c[id]?.phase === "downloading");
   const validating = ids.find(id => ["finalizing", "converting", "publishing"].includes(c[id]?.phase));
-  const pending = ids.find(id => c[id]?.phase === "waiting" || (c[id]?.phase === "queued" && c[id]?.attempt));
+  const pending = ids.find(id => ["waiting", "queued"].includes(c[id]?.phase));
   const key = downloading.includes(previous) ? previous : downloading[0]
     || validating || pending
     || (previous && c[previous] && c[previous].phase !== "queued" ? previous : transferred.at(-1));
@@ -2704,19 +2704,21 @@ function currentJobTrack(job, previous) {
     : ["publishing", "converting", "waiting", "queued"].includes(track?.phase) ? track.status
     : validating ? "Finalizzazione e verifica"
     : track?.phase === "transferred" ? "Trasferita" : "In attesa");
-  const transferring = job.status === "downloading" && !job.publishing && track?.phase === "downloading";
+  const downloadingProgress = job.status === "downloading" && track?.phase === "downloading";
+  const transferring = !job.publishing && (downloadingProgress ||
+    (["queued", "downloading"].includes(job.status) && ["queued", "waiting"].includes(track?.phase)));
   return {
     key: key || "",
     attempt: track?.attempt || 0,
-    eta: transferring ? etaLabel(track.eta_seconds) : "",
+    eta: downloadingProgress ? etaLabel(track.eta_seconds) : "",
     title: track?.title || track?.label?.replace(/^\d+\.\s+/, "") || (job.kind !== "album" ? job.title : phase),
     total: ids.length,
     album: job.kind === "album" || ids.length > 1,
     transferred: job.summary?.transferred ?? transferred.length,
     phase,
     transferring,
-    percent: transferring && Number.isFinite(track.progress) ? track.progress : null,
-    speed: transferring ? speedLabel(track.bytes_per_second) : "",
+    percent: downloadingProgress && Number.isFinite(track.progress) ? track.progress : null,
+    speed: downloadingProgress ? speedLabel(track.bytes_per_second) : "",
     provider: downloadProvider(track?.provider),
   };
 }
@@ -2791,7 +2793,7 @@ function renderActiveJob(row, job) {
         ${album ? '<span class="job-playing-counter" aria-label="Trasferimenti completati"></span>' : '<span class="job-playing-counter" hidden></span>'}
       </div>
       <label class="album-progress" hidden><span></span><progress max="100"></progress></label>
-      <p class="job-warning" hidden>Download sospeso. <span data-job-pause></span></p>
+      <p class="job-warning" hidden><span data-job-pause></span></p>
       <p class="job-warning" data-circuit-warning hidden>Provider temporaneamente indisponibile. Mornye è in attesa. <span data-job-circuit></span></p>
       <p class="job-verification" hidden></p>
       <div class="job-actions">
@@ -2828,8 +2830,7 @@ function renderActiveJob(row, job) {
   circuitWarning.hidden = !circuit;
   if (circuit) circuitWarning.querySelector("[data-job-circuit]").textContent = circuitWaitText(circuit);
   warning.hidden = !paused;
-  if (paused) warning.querySelector("[data-job-pause]").textContent = paused.reason === "publication" ? "Riprova la pubblicazione locale." : paused.can_retry
-    ? "Puoi riprovare il download." : pauseText(paused);
+  if (paused) warning.querySelector("[data-job-pause]").textContent = downloadPausedText(paused);
   const verification = row.querySelector(".job-verification");
   verification.textContent = jobVerificationMessage(job) || "";
   verification.hidden = Boolean(paused) || !verification.textContent;
@@ -2901,7 +2902,8 @@ function renderDownloadTracks(row, job) {
       transferring && speedLabel(track.bytes_per_second), transferring && etaLabel(track.eta_seconds)
     ].filter(Boolean).join(" · ");
     bar.setAttribute("aria-label", track.title || track.label || "Traccia");
-    bar.hidden = !transferring && !["finalizing", "converting", "publishing", "complete"].includes(track.phase);
+    const waiting = ["queued", "downloading"].includes(job.status) && ["queued", "waiting"].includes(track.phase);
+    bar.hidden = !waiting && !transferring && !["finalizing", "converting", "publishing", "complete"].includes(track.phase);
     if (track.phase === "complete") bar.value = 100;
     else if (transferring && Number.isFinite(track.progress)) bar.value = track.progress;
     else bar.removeAttribute("value");
@@ -2991,7 +2993,7 @@ function renderJob(job, artwork) {
     </div>
     ${allTracks.length > 1 ? `<div class="download-meter album-meter"><span style="transform:scaleX(${(completed + (job.summary?.owned || 0)) / allTracks.length})"></span></div>` : ""}
     ${paused
-      ? `<p class="job-warning">Download sospeso. <span data-job-pause>${escapeHtml(paused.can_retry ? "Puoi riprovare il download." : pauseText(paused))}</span></p>`
+      ? `<p class="job-warning"><span data-job-pause>${escapeHtml(downloadPausedText(paused))}</span></p>`
       : job.status === "partial" && job.suspended_providers?.length
         ? '<p class="job-warning">Verifica temporaneamente sospesa per alcune sorgenti.</p>'
       : verification ? `<p class="job-verification">${escapeHtml(verification)}</p>` : ""}
@@ -3000,7 +3002,7 @@ function renderJob(job, artwork) {
     ${job.status === "partial" && job.atmos_outcome && !job.suspended_providers?.length
       ? `<p class="job-warning">${escapeHtml(jobErrorMessage(job))}</p>` : ""}
     <div class="job-actions">
-      ${job.status === "partial" ? `<button class="text-button" type="button" data-job-action="retry" data-partial-retry>Riprova brani mancanti</button>` : ""}
+      ${["partial", "error"].includes(job.status) ? `<button class="text-button" type="button" data-job-action="retry" data-partial-retry>Riprova brani mancanti</button>` : ""}
       ${paused ? `<button class="text-button" type="button" data-job-action="retry"${paused.can_retry ? "" : " disabled"}>Riprova download</button>` : ""}
       ${terminal
         ? '<button class="text-button" type="button" data-job-action="remove">Rimuovi</button>'

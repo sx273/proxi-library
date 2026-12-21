@@ -158,3 +158,10 @@ def test_atmos_deadline_reasons_and_global_scope(clock, monkeypatch):
     limits.observe("global", SimpleNamespace(status_code=429, headers={"Retry-After": "900"}), reported=False)
     state = ms.suspended_sources("atmos")
     assert state["blocked"] and set(state["scopes"].values()) == {"global"}
+
+
+def test_tidal_suspension_is_flac_only(clock):
+    limits.observe("tidal-web", "HTTP 429 Retry-After: 700")
+    assert ms.ATMOS_SERVICES == ["ext:amazon", "ext:apple-music"]
+    assert not ms.suspended_sources("atmos")["sources"]
+    assert any(row["provider"] == "ext:tidal-web" for row in ms.suspended_sources("flac")["sources"])

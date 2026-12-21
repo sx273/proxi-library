@@ -138,7 +138,7 @@ def test_amazon_attempt_preserves_original_url(amazon, monkeypatch, tmp_path):
         asyncio.run(ms.download_mornye(candidate, [1], tmp_path, "atmos", reporter))
     assert requests == [
         (["ext:amazon"], [original]),
-        (["ext:apple-music"], [original]), (["ext:tidal-web"], [original]),
+        (["ext:apple-music"], [original]),
     ]
     amazon.check_availability.assert_not_called()
 

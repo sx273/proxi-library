@@ -52,7 +52,7 @@ test("suspensions resync once on return and ignore stale replies and local clock
   assert.equal(ctx.suspensionRemaining(pausedJobs.get("job"), 640), 60000);
 
   monotonic += 60000;
-  assert.match(ctx.pauseText(pausedJobs.get("job")), /Verifica disponibilità/);
+  assert.equal(ctx.downloadPausedText(pausedJobs.get("job")), "Download sospesi");
   const renewed = ctx.refreshPausedJob("job");
   requests[2].resolve({ server_time: 641, sources: [], can_retry: true });
   await renewed;
@@ -78,14 +78,14 @@ test("Turnstile uses the server deadline even without a circuit breaker", () => 
   const source = fs.readFileSync("app/static/app.js", "utf8");
   let tick = 0;
   const ctx = vm.createContext({ performance: { now: () => tick }, providerNames: { "ext:amazon": "Amazon" },
-    formatSeconds: seconds => String(seconds) });
+    formatSeconds: seconds => `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}` });
   vm.runInContext(source.slice(source.indexOf("function withLocalDeadlines("), source.indexOf("function circuitWaitText(")), ctx);
   const pause = ctx.withLocalDeadlines({ sources: [{ provider: "ext:amazon", until: 400, reason: "verification" }], server_time: 100 });
-  assert.equal(ctx.pauseText(pause), "Amazon · Verifica sospesa · 300 · fino al 1970-01-01 00:06:40 UTC");
+  assert.equal(ctx.downloadPausedText(pause), "Download sospesi per 5:00");
   tick += 299000;
-  assert.equal(ctx.pauseText(pause), "Amazon · Verifica sospesa · 1 · fino al 1970-01-01 00:06:40 UTC");
+  assert.equal(ctx.downloadPausedText(pause), "Download sospesi per 0:01");
   const rate = ctx.withLocalDeadlines({sources: [
     {provider: "ext:amazon", until: 400, reason: "rate_limited", retry_after: 50212}
   ], server_time: 390});
-  assert.match(ctx.pauseText(rate), /Limite richieste · 10 · Retry-After 50212 · fino al .* UTC/);
+  assert.equal(ctx.downloadPausedText(rate), "Download sospesi per 0:10");
 });

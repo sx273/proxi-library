@@ -1,6 +1,7 @@
 import asyncio
 import json
 import sqlite3
+from types import SimpleNamespace
 
 import pytest
 
@@ -251,3 +252,33 @@ def test_active_turnstile_without_namespace_uses_real_deadline(monkeypatch):
         {"provider": "ext:amazon", "reason": "verification", "scope": "gateway", "until": 400}]
     assert payload["pause"]["server_time"] == 100
     assert not payload["pause"]["can_retry"]
+
+
+def test_timed_pause_reopens_and_stops_after_three_resumes(monkeypatch, tmp_path):
+    queue = main.DownloadQueue(tmp_path / "jobs.db")
+    queue.initialize()
+    monkeypatch.setattr(main, "DATABASE_FILE", queue.path)
+    clock = [1000]
+    monkeypatch.setattr(main, "time", SimpleNamespace(time=lambda: clock[0]))
+    provider = "ext:apple-music"
+    state = {"sources": [], "available": [], "known": False, "blocked": False}
+    monkeypatch.setattr(main.mornye_service, "suspended_sources", lambda _: state)
+    job = _job()
+    job.update(status="queued", files=["first.m4a"])
+    job["tracks"]["1"]["phase"] = "complete"
+    queue.submit(job, {}, {}, "three-resumes")
+    for attempt in range(4):
+        state["sources"] = [{"provider": provider, "until": clock[0] + 30}]
+        main._pause_for_suspension(job, state, [provider], "rate_limited")
+        queue.save(job)
+        queue = main.DownloadQueue(queue.path)
+        main._resume_due_pauses(queue)
+        assert queue.get(job["id"])[0]["status"] == "paused"
+        clock[0] += 31
+        state["sources"] = []
+        main._resume_due_pauses(queue)
+        job = queue.get(job["id"])[0]
+        assert job["tracks"]["1"]["phase"] == "complete" and job["files"] == ["first.m4a"]
+        assert job["automatic_resume_count"] == min(attempt + 1, 3)
+        assert job["status"] == ("queued" if attempt < 3 else "paused")
+    assert job["resume_at"] is None

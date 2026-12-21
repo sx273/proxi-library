@@ -76,6 +76,9 @@ class DownloadQueue:
                 INSERT INTO queue_revision SELECT 0 WHERE NOT EXISTS (SELECT 1 FROM queue_revision);
             """)
 
+            db.execute("""DELETE FROM queue_requests WHERE NOT EXISTS (
+                SELECT 1 FROM queue_jobs WHERE id=queue_requests.job_id AND visible=1
+                AND status IN ('queued', 'downloading', 'paused', 'cancelling'))""")
             notifications.initialize(db)
             if "queue_order" not in {row[1] for row in db.execute("PRAGMA table_info(queue_jobs)")}:
                 db.execute("ALTER TABLE queue_jobs ADD COLUMN queue_order INTEGER")
@@ -101,6 +104,8 @@ class DownloadQueue:
             if by_request:
                 job_id = self._request_job(db, job_id)
             row = db.execute("SELECT snapshot, candidate FROM queue_jobs WHERE id=? AND visible=1", (job_id,)).fetchone()
+            if by_request and row and json.loads(row[0])["status"] not in ACTIVE:
+                return None
         if row:
             job, candidate = map(json.loads, row)
             if "track_urls" in candidate:
@@ -126,14 +131,14 @@ class DownloadQueue:
     def due_pauses(self, now):
         with closing(self.connect()) as db:
             return [json.loads(row[0]) for row in db.execute(
-                "SELECT snapshot FROM queue_jobs WHERE status='paused' "
+                "SELECT snapshot FROM queue_jobs WHERE visible=1 AND status='paused' "
                 "AND json_extract(snapshot, '$.resume_at') <= ?", (now,))]
 
     def pending(self, *statuses):
         marks = ",".join("?" for _ in statuses)
         with closing(self.connect()) as db:
             return [row[0] for row in db.execute(
-                f"SELECT id FROM queue_jobs WHERE status IN ({marks}) ORDER BY COALESCE(queue_order, seq), seq", statuses
+                f"SELECT id FROM queue_jobs WHERE visible=1 AND status IN ({marks}) ORDER BY COALESCE(queue_order, seq), seq", statuses
             )]
 
     @staticmethod
@@ -143,27 +148,29 @@ class DownloadQueue:
 
     @staticmethod
     def _conflict(db, job, identities):
-        for other_id, other_status, snapshot, previous in db.execute(
-            "SELECT id, status, snapshot, identities FROM queue_jobs WHERE format=?",
+        for other_id, other_status, snapshot, previous, visible in db.execute(
+            "SELECT id, status, snapshot, identities, visible FROM queue_jobs WHERE format=?",
             (job["format"],),
         ):
             if other_id == job["id"]:
                 continue
             other = json.loads(snapshot)
             for number, identity in json.loads(previous).items():
-                track = other["tracks"][number]
-                reserved = other_status in ACTIVE and track["phase"] != "owned"
+                track = other["tracks"].get(number, {})
+                reserved = visible and other_status in ACTIVE and track.get("phase") not in {None, "owned", "complete"}
                 overlaps = any(same_recording(identity, selected) for selected in identities.values())
-                if overlaps and (reserved or published_file_is_present(track)):
+                if overlaps and (reserved or (track.get("phase") == "complete" and published_file_is_present(track))):
                     return other if reserved else None, True
         return None, False
 
     def submit(self, job, candidate, identities, request_key, free_bytes=None):
         with closing(self.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
-            row = db.execute("SELECT snapshot FROM queue_jobs WHERE id=?", (self._request_job(db, request_key),)).fetchone()
+            row = db.execute("SELECT snapshot FROM queue_jobs WHERE id=? AND visible=1 "
+                             "AND status IN ('queued','downloading','paused','cancelling')", (self._request_job(db, request_key),)).fetchone()
             if row:
                 return json.loads(row[0]), False
+            db.execute("DELETE FROM queue_requests WHERE key=?", (request_key,))
             other, conflict = self._conflict(db, job, identities)
             if conflict:
                 if other and other["status"] in ACTIVE and other.get("selection") == job["selection"]:
@@ -185,7 +192,7 @@ class DownloadQueue:
     def _reserve_space(db, job, free_bytes):
         allocated = db.execute(
             """SELECT COALESCE(SUM(json_extract(snapshot, '$.reserved_bytes')), 0)
-               FROM queue_jobs WHERE status IN ('queued', 'downloading', 'cancelling')
+               FROM queue_jobs WHERE visible=1 AND status IN ('queued', 'downloading', 'cancelling')
                AND id <> ? AND json_extract(snapshot, '$.volume_identity[0]') = ?""",
             (job["id"], job["volume_identity"][0]),
         ).fetchone()[0]
@@ -205,9 +212,11 @@ class DownloadQueue:
             if free_bytes is not None:
                 self._reserve_space(db, job, free_bytes)
             snapshot = self._snapshot(job)
-            cursor = db.execute("UPDATE queue_jobs SET status=?, snapshot=? WHERE id=? AND snapshot<>?",
+            cursor = db.execute("UPDATE queue_jobs SET status=?, snapshot=? WHERE id=? AND visible=1 AND snapshot<>?",
                                 (job["status"], snapshot, job["id"], snapshot))
             if cursor.rowcount:
+                if job["status"] not in ACTIVE:
+                    db.execute("DELETE FROM queue_requests WHERE job_id=?", (job["id"],))
                 notifications.download_finished(db, job)
                 db.execute("UPDATE queue_revision SET revision=revision+1")
 

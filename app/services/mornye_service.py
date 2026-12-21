@@ -51,7 +51,7 @@ SEARCH_SERVICES = [
     "ext:tidal-web",
     "ext:amazon",
 ]
-ATMOS_SERVICES = ["ext:amazon", "ext:apple-music", "ext:tidal-web"]
+ATMOS_SERVICES = ["ext:amazon", "ext:apple-music"]
 FLAC_SERVICES = ["ext:qobuz-web", "ext:apple-music", "ext:deezer", "ext:tidal-web"]
 AUDIO_EXTENSIONS = {
     ".flac",
@@ -837,7 +837,7 @@ def _probe_extension_atmos_sync(
 
 @timed("atmos_catalog_probe")
 async def _probe_atmos_availability(item: dict[str, Any], kind: str, observations: list[dict] | None = None) -> bool:
-    """Check whether Dolby Atmos is available via metadata and apple-music / tidal-web / amazon with a safe timeout."""
+    """Check whether Dolby Atmos is available via metadata and apple-music / amazon with a safe timeout."""
     if observations is None:
         observations = []
     for field in ("item", "raw", "extra_info", "status"):
