@@ -26,31 +26,6 @@ def test_dashboard_route_serves_local_http_and_private_https():
     asyncio.run(verify())
 
 
-def test_startup_sound_preference_uses_existing_settings_file(tmp_path, monkeypatch):
-    settings_file = tmp_path / "settings.json"
-    monkeypatch.setattr(main, "SETTINGS_FILE", settings_file)
-    monkeypatch.setattr(main, "APP_DIR", tmp_path)
-    monkeypatch.setattr(main, "_storage_status", lambda: [])
-    static = tmp_path / "static"
-    static.mkdir()
-
-    async def verify():
-        transport = httpx.ASGITransport(app=main.app)
-        async with httpx.AsyncClient(base_url="http://zima.local", transport=transport) as client:
-            initial = (await client.get("/api/settings")).json()
-            assert initial["startup_sound"] is True
-            assert initial["startup_sound_available"] is False
-            (static / "startup.mp3").touch()
-            body = {"service": "amazon", "music_folder": ""}
-            response = await client.put("/api/settings", json={**body, "startup_sound": False})
-            assert response.status_code == 200
-            assert response.json()["startup_sound_available"] is True
-            assert (await client.put("/api/settings", json=body)).status_code == 200
-            assert (await client.get("/api/settings")).json()["startup_sound"] is False
-
-    asyncio.run(verify())
-
-
 def test_download_uses_settings_and_pins_selected_storage(tmp_path, monkeypatch):
     from types import SimpleNamespace
 

@@ -91,17 +91,12 @@ const storeItemMap = new Map();
 
 // Audio preview state
 let currentPreview = null;
-let startupAudio = null;
-let cancelStartupGesture;
-const startupSoundPreference = "proxi-startup-sound";
-
 const PLAY_ICON_SVG = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5.5v13l10.5-6.5z"/></svg>';
 const PAUSE_ICON_SVG = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7.5 5.5h3.5v13H7.5zM13.5 5.5H17v13h-3.5z"/></svg>';
 
 /** Reveal the Store on the intro's timeline while its requests run in the background. */
 function initSplash() {
   window.resetBootScroll?.();
-  startOpeningSound();
   const overlay = document.querySelector("#splashOverlay");
   const intro = typeof prepareDeviceProfile === "function" && prepareDeviceProfile();
   const finish = () => {
@@ -134,57 +129,6 @@ function initSplash() {
   font.href = "https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap";
   font.onload = () => { font.media = "all"; };
   document.head.append(font);
-}
-
-function startOpeningSound() {
-  const sessionKey = "proxi-startup-sound-played";
-  try {
-    if (sessionStorage.getItem(sessionKey)) return;
-    sessionStorage.setItem(sessionKey, "1");
-  } catch { /* Storage is optional. */ }
-  try {
-    if (localStorage.getItem(startupSoundPreference) === "off") return;
-  } catch { /* The preference defaults to on. */ }
-  if (document.hidden) return;
-  const deadline = performance.now() + 2500;
-  const audio = new Audio();
-  startupAudio = audio;
-  audio.preload = "auto";
-  audio.src = "/static/startup.mp3?v=1";
-  const gestures = ["touchend", "click"];
-  let expires;
-
-  function stopListening() {
-    clearTimeout(expires);
-    for (const gesture of gestures) window.removeEventListener(gesture, playOnGesture, true);
-    document.removeEventListener("visibilitychange", stopWhenHidden);
-    cancelStartupGesture = null;
-  }
-
-  function stopWhenHidden() {
-    if (!document.hidden) return;
-    stopListening();
-    audio.pause();
-  }
-
-  function playOnGesture(event) {
-    if (!event.isTrusted) return;
-    stopListening();
-    if (performance.now() < deadline) audio.play().catch(() => {});
-  }
-
-  audio.addEventListener("error", stopListening, { once: true });
-  document.addEventListener("visibilitychange", stopWhenHidden);
-  cancelStartupGesture = stopListening;
-  audio.play().then(stopListening, error => {
-    const remaining = deadline - performance.now();
-    if (error.name === "NotAllowedError" && cancelStartupGesture && remaining > 0) {
-      for (const gesture of gestures) {
-        window.addEventListener(gesture, playOnGesture, { capture: true, passive: true });
-      }
-      expires = setTimeout(stopListening, remaining);
-    } else stopListening();
-  });
 }
 
 async function request(path, options = {}) {
@@ -281,13 +225,6 @@ async function loadSettings() {
 
 function applySettings(settings) {
   currentSettings = settings;
-  const startupEnabled = settings.startup_sound !== false;
-  document.querySelector("#startupSound").checked = startupEnabled;
-  try { localStorage.setItem(startupSoundPreference, startupEnabled ? "on" : "off"); } catch {}
-  if (!startupEnabled || settings.startup_sound_available === false) {
-    cancelStartupGesture?.();
-    startupAudio?.pause();
-  }
   document.querySelector("#musicFolder").value = settings.music_folder;
   const storage = document.querySelector("#storageDefault");
   fillStorageOptions(storage);
@@ -2162,8 +2099,8 @@ function animateSurfaceExit(surface) {
   if (reducedMotion.matches || typeof surface.animate !== "function") return null;
   return surface.animate([
     { opacity: 1, transform: "none", filter: "none" },
-    { opacity: 0, transform: "translateY(12px)", filter: "blur(2px)" },
-  ], { duration: 270, easing: "cubic-bezier(.22,.74,.24,1)", fill: "forwards" });
+    { opacity: 0, transform: "translateY(12px)", filter: "blur(8px)" },
+  ], { duration: 420, easing: "cubic-bezier(.22,.74,.24,1)", fill: "forwards" });
 }
 function bindAlbumScroll() {
   const scroller = confirmDialog.querySelector(".sheet-scroll");
@@ -3216,7 +3153,6 @@ async function saveSettings(event) {
         service: document.querySelector("#serviceSelect").value,
         music_folder: document.querySelector("#musicFolder").value,
         storage: document.querySelector("#storageDefault").value,
-        startup_sound: document.querySelector("#startupSound").checked,
       }),
     });
     applySettings(updated);
@@ -3823,7 +3759,7 @@ function navigate(next, reset = false) {
   syncStoreVisibility();
   if (next === "home") void loadFollowedReleases();
   const entrance = next === "downloads" ? panel.querySelector("h1") : panel;
-  if (!reducedMotion.matches && next !== "artist-page" && typeof entrance?.animate === "function") {
+  if (!artistExit && !reducedMotion.matches && next !== "artist-page" && typeof entrance?.animate === "function") {
     screenMotion = entrance.animate([
       { opacity: .25, transform: "translateY(9px)" },
       { opacity: 1, transform: "none" },

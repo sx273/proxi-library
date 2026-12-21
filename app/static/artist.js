@@ -140,6 +140,7 @@ function pushMusicRoute(route) {
 
 function recordMusicScreen(next) {
   if (!restoringMusicRoute && activeMusicRoute && activeMusicRoute.screen !== next) {
+    clearArtistExit();
     pushMusicRoute({ screen: next });
   }
 }
@@ -182,6 +183,7 @@ function showArtist(artist, collection = "", snapshot = null, routeScroll = 0) {
 
 function openMusicArtist(artist, collection = "") {
   if (!artist?.name) return;
+  clearArtistExit();
   if (screen === "artist-page" && !activeMusicRoute?.panel &&
       artistKey(artistState?.profile) === artistKey(artist) && (activeMusicRoute.collection || "") === collection) return;
   const snapshot = screen === "artist-page" && artistKey(artistState?.profile) === artistKey(artist)
@@ -272,6 +274,40 @@ function isCurrentMusicView(route) {
       artistState?.collection === (route.collection || "")));
 }
 
+function clearArtistExit() {
+  if (!artistExit) return;
+  const { layer, animation } = artistExit;
+  artistExit = null;
+  animation.cancel();
+  layer.remove();
+}
+
+function showArtistExit() {
+  if (reducedMotion.matches || typeof artistView.animate !== "function") return;
+  const layer = document.createElement("div");
+  layer.className = "artist-exit-layer";
+  layer.inert = true;
+  layer.setAttribute("aria-hidden", "true");
+  const copy = artistView.cloneNode(true);
+  copy.removeAttribute("id");
+  copy.classList.add("artist-exit-copy");
+  copy.querySelectorAll("[id]").forEach(node => node.removeAttribute("id"));
+  copy.querySelector(".artist-picker")?.remove();
+  layer.append(copy);
+  document.body.append(layer);
+  // Keep the outgoing viewport and its sticky bar independent of the restored scroll.
+  layer.scrollTop = window.scrollY;
+  const animation = animateSurfaceExit(layer);
+  if (!animation) {
+    layer.remove();
+    return;
+  }
+  const exit = artistExit = { layer, animation };
+  animation.finished.then(() => {
+    if (artistExit === exit) clearArtistExit();
+  }).catch(() => {});
+}
+
 function bindMusicNavigation() {
   // History stores references only. Older entries can be fetched again.
   activeMusicRoute = { screen: "home", key: `${Date.now()}-0` };
@@ -281,6 +317,7 @@ function bindMusicNavigation() {
     const route = event.state?.proxi;
     if (route && ["home", "search", "downloads", "history", "artist-page"].includes(route.screen)) {
       artistBackPending = false;
+      clearArtistExit();
       if (albumExit && confirmDialog.open && !route.panel && !isCurrentMusicView(route)) {
         albumExit.finished.then(() => {
           if (history.state?.proxi?.key === route.key) restoreMusicRoute(route);
@@ -288,17 +325,8 @@ function bindMusicNavigation() {
         return;
       }
       if (screen === "artist-page" && !confirmDialog.open && !isCurrentMusicView(route)) {
-        artistExit ??= animateSurfaceExit(artistView);
-        if (artistExit) {
-          const exit = artistExit;
-          exit.finished.then(() => {
-            if (artistExit === exit && history.state?.proxi?.key === route.key) restoreMusicRoute(route);
-          }).catch(() => {});
-          return;
-        }
+        showArtistExit();
       }
-      artistExit?.cancel();
-      artistExit = null;
       restoreMusicRoute(route);
     }
   });
@@ -368,7 +396,7 @@ function artistTransition() {
 }
 
 function returnFromArtist() {
-  if (artistBackPending || artistExit) return;
+  if (artistBackPending) return;
   artistBackPending = true;
   history.back();
 }
@@ -426,9 +454,7 @@ function stopArtistRequests() {
   artistPageObserver?.disconnect();
   artistEntrance.forEach(animation => animation.cancel());
   artistEntrance = [];
-  artistExit?.cancel();
   artistView.querySelector(".artist-picker[open]")?.close();
-  artistExit = null;
   artistBackPending = false;
   artistOwnershipVisible = [];
   if (artistFrame !== undefined) cancelAnimationFrame(artistFrame);
@@ -556,7 +582,7 @@ function mountArtistPage(artist, collection, snapshot, routeScroll = 0) {
   renderArtistSections(null, artwork);
   window.scrollTo(0, routeScroll || 0);
   artistScrollUpdate();
-  if (!collection && !reducedMotion.matches) artistEntrance = artistTransition();
+  if (!artistExit && !collection && !reducedMotion.matches) artistEntrance = artistTransition();
   void prepareArtistPage(state, controller, routeScroll);
 }
 

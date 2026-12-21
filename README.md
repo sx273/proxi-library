@@ -1,79 +1,132 @@
-# Proxy-Library
-
-Proxy-Library è un'app self-hosted per cercare musica e organizzare i download nella libreria di casa. È pensata per l'uso familiare su una LAN fidata o tramite Tailscale. L'installazione va mantenuta privata. Il repository si chiama `proxi-library` e nell'interfaccia compare **Proxy-Library**.
-
-<p>
-  <img src="docs/images/store-light.jpeg" alt="Store con il carosello Artisti più ascoltati" width="220">
-  <img src="docs/images/artist-apple-logo.png" alt="Pagina artista con logo ufficiale e pulsante Segui" width="220">
-  <img src="docs/images/album-preview.jpeg" alt="Anteprima album con formati e tracce già presenti" width="220">
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/proxi_logo_dark.png">
+    <img src="docs/images/proxi_logo.png" alt="Proxy-Library" width="590">
+  </picture>
 </p>
 
-## Cosa puoi fare
+<h1 align="center">🎵 Proxy-Library</h1>
 
-- Esplorare **Consigliati per te**, **Artisti più ascoltati** e le ultime uscite. Cercare artisti, album e brani.
-- Aprire la pagina di un artista, vedere il logo ufficiale quando disponibile e usare **Segui** per ritrovarne le uscite.
-- Aprire un album o un brano, scegliere le tracce e riconoscere quelle già in libreria dal segno di spunta.
-- Scaricare FLAC alla qualità migliore disponibile. Con **Proxi-Mornye** puoi richiedere anche Dolby Atmos. Il file viene validato prima della pubblicazione.
-- Controllare la coda, attendere la ripresa automatica in caso di sospensione temporanea e ricevere notifiche sull'esito dei download.
-- Installare la PWA sul telefono e disattivare **Suono di apertura** dalle impostazioni.
+<p align="center"><strong>A self-hosted music dashboard for discovering releases and organizing your family's downloads.</strong></p>
+<p align="center"><strong>Self-hosted · Docker and ZimaOS · Lossless FLAC · Installable PWA</strong></p>
 
-## Avvio rapido
+Run Proxy-Library on a trusted home network or privately over Tailscale. Keep the installation off the public internet. The repository is named `proxi-library` and the app is branded **Proxy-Library**. The app interface is currently in Italian.
+
+---
+
+## 📸 Preview
+
+| Store · light theme | Store · dark theme |
+| :---: | :---: |
+| <img src="docs/images/store_light.jpeg" alt="Store and most-listened artists in the light theme" width="260"> | <img src="docs/images/store_dark.png" alt="Store and most-listened artists in the dark theme" width="260"> |
+
+| Artist page | Artist page with an official logo |
+| :---: | :---: |
+| <img src="docs/images/artist_page1.png" alt="Artist page with a name, follow button and recent releases" width="260"> | <img src="docs/images/artist_page_2_apple_logo.png" alt="Artist page with an Apple Music artist logo" width="260"> |
+
+---
+
+## ✨ Features
+
+- Browse personalized or random recommendations, the most-listened artists carousel, and recent releases. Search for artists, albums, and tracks.
+- Open an artist page and use **Segui** to follow releases. The page shows an official artist logo when available.
+- Preview albums and tracks, select what to download, and see check marks for tracks already in the library.
+- Follow the download queue, resume eligible jobs automatically after temporary provider suspensions, and get optional download notifications.
+- Install Proxy-Library on your phone as a progressive web app.
+
+### 🎧 Downloads and library layout
+
+<p align="center">
+  <img src="docs/images/album_page.jpeg" alt="Album preview with track selection, FLAC and Dolby Atmos controls, and library check marks" width="280">
+</p>
+
+**FLAC** downloads use the best available lossless quality. **Dolby Atmos** can be requested with Proxi-Mornye, but does not always work. Availability depends on the catalog, country or storefront, and provider session. Some tracks have no downloadable Atmos version, and some files fail Atmos validation. An Atmos download can fail or remain partial even when FLAC works for the same track.
+
+Files are organized under the selected music destination. An optional library subfolder comes before `Artists/`.
+
+```text
+/music/
+└── Artists/
+    └── Artist/
+        └── Album/
+            ├── 01 - Track.flac
+            ├── 02 - Track.flac
+            └── 03 - Track.m4a
+```
+
+Mount the same host music directory in Navidrome if you want it to scan the downloads.
+
+---
+
+<a name="quick-start"></a>
+
+## 🚀 Quick start
 
 ### Docker Compose
 
-1. Clona il ramo con la versione descritta in questa guida.
+1. Clone the branch covered by this guide.
 
    ```bash
    git clone --branch newEngine-ui https://github.com/sx273/proxi-library.git
    cd proxi-library
    ```
 
-2. Controlla [compose.yaml](compose.yaml). Per scegliere percorsi diversi, imposta `MUSIC_LIBRARY_PATH` per la musica e `UI_APP_DATA_PATH` per i dati. I valori predefiniti sono `./music` e `./app-data-ui`, montati nel container come `/music` e `/data`.
-3. Scarica l'immagine del ramo e avvia il container.
+2. Check [compose.yaml](compose.yaml). `MUSIC_LIBRARY_PATH` sets the host music directory and `UI_APP_DATA_PATH` sets the persistent app data directory. They default to `./music` and `./app-data-ui`, mounted as `/music` and `/data` in the container.
+3. Pull the published image and start the container.
 
    ```bash
    docker compose pull
    docker compose up -d
    ```
 
-4. Apri `http://IP_DEL_SERVER:6068` dalla rete fidata. Sul server puoi usare `http://localhost:6068`. Se imposti `UI_APP_PORT`, usa quella porta al posto di `6068`.
+4. Open `http://SERVER_IP:6068` from your trusted network, or `http://localhost:6068` on the server. Use your configured `UI_APP_PORT` if you changed it.
 
 ### ZimaOS
 
-1. Apri l'**App Store** di ZimaOS e usa l'installazione personalizzata per importare [compose.zimaos.yaml](compose.zimaos.yaml). [Istruzioni ZimaOS](https://www.zimaspace.com/docs/zimaos/casaos-to-zimaos-migration).
-2. Verifica che `/DATA/Media/Music` sia la cartella musicale e che `/DATA/AppData/proxi-library-mornye-ui` sia la cartella persistente dei dati. Adatta i percorsi sul lato host alla tua installazione.
-3. Installa l'app e aprila dal riquadro di ZimaOS o da `http://IP_DI_ZIMAOS:6070`.
+1. Use the ZimaOS **App Store** custom install option to import [compose.zimaos.yaml](compose.zimaos.yaml). [ZimaOS instructions](https://www.zimaspace.com/docs/zimaos/casaos-to-zimaos-migration).
+2. Confirm that `/DATA/Media/Music` points to your music library and `/DATA/AppData/proxi-library-mornye-ui` points to persistent app data. Adjust those host paths if needed.
+3. Install and open the app from its ZimaOS tile or at `http://ZIMAOS_IP:6070`.
 
-### Primo avvio
+### First launch and updates
 
-1. In **Come ti chiami?**, inserisci il nome e tocca **Continua**, oppure scegli **Salta**. Il nome serve ad attribuire le richieste di download.
-2. In **Impostazioni**, seleziona **Proxi-Mornye** come **Sorgente di ricerca** e verifica **Destinazione predefinita**. Conferma con **Salva impostazioni**. **Amazon (Lucida)** resta un'alternativa per i contenuti disponibili su Lucida.
-3. Dallo **Store**, cerca un artista, un album o un brano e apri l'anteprima per scegliere le tracce.
+1. At **Come ti chiami?**, enter a name and choose **Continua**, or choose **Salta**. The name identifies who requested a download.
+2. Open **Impostazioni**, choose **Proxi-Mornye** under **Sorgente di ricerca**, and check **Destinazione predefinita**. Choose **Salva impostazioni**.
+3. From the **Store**, search for a release, open it, and select the tracks you want.
 
-### Aggiornamento
-
-Dalla directory del Compose usato per installare l'app, scarica la nuova immagine e ricrea il container mantenendo i volumi.
+To update, run the following from the directory with your installation's Compose file. Keep the existing data and music mounts.
 
 ```bash
 docker compose pull
 docker compose up -d --force-recreate
 ```
 
-Se usi il file ZimaOS direttamente da terminale, aggiungi `-f compose.zimaos.yaml` dopo `docker compose` in entrambi i comandi. Un semplice riavvio riusa l'immagine già installata.
+If you use the ZimaOS file directly, add `-f compose.zimaos.yaml` after `docker compose` in both commands. A container restart alone reuses the installed image.
 
-### Dove finiscono i file
+---
 
-I file vengono salvati nella destinazione selezionata sotto `Artists/<Artista>/<Album>/`. Per esempio `/music/Artists/Artista/Album/01 - Brano.flac`. La **Cartella nella libreria**, se impostata, precede `Artists/`. Per indicizzare i download con Navidrome, fai leggere a Navidrome la stessa cartella musicale sul server.
+## 🔎 Search sources
 
-La [guida passo passo](docs/functions.md) spiega anche l'installazione PWA, le notifiche, le sorgenti e la risoluzione dei problemi più comuni.
+| Source | When to use it |
+| --- | --- |
+| **Proxi-Mornye** | Recommended for everyday use. It has a broader catalog, supports FLAC, and can request Dolby Atmos when available. |
+| **Amazon (Lucida)** | A working FLAC alternative for releases available on lucida.to. Its catalog is much smaller than Proxi-Mornye's. |
 
-## Crediti
+---
 
-- Proxi-Mornye usa [Mornye](https://pypi.org/project/mornye/) e le sue estensioni. Amazon (Lucida) usa [lucidadl](https://github.com/Jude-A/lucidadl) per lucida.to.
-- Il suono di apertura è un adattamento di *Soft Startup Sound* di 47313572, con licenza Pixabay Content License. [Fonte e licenza](CREDITS.md).
+## 📖 User guide
 
-## Disclaimer legale
+Follow the [step-by-step guide](docs/functions.md) for installing the PWA on iPhone or Android, browsing the Store, selecting formats, managing the queue, enabling notifications, and troubleshooting.
 
-Progetto personale a scopo illustrativo. Gli autori del progetto non si assumono responsabilità per l'uso che ne viene fatto. Usa l'app nel rispetto della legge, dei diritti d'autore e delle condizioni dei servizi utilizzati.
+---
 
-Gli artisti, le canzoni, i nomi, i loghi e le copertine mostrati negli screenshot e negli esempi non sono correlati al progetto e appartengono ai rispettivi proprietari. Sono presentati esclusivamente a scopo illustrativo e non implicano affiliazione, sponsorizzazione o approvazione.
+## 🙌 Credits
+
+Proxi-Mornye uses [Mornye](https://pypi.org/project/mornye/) and its extensions. Amazon (Lucida) uses [lucidadl](https://github.com/Jude-A/lucidadl) to access lucida.to.
+
+---
+
+## ⚖️ Legal disclaimer
+
+Proxy-Library is a personal project provided for illustrative purposes. The project authors assume no responsibility for how it is used. Use the app in accordance with applicable laws, copyright, and the terms of the services you access.
+
+The artists, songs, names, logos, and cover artwork shown in screenshots or examples are unrelated to the project and belong to their respective owners. They are shown solely for illustration and do not imply affiliation, sponsorship, or endorsement.

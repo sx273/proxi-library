@@ -1828,7 +1828,7 @@ p {
 
 @media (prefers-reduced-motion: no-preference) {
   .confirm-dialog.is-leaving::backdrop {
-    animation: sheet-backdrop-exit 270ms cubic-bezier(.22,.74,.24,1) forwards;
+    animation: sheet-backdrop-exit 420ms cubic-bezier(.22,.74,.24,1) forwards;
   }
   @keyframes sheet-backdrop-exit {
     to { opacity: 0; }
@@ -3050,7 +3050,7 @@ body:not([data-screen=home]) .ambient-bg { visibility: hidden; }
 
 /* The wave and portrait lights are composited independently. */
 .ambient-bg::before,.ambient-bg::after {
-  animation: tide 6.4s ease-in-out infinite paused;
+  animation: tide 12.8s linear infinite paused;
   transform-origin: 40% 40%;
 }
 .ambient-bg::after {
@@ -3060,20 +3060,78 @@ body:not([data-screen=home]) .ambient-bg { visibility: hidden; }
   height: 180px;
   background: radial-gradient(ellipse 52% 100% at 29% -55%,transparent 87%,#f738643b 99%,transparent 132%);
   animation-name: tide-reflection;
-  animation-delay: -1.6s;
+  animation-delay: -3.2s;
 }
 .ambient-live .ambient-bg::before,.ambient-live .ambient-bg::after { animation-play-state: running; }
+/* Periodic cubic interpolation sampled between the original quarter-cycle poses.
+   Shared tangents carry velocity through each pose without overshooting its range. */
 @keyframes tide {
   0%, 100% { transform: translate(-2%, 4px) rotate(-15deg) scale(1.02,1); opacity: .8; }
-  25% { transform: translate(4%, -10px) rotate(-19deg) scale(1.10,1.12); opacity: 1; }
+  3.125% { transform: translate(-1.7969%, 2.5945px) rotate(-15.5972deg) scale(1.0227,1.0128); opacity: .8195; }
+  6.25% { transform: translate(-1.25%, .6312px) rotate(-16.25deg) scale(1.03,1.03); opacity: .8473; }
+  9.375% { transform: translate(-0.4531%, -1.6602px) rotate(-16.9167deg) scale(1.0406,1.0497); opacity: .88; }
+  12.5% { transform: translate(.5%, -4.05px) rotate(-17.5556deg) scale(1.0533,1.07); opacity: .9143; }
+  15.625% { transform: translate(1.5156%, -6.3086px) rotate(-18.125deg) scale(1.0669,1.0891); opacity: .9468; }
+  18.75% { transform: translate(2.5%, -8.2063px) rotate(-18.5833deg) scale(1.08,1.105); opacity: .9741; }
+  21.875% { transform: translate(3.3594%, -9.5133px) rotate(-18.8889deg) scale(1.0915,1.1159); opacity: .993; }
+  25% { transform: translate(4%, -10px) rotate(-19deg) scale(1.1,1.12); opacity: 1; }
+  28.125% { transform: translate(4.5117%, -9.7875px) rotate(-18.8459deg) scale(1.1068,1.1169); opacity: .9971; }
+  31.25% { transform: translate(5.0312%, -9.2px) rotate(-18.4271deg) scale(1.1138,1.1085); opacity: .9891; }
+  34.375% { transform: translate(5.5352%, -8.3125px) rotate(-17.8086deg) scale(1.1205,1.0962); opacity: .9769; }
+  37.5% { transform: translate(6%, -7.2px) rotate(-17.0556deg) scale(1.1267,1.0811); opacity: .9617; }
+  40.625% { transform: translate(6.4023%, -5.9375px) rotate(-16.2331deg) scale(1.132,1.0647); opacity: .9444; }
+  43.75% { transform: translate(6.7188%, -4.6px) rotate(-15.4062deg) scale(1.1362,1.0481); opacity: .926; }
+  46.875% { transform: translate(6.9258%, -3.2625px) rotate(-14.6402deg) scale(1.139,1.0328); opacity: .9075; }
   50% { transform: translate(7%, -2px) rotate(-14deg) scale(1.14,1.02); opacity: .89; }
+  53.125% { transform: translate(6.7969%, -0.5656px) rotate(-13.4028deg) scale(1.1362,1.0081); opacity: .8699; }
+  56.25% { transform: translate(6.25%, 1.225px) rotate(-12.75deg) scale(1.1259,.995); opacity: .8447; }
+  59.375% { transform: translate(5.4531%, 3.2031px) rotate(-12.0833deg) scale(1.1113,.9817); opacity: .8166; }
+  62.5% { transform: translate(4.5%, 5.2px) rotate(-11.4444deg) scale(1.0942,.9689); opacity: .7883; }
+  65.625% { transform: translate(3.4844%, 7.0469px) rotate(-10.875deg) scale(1.0765,.9575); opacity: .762; }
+  68.75% { transform: translate(2.5%, 8.575px) rotate(-10.4167deg) scale(1.0603,.9483); opacity: .7403; }
+  71.875% { transform: translate(1.6406%, 9.6156px) rotate(-10.1111deg) scale(1.0475,.9422); opacity: .7255; }
   75% { transform: translate(1%, 10px) rotate(-10deg) scale(1.04,.94); opacity: .72; }
+  78.125% { transform: translate(.4883%, 9.857px) rotate(-10.1541deg) scale(1.036,.9415); opacity: .7219; }
+  81.25% { transform: translate(-0.0312%, 9.4563px) rotate(-10.5729deg) scale(1.0322,.9456); opacity: .7271; }
+  84.375% { transform: translate(-0.5352%, 8.8398px) rotate(-11.1914deg) scale(1.0288,.952); opacity: .7353; }
+  87.5% { transform: translate(-1%, 8.05px) rotate(-11.9444deg) scale(1.0258,.96); opacity: .7457; }
+  90.625% { transform: translate(-1.4023%, 7.1289px) rotate(-12.7669deg) scale(1.0234,.9693); opacity: .7579; }
+  93.75% { transform: translate(-1.7188%, 6.1188px) rotate(-13.5938deg) scale(1.0216,.9794); opacity: .7714; }
+  96.875% { transform: translate(-1.9258%, 5.0617px) rotate(-14.3598deg) scale(1.0204,.9898); opacity: .7856; }
 }
 @keyframes tide-reflection {
-  0%, 100% { transform: translate(-4%, 0) rotate(-14deg) scale(1,.95); opacity: .58; }
+  0%, 100% { transform: translate(-4%, 0px) rotate(-14deg) scale(1,.95); opacity: .58; }
+  3.125% { transform: translate(-3.8078%, 1.1544px) rotate(-13.4453deg) scale(1.0025,.9539); opacity: .5442; }
+  6.25% { transform: translate(-3.2875%, 2.4412px) rotate(-12.8125deg) scale(1.0093,.9646); opacity: .505; }
+  9.375% { transform: translate(-2.5234%, 3.7721px) rotate(-12.1484deg) scale(1.0193,.9802); opacity: .465; }
+  12.5% { transform: translate(-1.6%, 5.0588px) rotate(-11.5deg) scale(1.0314,.9989); opacity: .4267; }
+  15.625% { transform: translate(-0.6016%, 6.2132px) rotate(-10.9141deg) scale(1.0446,1.0191); opacity: .3925; }
+  18.75% { transform: translate(.3875%, 7.1471px) rotate(-10.4375deg) scale(1.0579,1.0388); opacity: .365; }
+  21.875% { transform: translate(1.2828%, 7.7721px) rotate(-10.1172deg) scale(1.07,1.0564); opacity: .3467; }
   25% { transform: translate(2%, 8px) rotate(-10deg) scale(1.08,1.07); opacity: .34; }
+  28.125% { transform: translate(2.6313%, 7.8817px) rotate(-10.0776deg) scale(1.0891,1.0815); opacity: .3502; }
+  31.25% { transform: translate(3.3%, 7.5496px) rotate(-10.293deg) scale(1.099,1.0934); opacity: .3778; }
+  34.375% { transform: translate(3.9688%, 7.0384px) rotate(-10.6196deg) scale(1.109,1.1051); opacity: .4183; }
+  37.5% { transform: translate(4.6%, 6.3824px) rotate(-11.0312deg) scale(1.1186,1.1161); opacity: .4674; }
+  40.625% { transform: translate(5.1562%, 5.616px) rotate(-11.5015deg) scale(1.127,1.1256); opacity: .5206; }
+  43.75% { transform: translate(5.6%, 4.7739px) rotate(-12.0039deg) scale(1.1338,1.1332); opacity: .5733; }
+  46.875% { transform: translate(5.8937%, 3.8904px) rotate(-12.5122deg) scale(1.1384,1.1382); opacity: .6213; }
   50% { transform: translate(6%, 3px) rotate(-13deg) scale(1.14,1.14); opacity: .66; }
+  53.125% { transform: translate(5.8535%, 1.8088px) rotate(-13.5737deg) scale(1.1384,1.135); opacity: .6944; }
+  56.25% { transform: translate(5.4531%, .1324px) rotate(-14.3086deg) scale(1.1338,1.1216); opacity: .731; }
+  59.375% { transform: translate(4.8574%, -1.8309px) rotate(-15.1313deg) scale(1.127,1.1022); opacity: .7678; }
+  62.5% { transform: translate(4.125%, -3.8824px) rotate(-15.9688deg) scale(1.1186,1.0792); opacity: .8026; }
+  65.625% { transform: translate(3.3145%, -5.8235px) rotate(-16.7476deg) scale(1.109,1.0551); opacity: .8333; }
+  68.75% { transform: translate(2.4844%, -7.4559px) rotate(-17.3945deg) scale(1.099,1.0322); opacity: .8578; }
+  71.875% { transform: translate(1.6934%, -8.5809px) rotate(-17.8364deg) scale(1.0891,1.0131); opacity: .8741; }
   75% { transform: translate(1%, -9px) rotate(-18deg) scale(1.08,1); opacity: .88; }
+  78.125% { transform: translate(.3066%, -8.7291px) rotate(-17.8828deg) scale(1.07,.9908); opacity: .8708; }
+  81.25% { transform: translate(-0.4844%, -7.9908px) rotate(-17.5625deg) scale(1.0579,.9818); opacity: .8456; }
+  84.375% { transform: translate(-1.3145%, -6.8968px) rotate(-17.0859deg) scale(1.0446,.9734); opacity: .8085; }
+  87.5% { transform: translate(-2.125%, -5.5588px) rotate(-16.5deg) scale(1.0314,.9658); opacity: .7633; }
+  90.625% { transform: translate(-2.8574%, -4.0885px) rotate(-15.8516deg) scale(1.0193,.9593); opacity: .714; }
+  93.75% { transform: translate(-3.4531%, -2.5974px) rotate(-15.1875deg) scale(1.0093,.9544); opacity: .6644; }
+  96.875% { transform: translate(-3.8535%, -1.1974px) rotate(-14.5547deg) scale(1.0025,.9511); opacity: .6184; }
 }
 .artist-card { overflow: visible; }
 .artist-card .artwork-frame,.artist-card-overlay { overflow: hidden; }

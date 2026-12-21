@@ -517,8 +517,9 @@ def test_store_sheet_and_artist_collections():
                         await page.go_back()
                     if inset:
                         await page.wait_for_function("""() =>
-                          confirmDialog.open && albumExit?.effect.getTiming().duration === 270 &&
-                          getComputedStyle(confirmDialog, "::backdrop").animationName === "sheet-backdrop-exit"
+                          confirmDialog.open && albumExit?.effect.getTiming().duration === 420 &&
+                          albumExit.effect.getKeyframes().at(-1).filter === "blur(8px)" &&
+                          getComputedStyle(confirmDialog, "::backdrop").animationDuration === "0.42s"
                         """)
                     await panel.wait_for(state="hidden")
                     assert await page.evaluate("history.state.proxi.key") == initial_route
@@ -540,7 +541,17 @@ def test_store_sheet_and_artist_collections():
                     await panel.wait_for(state="hidden")
                     assert await page.evaluate("history.state.proxi.key") == initial_route
 
+                home_scroll = await page.evaluate("window.scrollY")
+                wave = await page.locator(".ambient-bg").evaluate("""element => {
+                    const wave = getComputedStyle(element, "::before");
+                    const reflection = getComputedStyle(element, "::after");
+                    return [wave.animationDuration, wave.animationTimingFunction, reflection.animationDelay];
+                }""")
+                assert wave == ["12.8s", "linear", "-3.2s"]
                 await page.evaluate("(artist) => openMusicArtist(artist)", ARTIST)
+                await page.wait_for_function(
+                    'getComputedStyle(document.querySelector(".ambient-bg"), "::before").animationPlayState === "paused"'
+                )
                 follow = page.get_by_role("button", name="Segui +", exact=True)
                 await follow.click()
                 followed = page.get_by_role("button", name="Segui ✓", exact=True)
@@ -562,7 +573,7 @@ def test_store_sheet_and_artist_collections():
                 await shelf.get_by_role("button", name="Vedi tutto").click()
                 await page.get_by_role("heading", name="Album", exact=True).wait_for()
                 await page.get_by_text("Artista Uno · 8 album", exact=True).wait_for()
-                grid = page.locator(".artist-collection-mode .artist-shelf")
+                grid = page.locator("#artist-page.artist-collection-mode .artist-shelf")
                 assert await grid.evaluate("(e) => getComputedStyle(e).gridTemplateColumns.split(' ').length") == (2 if inset else 5)
                 await grid.locator("article").nth(1).locator("img").evaluate("(e) => e.decode()")
                 assert await grid.locator("article").nth(1).locator("img").evaluate("(e) => e === window.originalCover")
@@ -576,19 +587,26 @@ def test_store_sheet_and_artist_collections():
                 await page.get_by_role("button", name="Indietro").click()
                 if inset:
                     await page.wait_for_function("""() =>
-                      artistView.classList.contains("artist-collection-mode") &&
-                      artistExit?.effect.target === artistView && artistExit.effect.getTiming().duration === 270
+                      !artistView.classList.contains("artist-collection-mode") &&
+                      artistExit?.layer.querySelector(".artist-collection-mode") &&
+                      artistExit.animation.effect.getTiming().duration === 420
                     """)
                 await page.locator("#artist-page:not(.artist-collection-mode)").wait_for()
                 await page.go_back()
                 if inset:
                     await page.wait_for_function("""() =>
-                      !artistView.hidden && artistExit?.effect.target === artistView
+                      artistView.hidden && !document.querySelector("#home").hidden &&
+                      artistExit?.layer.isConnected &&
+                      artistExit.animation.effect.getKeyframes().at(-1).filter === "blur(8px)"
                     """)
+                    assert abs(await page.evaluate("window.scrollY") - home_scroll) < 2
                 await page.locator("#artist-page").wait_for(state="hidden")
                 await page.go_forward()
                 await page.locator("#artist-page").wait_for()
+                await page.locator(".artist-exit-layer").wait_for(state="detached")
                 await page.emulate_media(reduced_motion="reduce")
+                assert await page.locator(".ambient-bg").evaluate(
+                    '(element) => getComputedStyle(element, "::before").animationName') == "none"
                 await page.locator('[data-artist-section="singles"]').get_by_role("button", name="Vedi tutto").click()
                 await page.get_by_role("heading", name="Singoli ed EP").wait_for()
                 assert await page.locator(".artist-collection-mode article").first.evaluate(
