@@ -5,8 +5,10 @@ import logging
 import math
 import os
 import re
+import sqlite3
 import threading
 import time
+from contextlib import closing
 from datetime import timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
@@ -21,6 +23,41 @@ logger = logging.getLogger("proxi-library.limits")
 
 def _root():
     return Path(os.getenv("MORNYE_DATA_DIR", "/data/mornye"))
+
+
+def hires_ceilings(keys):
+    """Return unexpired FLAC ceilings, keyed by provider, ISRC and release reference."""
+    path = _root() / "flac-hires-ceilings.sqlite3"
+    try:
+        if not path.is_file():
+            return set()
+        now = time.time()
+        with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.1)) as db:
+            return {
+                key for key in keys if db.execute(
+                    "SELECT 1 FROM ceilings WHERE provider=? AND isrc=? AND release=? AND expires>?",
+                    (*key, now),
+                ).fetchone()
+            }
+    except (OSError, sqlite3.Error):
+        return set()
+
+
+def save_hires_ceilings(keys):
+    if not keys:
+        return
+    try:
+        root = _root()
+        root.mkdir(parents=True, exist_ok=True)
+        now = time.time()
+        with closing(sqlite3.connect(root / "flac-hires-ceilings.sqlite3", timeout=0.1)) as db, db:
+            db.execute("CREATE TABLE IF NOT EXISTS ceilings (provider TEXT, isrc TEXT, release TEXT, "
+                       "expires REAL NOT NULL, PRIMARY KEY (provider, isrc, release)) WITHOUT ROWID")
+            db.execute("DELETE FROM ceilings WHERE expires<=?", (now,))
+            db.executemany("INSERT OR REPLACE INTO ceilings VALUES (?, ?, ?, ?)",
+                           [(*key, now + 14 * 86400) for key in keys])
+    except (OSError, sqlite3.Error):
+        pass
 
 
 def _scope(provider):

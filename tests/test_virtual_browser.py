@@ -85,6 +85,40 @@ def test_automation_failure_and_backoff_are_job_diagnostics(monkeypatch):
     assert "secret" not in job["browser_error"]
 
 
+@pytest.mark.parametrize("reason", ("Turnstile automatico fallito", "Error in cloudflare bypass"))
+@pytest.mark.parametrize("window", ("0x21", None, OSError("window unavailable")))
+def test_failed_flac_solver_offers_manual_verification_only_for_its_visible_window(monkeypatch, tmp_path, reason, window):
+    profile = str(tmp_path / "chromium")
+    job = {"format": "flac", "status": "downloading", "verification_status": "automatic",
+           "verification_request_id": "current", "_verification_profile": profile}
+    monkeypatch.setattr(main, "NOVNC_DIR", tmp_path)
+    monkeypatch.setattr(main, "_mornye_browser_job", job)
+    monkeypatch.setattr(main, "_access_state", {"running": False, "vnc_ready": False})
+    monkeypatch.setenv("DISPLAY", ":99")
+    probe = MagicMock(return_value=window, side_effect=window if isinstance(window, OSError) else None)
+    monkeypatch.setattr(main, "_visible_chromium_window", probe)
+
+    def emit(message):
+        main._cloudflare_log_handler.emit(logging.LogRecord(
+            "mornye.core.signed_session_mobile", logging.WARNING, "", 0, message, (), None,
+        ))
+
+    emit(f"[signed_session:zarz-v2] {reason} (private)")
+    probe.assert_called_once_with(":99", None, profile)
+    assert job["verification_request_id"] == "current"
+    if isinstance(window, str):
+        assert job["verification_status"] == "manual" and job["manual_verification_requested"]
+        assert main._active_verification(job) == "current"
+        emit("[signed_session:zarz-v2] Ticket requested by the extension")
+        assert job["verification_status"] == "complete"
+        assert "manual_verification_requested" not in job and "_flac_turnstile_failed" not in job
+    else:
+        assert job["verification_status"] == "failed"
+        assert job["browser_error"] == main._MORNYE_BROWSER_ERROR
+        assert "manual_verification_requested" not in job
+    assert "private" not in repr(job)
+
+
 def test_service_websocket_rejects_stale_window(monkeypatch):
     monkeypatch.setattr(main, "_access_state", {"running": False, "vnc_ready": True})
     monkeypatch.setattr(main.asyncio, "to_thread", AsyncMock(return_value=None))

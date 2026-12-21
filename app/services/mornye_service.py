@@ -1578,6 +1578,74 @@ def _flac_report_tracks(report, files, root, tracks):
             if len(matches) == 1 and counts[matches[0]["number"]] == 1}
 
 
+_EXPLICIT_FLAC_CEILINGS = {
+    "ext:qobuz-web": "No hi-res on Qobuz (max 16-bit)",
+    "ext:tidal-web": "No hi-res on TIDAL",
+}
+
+
+def _flac_ceiling_requests(tracks, sources):
+    if os.getenv("PROXI_FLAC_HIRES_CACHE", "1") == "0":
+        return {}
+    album = intelligence.reference(sources[0], "album") if len(sources) == 1 else ""
+    if album:
+        # A receipt for an entire album is not track evidence, but an album
+        # can reuse ceilings previously verified on all of its tracks.
+        sources = [track.get("external_url") or track.get("url") or "" for track in tracks]
+    if len(tracks) != len(sources):
+        return {}
+    requests = {}
+    isrcs = set()
+    for track, url in zip(tracks, sources):
+        ref = _atmos_track_reference(url)
+        isrc = intelligence.describe(track)["isrc"]
+        if not ref or ref in requests or isrc in isrcs or not re.fullmatch(r"[A-Z]{2}[A-Z0-9]{3}\d{7}", isrc):
+            return {}
+        release = album or intelligence.reference(track.get("album_url"), "album") or ref
+        requests[ref] = (isrc, release)
+        isrcs.add(isrc)
+    return requests
+
+
+def _flac_ceiling_evidence(report, requests, services):
+    delivered = {
+        _atmos_track_reference(getattr(result, "source", "") or "")
+        for field in ("succeeded", "skipped") for result in getattr(report, field, ()) or ()
+    }
+    if "" in delivered:
+        return set()
+    evidence = set()
+    for failure in getattr(report, "failed", ()) or ():
+        ref = _atmos_track_reference(getattr(failure, "source", "") or "")
+        if ref not in requests or ref in delivered:
+            continue
+        response = getattr(failure, "response", None)
+        status = getattr(response, "status_code", None) or getattr(failure, "status_code", None)
+        if str(status) in {"429", "502", "503", "504"} or getattr(failure, "retry_after", None) is not None:
+            continue
+        isrc, release = requests[ref]
+        native = getattr(failure, "track", None)
+        # A source URL and its ISRC identify what was requested. The extension
+        # can match on title/artist, so the ceiling also needs the matched ISRC.
+        if native is None or intelligence.describe(_ownership_track_metadata(native))["isrc"] != isrc:
+            continue
+        reason = str(getattr(failure, "reason", "")).strip()
+        provider = str(getattr(failure, "provider", "") or "").removeprefix("ext:")
+        if provider in {"", "none"}:
+            aggregate = re.fullmatch(r"All providers failed after \d+ attempt\(s\) — (.+)", reason)
+            errors = [part.partition(": ") for part in aggregate[1].split("; ")] if aggregate else ()
+            rows = ((name, detail) for name, separator, detail in errors if separator)
+        else:
+            plain = re.sub(r"^(?:Not found|Download failed) on [^:\n]+: ", "", reason)
+            rows = ((provider, plain),)
+        for name, detail in rows:
+            service = "ext:" + name.removeprefix("ext:")
+            detail = detail.removeprefix("Track not available: ").removeprefix("Quality below requested: ")
+            if service in services and detail == _EXPLICIT_FLAC_CEILINGS.get(service):
+                evidence.add((service, isrc, release))
+    return evidence
+
+
 class FlacIdentityConflict(ValueError):
     """The delivered audio contradicts the requested recording."""
 
@@ -4188,6 +4256,16 @@ async def download_mornye(
                     services = ["ext:apple-music"]
                 if not sources:
                     break
+                ceiling_requests = {}
+                if tier == quality and apple_retry is None and _EXPLICIT_FLAC_CEILINGS.keys() & set(services):
+                    ceiling_requests = _flac_ceiling_requests(wanted, sources)
+                if ceiling_requests:
+                    keys = {service: {(service, *identity) for identity in ceiling_requests.values()}
+                            for service in services if service in _EXPLICIT_FLAC_CEILINGS}
+                    cached = await asyncio.to_thread(provider_limits.hires_ceilings, set().union(*keys.values()))
+                    services = [service for service in services if service not in keys or not keys[service] <= cached]
+                    if not services:
+                        continue
                 if tier == "LOSSLESS" and apple_retry is None:
                     reason = ("Verifica Hi-Res incompleta per errori o sospensioni."
                               if hires_check_incomplete else "Nessun file Hi-Res valido ottenuto per queste tracce.")
@@ -4223,6 +4301,10 @@ async def download_mornye(
                         it_pending.update(tr["number"] for tr in wanted)
                     continue
                 diagnostics.append(_format_mornye_failures(report, ""))
+                if ceiling_requests:
+                    evidence = _flac_ceiling_evidence(report, ceiling_requests, services)
+                    if evidence:
+                        await asyncio.to_thread(provider_limits.save_hires_ceilings, evidence)
                 if tier == quality:
                     hires_check_incomplete |= any(
                         not re.fullmatch(r"quality_unavailable|track not available|no enabled provider offers.*",

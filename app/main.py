@@ -218,7 +218,8 @@ def _reset_retry(job):
     for field in ("pause", "pause_reason", "pause_providers", "pause_observed", "verification_status",
                   "verification_backoff", "browser_error", "browser_viewer_reason", "resume_at",
                   "suspended_providers", "atmos_outcome", "_circuit_waits", "active_provider", "suspension_reason",
-                  "manual_verification_requested", "verification_request_id", "_verification_profile"):
+                  "manual_verification_requested", "verification_request_id", "_verification_profile",
+                  "_flac_turnstile_failed"):
         job.pop(field, None)
     job.update(status="queued", error=None, circuit_wait_active=False, publishing=False)
     for track in job["tracks"].values():
@@ -242,8 +243,21 @@ def _pause_for_suspension(job, snapshot, providers, reason):
     job.update(status="paused", error=None, pause_providers=providers, suspension_reason=reason,
                suspended_providers=providers, resume_provider=provider)
     job["pause"] = _read_job_pause(job, providers, snapshot)
+    manual_retry = False
+    if (job.get("format") == "flac" and job.get("_flac_turnstile_failed") and provider
+            and os.getenv("PROXI_FLAC_MANUAL_RETRY_AFTER_TURNSTILE", "1") != "0"
+            and snapshot.get("reasons", {}).get(provider) == "verification"):
+        scope = mornye_service._signed_session_scope(provider)
+        manual_retry = bool(scope and scope[0].lower() == job["_flac_turnstile_failed"])
     job["resume_at"] = (deadlines[provider] if provider and
-                        job.get("automatic_resume_count", 0) < _MAX_AUTOMATIC_RESUMES else None)
+                        job.get("automatic_resume_count", 0) < _MAX_AUTOMATIC_RESUMES
+                        and not manual_retry else None)
+    if manual_retry:
+        job.setdefault("verification_status", "failed")
+        notice = "Verifica automatica non riuscita. Riprova il download manualmente dopo la sospensione."
+        logs = job.setdefault("logs", [])
+        if notice not in logs:
+            logs.append(notice)
     job.pop("atmos_outcome", None)
     for track in job["tracks"].values():
         if track["phase"] not in {"complete", "owned", "validated"}:
@@ -1796,6 +1810,26 @@ async def _wait_for_port(host: str, port: int, timeout: float = 4.0) -> bool:
     return False
 
 
+def _offer_manual_verification(job) -> bool:
+    if (job.get("format") != "flac" or os.getenv("PROXI_FLAC_MANUAL_VERIFICATION_FALLBACK", "1") == "0"
+            or not NOVNC_DIR.is_dir()):
+        return False
+    request_id = _active_verification(job)
+    profile = job.get("_verification_profile")
+    if not request_id or not profile:
+        return False
+    display = os.environ.get("DISPLAY", ":99").strip() or ":99"
+    try:
+        window = _visible_chromium_window(display, None, profile)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False
+    if not window or _active_verification(job) != request_id:
+        return False
+    job["manual_verification_requested"] = True
+    job["verification_status"] = "manual"
+    return True
+
+
 class _CloudflareLogHandler(logging.Handler):
     """Report automation failures and verification backoff on the active job."""
 
@@ -1807,6 +1841,11 @@ class _CloudflareLogHandler(logging.Handler):
         job = _mornye_browser_job
         if job is not None and job.get("status") != "cancelling" and not job.get("_verification_closed"):
             if "error in cloudflare bypass" in msg or "turnstile automatico fallito" in msg:
+                if job.get("format") == "flac" and record.name == "mornye.core.signed_session_mobile":
+                    if failed := re.match(r"\[signed_session:([a-z0-9._-]+)\] turnstile automatico fallito\b", msg):
+                        job["_flac_turnstile_failed"] = failed[1]
+                if _offer_manual_verification(job):
+                    return
                 job["browser_error"] = _MORNYE_BROWSER_ERROR
                 if job.get("verification_status") != "backoff":
                     job["verification_status"] = "failed"
@@ -1840,6 +1879,8 @@ class _CloudflareLogHandler(logging.Handler):
                 and job.get("verification_status") in ("manual", "automatic", "failed")
             ):
                 job["verification_status"] = "complete"
+                if msg.startswith(f"[signed_session:{job.get('_flac_turnstile_failed')}]"):
+                    job.pop("_flac_turnstile_failed", None)
                 job.pop("manual_verification_requested", None)
                 job.pop("browser_error", None)
                 job.pop("browser_viewer_reason", None)
