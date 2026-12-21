@@ -22,9 +22,15 @@ MISSING_TTL = 3 * 86400
 TEMPORARY_TTL = 120
 MAX_DOCUMENT = 6 * 1024 * 1024
 MAX_PNG = 2 * 1024 * 1024
+MAX_WIDTH = 1200
+MAX_HEIGHT = 480
 
 
 class LogoUnavailable(Exception):
+    pass
+
+
+class LogoCooldown(LogoUnavailable):
     pass
 
 
@@ -82,7 +88,7 @@ def logo_url(document, artist_id, name):
         width, height = info.get("width", logo.get("width")), info.get("height", logo.get("height"))
         if not isinstance(url, str) or type(width) is not int or type(height) is not int or min(width, height) <= 0:
             continue
-        scale = min(1, 960 / width, 480 / height)
+        scale = min(1, MAX_WIDTH / width, MAX_HEIGHT / height)
         url = (url.replace("{w}", str(max(1, round(width * scale))))
                .replace("{h}", str(max(1, round(height * scale))))
                .replace("{c}", "bb").replace("{f}", "png"))
@@ -103,7 +109,7 @@ def transparent_png(png):
             or not png.endswith(b"\x00\x00\x00\x00IEND\xaeB\x60\x82")):
         return False
     width, height = struct.unpack_from(">II", png, 16)
-    if not (0 < width <= 960 and 0 < height <= 480):
+    if not (0 < width <= MAX_WIDTH and 0 < height <= MAX_HEIGHT):
         return False
     try:
         decoded = subprocess.run(
@@ -154,7 +160,8 @@ class ArtistLogos:
     def __init__(self, path):
         self.path = path
         self.inflight = {}
-        self.slot = asyncio.Lock()
+        self.slots = asyncio.Semaphore(3)
+        self.cooldown_until = 0
 
     def _cache(self, key, *, save=None, image=False):
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -164,7 +171,10 @@ class ArtistLogos:
             if save:
                 png, ttl = save
                 db.execute("DELETE FROM artist_logos WHERE expires <= ?", (time.time(),))
-                db.execute("INSERT OR REPLACE INTO artist_logos VALUES (?, ?, ?)", (key, time.time() + ttl, png))
+                db.execute("""INSERT INTO artist_logos VALUES (?, ?, ?)
+                    ON CONFLICT(id) DO UPDATE SET expires = excluded.expires, png = excluded.png
+                    WHERE artist_logos.id != 'cooldown' OR excluded.expires > artist_logos.expires
+                    """, (key, time.time() + ttl, png))
                 return None
             value = "png" if image else "png IS NOT NULL"
             return db.execute(f"SELECT {value} FROM artist_logos WHERE id = ? AND expires > ?",
@@ -193,7 +203,7 @@ class ArtistLogos:
 
     async def _resolve(self, native, load_evidence):
         try:
-            async with self.slot:
+            async with self.slots:
                 if await asyncio.to_thread(self._cache, "cooldown") is not None:
                     return False
                 try:
@@ -201,6 +211,8 @@ class ArtistLogos:
                     async with httpx.AsyncClient(timeout=httpx.Timeout(3), follow_redirects=False,
                                                  trust_env=False) as client:
                         png = await self._find(client, profile["name"], releases)
+                except LogoCooldown:
+                    return False
                 except (httpx.HTTPError, LogoUnavailable, ValueError, RecursionError):
                     await asyncio.to_thread(self._cache, native, save=(None, TEMPORARY_TTL))
                     return False
@@ -210,11 +222,18 @@ class ArtistLogos:
             self.inflight.pop(native, None)
 
     async def _read(self, client, url, *, params=None, limit=MAX_DOCUMENT):
+        if self.cooldown_until > time.time() or await asyncio.to_thread(self._cache, "cooldown") is not None:
+            raise LogoCooldown
+        # Another request may have received a 429 while this one checked SQLite.
+        if self.cooldown_until > time.time():
+            raise LogoCooldown
         async with asyncio.timeout(5), client.stream("GET", url, params=params) as response:
             if response.status_code == 429:
                 delay = retry_seconds(response.headers.get("Retry-After"), time.time())
-                await asyncio.to_thread(self._cache, "cooldown", save=(None, 60 if delay is None else delay))
-                raise LogoUnavailable
+                delay = 60 if delay is None else delay
+                self.cooldown_until = max(self.cooldown_until, time.time() + delay)
+                await asyncio.to_thread(self._cache, "cooldown", save=(None, delay))
+                raise LogoCooldown
             response.raise_for_status()
             body = bytearray()
             async for chunk in response.aiter_bytes(chunk_size=65536):

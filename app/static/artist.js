@@ -567,6 +567,7 @@ async function prepareArtistPage(state, controller, routeScroll) {
     }
     const root = `/api/artists/deezer/${encodeURIComponent(profile.id)}`;
     state.root = root;
+    if (!state.collection) void loadArtistLogo(profile.id, signal);
     // The profile and initial shelves load independently. The server coalesces
     // profile requests from the releases endpoint.
     if (!state.loaded.profile) {
@@ -581,7 +582,6 @@ async function prepareArtistPage(state, controller, routeScroll) {
       ? state.collection : "releases";
     const pending = [loadArtistPart(first, 0)];
     if (!state.collection) {
-      void pending[0].then(() => valid() && loadArtistLogo(profile.id, signal));
       pending.push(loadArtistPart("top", 0));
       const lazy = ["collaborations", "related"].filter(part => !state.loaded[part]);
       if (lazy.length) {

@@ -30,7 +30,7 @@ def test_embedded_logo_and_transparency():
     correct = {"id": "159260351", "type": "artists", "artistLogo": artwork()}
     other = {"id": "2", "type": "artists", "artistLogo": artwork("is2-ssl.mzstatic.com")}
     assert artist_logo.logo_url(page(other, correct), correct["id"], "Taylor Swift") == (
-        "https://is1-ssl.mzstatic.com/image/960x251bb.png")
+        "https://is1-ssl.mzstatic.com/image/1200x314bb.png")
     assert artist_logo.logo_url(page(other), correct["id"], "Taylor Swift") is None
     assert artist_logo.logo_url(page({**correct, "artistLogo": artwork("is1.mzstatic.com.example.org")}),
                                 correct["id"], "Taylor Swift") is None
@@ -89,5 +89,56 @@ def test_fetch_cache_and_isolation(monkeypatch, tmp_path, scenario):
             assert not await restarted.get("42", evidence)
             assert restarted._cache("cooldown") is not None
         assert len(calls) == after_first_open
+
+    asyncio.run(run())
+
+
+def test_logo_parallelism_and_cooldown_during_resolution(monkeypatch, tmp_path):
+    async def run():
+        service = artist_logo.ArtistLogos(tmp_path / "artist-logos.sqlite3")
+        simultaneous = asyncio.Event()
+        limited = asyncio.Event()
+        entered = 0
+        requests = []
+
+        def response(request):
+            requests.append(request.url)
+            return httpx.Response(429, headers={"Retry-After": "7200"})
+
+        async def find(_client, name, _releases):
+            nonlocal entered
+            entered += 1
+            leader = entered == 1
+            if entered == 3:
+                simultaneous.set()
+            await simultaneous.wait()
+            async with httpx.AsyncClient(transport=httpx.MockTransport(response)) as client:
+                if leader:
+                    try:
+                        await service._read(client, "https://itunes.apple.com/search")
+                    finally:
+                        limited.set()
+                else:
+                    await limited.wait()
+                    await service._read(client, "https://music.apple.com/it/artist/fixture/1")
+
+        monkeypatch.setattr(service, "_find", find)
+
+        def evidence(native):
+            async def load():
+                return {"name": native}, []
+            return load
+
+        ids = ("41", "42", "43", "44")
+        results = await asyncio.wait_for(asyncio.gather(
+            *(service.get(native, evidence(native)) for native in ids)
+        ), timeout=5)
+        assert results == [False] * 4
+        assert entered == 3 and len(requests) == 1
+        await asyncio.to_thread(service._cache, "cooldown", save=(None, 0))
+        recreated = artist_logo.ArtistLogos(service.path)
+        assert recreated._cache("cooldown") is not None
+        assert not await recreated.get("45", evidence("45"))
+        assert service._cache("41") is None
 
     asyncio.run(run())

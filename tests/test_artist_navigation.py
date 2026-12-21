@@ -254,6 +254,7 @@ def test_store_refresh_and_artist_hero_mobile_and_desktop():
                 }));""")
                 picture = asyncio.Event()
                 reveal_logo = asyncio.Event()
+                releases_ready = asyncio.Event()
                 calls = []
 
                 async def routes(route):
@@ -295,6 +296,7 @@ def test_store_refresh_and_artist_hero_mobile_and_desktop():
                     elif path == "/api/artists/deezer/42":
                         payload = OTHER
                     elif path == "/api/artists/deezer/41/releases":
+                        await releases_ready.wait()
                         payload = {"items": [ALBUM]}
                     elif path == "/api/artists/deezer/41/logo":
                         await reveal_logo.wait()
@@ -351,12 +353,20 @@ def test_store_refresh_and_artist_hero_mobile_and_desktop():
                 assert "58%" in await hero.locator(".artist-hero-art").evaluate("(e) => getComputedStyle(e).maskImage")
                 reveal_logo.set()
                 await hero.locator(".artist-logo").wait_for()
+                releases_ready.set()
                 assert await hero.bounding_box() == before
                 assert await hero.locator("h1").bounding_box() == heading
                 assert await follow.bounding_box() == follow_before
                 assert await hero.get_by_role("heading", name="Artista Uno").count() == 1
                 assert await hero.locator(".artist-name-text").evaluate("(e) => getComputedStyle(e).opacity") == "0"
                 assert await hero.locator(".artist-logo").evaluate("(e) => getComputedStyle(e).animationName") == "none"
+                await page.emulate_media(reduced_motion="no-preference")
+                animation = await hero.locator(".artist-logo").evaluate("""e => {
+                    const effect = e.getAnimations()[0].effect;
+                    return [effect.getTiming().duration, effect.getKeyframes()[0].filter];
+                }""")
+                assert animation[0] == 380 and "blur(7px)" in animation[1]
+                await page.emulate_media(reduced_motion="reduce")
                 screenshots = os.environ.get("PROXI_UI_SCREENSHOTS")
                 if screenshots:
                     await page.screenshot(path=str(Path(screenshots) / f"artist-{width}.png"))

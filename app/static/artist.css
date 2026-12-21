@@ -168,9 +168,12 @@ body[data-screen="artist-page"] > .topbar { display: none; }
 .artist-name-text { align-self: end; transition-property: none; }
 .artist-name.has-logo .artist-name-text { opacity: 0; }
 @media (prefers-reduced-motion: no-preference) {
-  .artist-logo { animation: artist-logo-in .22s ease-out both; }
+  .artist-logo { animation: artist-logo-in .38s cubic-bezier(.22,.7,.25,1) both; }
 }
-@keyframes artist-logo-in { from { opacity: .82; } }
+@keyframes artist-logo-in {
+  from { opacity: .55; filter: blur(7px) drop-shadow(0 2px 8px #0008); }
+  to { opacity: 1; filter: blur(0) drop-shadow(0 2px 8px #0008); }
+}
 .artist-heading p { margin: 6px 0 0; color: var(--artist-muted); }
 .artist-sections, .artist-message, .artist-collection-title { width: min(100%, 1024px); margin-inline: auto; }
 .artist-message, .artist-collection-title { padding-inline: var(--artist-side); }
