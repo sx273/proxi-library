@@ -54,62 +54,30 @@ def test_observes_only_actual_wait_for_current_attempt(monkeypatch):
         engine.setLevel(previous)
 
 
-def test_flac_fallback_waits_for_upstream_report_and_keeps_provider_order(monkeypatch, tmp_path):
-    monkeypatch.setenv("MORNYE_DATA_DIR", str(tmp_path / "mornye"))
-    reporter = make_reporter()
-    tracks = [{"number": n, "title": f"Track {n}", "artist": "Fixture",
-               "url": f"https://open.spotify.com/track/{n:022d}"} for n in range(1, 8)]
-    candidate = {"kind": "album", "item": {"url": "https://open.spotify.com/album/0000000000000000000001"},
-                 "preview": {"title": "Fixture", "artist": "Fixture", "tracks": tracks}}
-    calls = []
+def test_open_circuit_releases_native_wait_only_if_alternative_is_available(monkeypatch):
+    from mornye.application import download_engine
+    from mornye.core import provider_circuit
 
-    async def run():
-        announced, release = asyncio.Event(), asyncio.Event()
-
-        class Client:
-            async def __aenter__(self):
-                return self
-
-            async def __aexit__(self, *_):
-                pass
-
-            def application_config(self):
-                return SimpleNamespace(download=SimpleNamespace(max_concurrent=2))
-
-            async def download_request(self, _):
-                if len(calls) == 1:
-                    logging.getLogger(ms._CIRCUIT_WAIT_LOGGER).info(WAIT, 4, QOBUZ, 300)
-                    announced.set()
-                    await release.wait()
-                    return SimpleNamespace(succeeded=[], failed=[
-                        SimpleNamespace(provider=QOBUZ, reason="HTTP 503 Provider temporarily unavailable")
-                    ])
-                path = calls[-1][1] / "lossless.flac"
-                path.write_bytes(b"fixture")
-                return SimpleNamespace(succeeded=[SimpleNamespace(file_path=path)], failed=[])
-
-        async def open_client(**options):
-            calls.append((options["quality"], ms.Path(options["output_dir"]), options["services"]))
-            return Client()
-
-        monkeypatch.setattr(ms, "_open_mornye", open_client)
-        monkeypatch.setattr(ms, "_ensure_valid_registry_settings", lambda: None)
-        monkeypatch.setattr(ms, "mornye_circuit_remaining", lambda _: 300)
-        monkeypatch.setattr(ms, "suspended_sources", lambda *_: {"sources": []})
-        monkeypatch.setattr(ms, "_await_flac_finalization", AsyncMock(side_effect=lambda paths, *_: {1: paths[0]}))
-        task = asyncio.create_task(ms.download_mornye(candidate, list(range(1, 8)), tmp_path, "flac", reporter))
-        await asyncio.wait_for(announced.wait(), timeout=2)
-        assert len(calls) == 1
-        assert not task.done()
-        assert main._job_status_payload(reporter.job)["circuit_wait"]["waits"][0]["providers"] == (QOBUZ,)
-        release.set()
-        assert len(await asyncio.wait_for(task, timeout=2)) == 1
-        assert "circuit_wait" not in main._job_status_payload(reporter.job)
-
-    asyncio.run(run())
-    assert [tier for tier, *_ in calls] == ["HI_RES_LOSSLESS", "LOSSLESS"]
-    assert calls[0][2] == [QOBUZ, "apple", "ext:tidal-web"]
-    assert calls[1][2] == ["apple", "ext:deezer", "ext:tidal-web"]
+    apple = "ext:apple-music"
+    suspended = set()
+    monkeypatch.setattr(ms, "suspended_sources", lambda *_: {
+        "sources": [{"provider": provider} for provider in suspended],
+    })
+    monkeypatch.setattr(provider_circuit, "_breakers", {})
+    finish = ms._FlacCircuitFinish(QOBUZ, (apple,))
+    native = SimpleNamespace(name=QOBUZ)
+    assert not finish.is_set()
+    for _ in range(3):
+        provider_circuit.record_failure(QOBUZ, "HTTP 503 during catalogue resolution")
+    assert finish.is_set()
+    opts = SimpleNamespace(stop_event=None, finish_event=finish)
+    providers, reason = asyncio.run(asyncio.wait_for(
+        download_engine._wait_for_a_working_provider_async([native], opts, 1), timeout=1,
+    ))
+    assert providers == [] and reason == "Stopped while waiting for a failing service"
+    suspended.add(apple)
+    assert not finish.is_set()
+    assert ms.mornye_circuit_remaining(QOBUZ) > 0
 
 
 @pytest.mark.parametrize("pause_kind", ("turnstile", "rate_limited", "other_gateway", "feature_disabled"))
@@ -248,9 +216,7 @@ def test_flac_ceiling_filters_each_provider_only_until_expiry_and_fails_open(mon
         destination = tmp_path / name
         destination.mkdir()
         assert len(asyncio.run(ms.download_mornye(candidate, [1], destination, "flac", make_reporter()))) == 1
-        assert calls == ([("HI_RES_LOSSLESS", expected)] if expected else []) + [
-            ("LOSSLESS", ms.flac_provider_order())
-        ]
+        assert calls == [("HI_RES_LOSSLESS", [provider]) for provider in expected] + [("LOSSLESS", [QOBUZ])]
 
     run("cold", full_order)
     run("warm", [p for p in full_order if p not in {QOBUZ, TIDAL}])

@@ -48,6 +48,7 @@ def _install_fake_mornye(monkeypatch: pytest.MonkeyPatch, calls: list[dict], beh
     class FakeAsyncMornye:
         def __init__(self, **kwargs) -> None:
             self.kwargs = kwargs
+            self._opts = SimpleNamespace(finish_event=None)
             self.output_dir = Path(kwargs["output_dir"])
 
         async def __aenter__(self):
@@ -293,7 +294,7 @@ def test_flac_download_success(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) 
     )
 
     assert len(saved) == 1
-    assert calls[0]["services"] == ["ext:qobuz-web", "apple", "ext:tidal-web"]
+    assert [call["services"] for call in calls] == [["ext:qobuz-web"]]
     assert calls[0]["quality"] == "HI_RES_LOSSLESS"
     assert calls[0]["allow_fallback"] is False
     assert calls[0]["transcode_to"] is None
@@ -785,6 +786,7 @@ def test_flac_apple_catalog_retry_keeps_hires_and_uses_verified_track(monkeypatc
     candidate["preview"].update(artist="Drillionaire", title="FASHION", album="10")
     candidate["preview"]["tracks"][0].update(number=4, title="FASHION", artist="Drillionaire", isrc="ITUM72301010")
     calls = []
+    monkeypatch.setattr(ms, "flac_provider_order", lambda *_: ["ext:apple-music"])
     _install_fake_mornye(monkeypatch, calls, [
         {"failed": [SimpleNamespace(provider="apple", source=original,
                                     reason="No matching Apple Music recording available")]},
@@ -831,6 +833,7 @@ def test_flac_native_storefront_retry_keeps_hires(monkeypatch, tmp_path):
     origin = "https://music.apple.com/it/song/fashion/1694363425"
     alternate = "https://music.apple.com/us/song/fashion/1694363425"
     calls = []
+    monkeypatch.setattr(ms, "flac_provider_order", lambda *_: ["ext:apple-music"])
     _install_fake_mornye(monkeypatch, calls, [
         {"failed": [SimpleNamespace(provider="apple", source=origin, reason="Track not available in this storefront")]},
         {"create_file": "01 Atmos Track.flac"},
@@ -874,6 +877,7 @@ def test_flac_italian_lookup_waits_for_existing_quality_paths(monkeypatch, tmp_p
     native = "https://music.apple.com/it/album/10/1694363174?i=1694363425"
     calls = []
     miss = {"failed": [SimpleNamespace(provider="apple", source=original, reason="No matching Apple Music recording available")]}
+    monkeypatch.setattr(ms, "flac_provider_order", lambda *_: ["ext:apple-music"])
     _install_fake_mornye(monkeypatch, calls, [
         miss, {"create_file": "01 Atmos Track.flac"} if legacy_success else miss,
         {"create_file": "01 Atmos Track.flac"},

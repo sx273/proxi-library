@@ -26,6 +26,8 @@ def test_flac_album_keeps_valid_multidisc_tracks(monkeypatch, tmp_path, failure)
     )
 
     async def download(**kwargs):
+        if kwargs["services"] != ["ext:qobuz-web"]:
+            return SimpleNamespace(failed=[]), []
         root = kwargs["tmp_path"]
         for n in (1, 2):
             path = root / f"{n}.flac"
@@ -109,8 +111,9 @@ def test_flac_tiers_preserve_priority_and_skip_suspended(monkeypatch, tmp_path, 
     saved = asyncio.run(ms.download_mornye(candidate, [1], tmp_path, "flac", MagicMock(),
                                           flac_providers=["deezer", "apple", "deezer"]))
     expected = [("LOSSLESS", ["ext:deezer"], False, None)] if only_deezer else [
-        ("HI_RES_LOSSLESS", ["ext:apple-music", "ext:tidal-web"], False, None),
-        ("LOSSLESS", ["ext:deezer", "ext:apple-music", "ext:tidal-web"], False, None),
+        ("HI_RES_LOSSLESS", ["ext:apple-music"], False, None),
+        ("HI_RES_LOSSLESS", ["ext:tidal-web"], False, None),
+        ("LOSSLESS", ["ext:deezer"], False, None),
     ]
     assert calls == expected
     assert len(saved) == 1
@@ -199,7 +202,9 @@ def test_album_fallback_publishes_only_one_file_per_track(monkeypatch, tmp_path,
     async def download(**kwargs):
         assert kwargs["allow_fallback"] is False
         quality = kwargs["quality"]
-        calls.append((quality, [track["number"] for track in kwargs["selected_tracks"]]))
+        calls.append((kwargs["services"][0], quality, [track["number"] for track in kwargs["selected_tracks"]]))
+        if kwargs["services"] != ["ext:qobuz-web"]:
+            return SimpleNamespace(failed=[]), []
         files = []
         for track in kwargs["selected_tracks"]:
             rate = 96000 if quality == "HI_RES_LOSSLESS" else 44100
@@ -220,9 +225,12 @@ def test_album_fallback_publishes_only_one_file_per_track(monkeypatch, tmp_path,
     monkeypatch.setattr(ms, "suspended_sources", lambda *_: {"sources": []})
     saved = asyncio.run(ms.download_mornye(candidate, list(range(1, 11)), library, "flac", MagicMock()))
     assert len(saved) == len(list(library.rglob("*.flac"))) == 10
-    expected_calls = [("HI_RES_LOSSLESS", list(range(1, 11)))]
+    qobuz, apple, tidal = "ext:qobuz-web", "ext:apple-music", "ext:tidal-web"
+    expected_calls = [(qobuz, "HI_RES_LOSSLESS", list(range(1, 11)))]
     if certain_count < 10:
-        expected_calls.append(("LOSSLESS", list(range(certain_count + 1, 11))))
+        missing = list(range(certain_count + 1, 11))
+        expected_calls.extend((provider, "HI_RES_LOSSLESS", missing) for provider in (apple, tidal))
+        expected_calls.append((qobuz, "LOSSLESS", missing))
     assert calls == expected_calls
     assert len(list(recovery.rglob("*.flac"))) == 10 - certain_count
 
@@ -234,7 +242,7 @@ def test_album_fallback_publishes_only_one_file_per_track(monkeypatch, tmp_path,
     calls.clear()
     overlapping = asyncio.run(ms.download_mornye(candidate, [1, 11], library, "flac", MagicMock()))
     assert set(overlapping) & set(saved) == {saved[0]}
-    assert calls == [("HI_RES_LOSSLESS", [11]), ("LOSSLESS", [11])]
+    assert calls == [(p, "HI_RES_LOSSLESS", [11]) for p in (qobuz, apple, tidal)] + [(qobuz, "LOSSLESS", [11])]
     assert len(list(library.rglob("*.flac"))) == 11
 
 
@@ -295,7 +303,95 @@ def test_flac_reports_actual_downgrade_after_temporary_hires_failure(monkeypatch
     monkeypatch.setattr(ms, "_run_mornye_download_request", download)
     monkeypatch.setattr(ms, "suspended_sources", lambda *_: {"sources": []})
     saved = asyncio.run(ms.download_mornye(candidate, [1], tmp_path, "flac", reporter))
-    assert tiers == ["HI_RES_LOSSLESS", "LOSSLESS"]
+    assert tiers == ["HI_RES_LOSSLESS"] * 3 + ["LOSSLESS"]
     assert len(saved) == 1
     assert "Verifica Hi-Res incompleta" in str(reporter.log.call_args_list)
     reporter.audio_quality.assert_called_once_with("1", "Lossless · 16 bit / 44.1 kHz · qualità inferiore al tentativo Hi-Res")
+
+
+@pytest.mark.parametrize("case", ("complete", "partial", "missing_url", "suspended", "all_suspended", "cancel", "resume"))
+def test_flac_lossless_provider_sequence_preserves_published_tracks(monkeypatch, tmp_path, case):
+    from app.main import JobReporter
+
+    qobuz, apple, deezer, tidal = ms.FLAC_SERVICES
+    album = "https://open.spotify.com/album/0000000000000000000001"
+    tracks = [dict(number=n, title=f"Track {n}", artist="Fixture",
+                   url=f"https://open.spotify.com/track/{n:022d}") for n in range(1, 19)]
+    if case == "missing_url":
+        tracks[-1]["url"] = album
+    candidate = dict(kind="album", item={"url": album}, preview=dict(title="Album", artist="Fixture", tracks=tracks))
+    numbers = list(range(1, 19))
+    missing = [17, 18]
+    paused = set(ms.FLAC_SERVICES) if case == "all_suspended" else {apple} if case in {"suspended", "resume"} else set()
+    resuming = False
+    job = dict(id="fixture", format="flac", status="downloading", tracks={}, files=[], logs=[])
+    reporter = JobReporter(job)
+    calls = []
+
+    async def download(**kwargs):
+        provider, = kwargs["services"]
+        requested = [track["number"] for track in kwargs["selected_tracks"]]
+        tier, urls = kwargs["quality"], kwargs["urls"]
+        calls.append((tier, provider, requested, urls))
+        if tier == "HI_RES_LOSSLESS":
+            return SimpleNamespace(failed=[]), []
+        if provider == qobuz and not resuming:
+            assert (requested, urls) == (numbers, [album])
+            delivered = numbers if case == "complete" else numbers[:-2]
+        else:
+            assert requested == missing
+            assert urls == ([album] if case == "missing_url" else [tracks[n-1]["url"] for n in missing])
+            assert len(job["files"]) == 16 and all(Path(path).is_file() for path in job["files"])
+            assert [job["tracks"][str(n)]["phase"] for n in numbers[:-2]] == ["complete"] * 16
+            if case == "cancel":
+                raise asyncio.CancelledError
+            if case == "resume" and not resuming:
+                return SimpleNamespace(failed=[]), []
+            delivered = missing
+        files = []
+        for n in delivered:
+            path = kwargs["tmp_path"] / f"{n}.flac"
+            path.write_bytes(b"fixture")
+            files.append(path)
+        return SimpleNamespace(failed=[]), files
+
+    async def validate(files, _root, _tracks, pending, *_args):
+        return {int(path.stem): path for path in files if int(path.stem) in pending}
+
+    monkeypatch.setattr(ms, "_ensure_valid_registry_settings", lambda: None)
+    monkeypatch.setattr(ms, "_run_mornye_download_request", download)
+    monkeypatch.setattr(ms, "_await_flac_finalization", validate)
+    monkeypatch.setattr(ms, "suspended_sources", lambda *_: {
+        "sources": [{"provider": provider, "until": 2_000_000_000} for provider in paused],
+    })
+    run = ms.download_mornye(candidate, numbers, tmp_path, "flac", reporter)
+    if case == "all_suspended":
+        with pytest.raises(ms.VerificationPaused) as err:
+            asyncio.run(run)
+        assert err.value.providers == list(ms.FLAC_SERVICES)
+        assert calls == []
+        return
+    if case == "cancel":
+        with pytest.raises(asyncio.CancelledError):
+            asyncio.run(run)
+        assert len(job["files"]) == len(list(tmp_path.rglob("*.flac"))) == 16
+        return
+    if case == "resume":
+        with pytest.raises(ms.VerificationPaused) as err:
+            asyncio.run(run)
+        assert err.value.providers == [apple]
+        paused.clear()
+        resuming = True
+        calls.clear()
+        saved = asyncio.run(ms.download_mornye(candidate, numbers, tmp_path, "flac", reporter))
+        assert len(saved) == len(set(saved)) == 18
+        assert all(requested == missing for _, _, requested, _ in calls)
+        return
+    saved = asyncio.run(run)
+    assert len(saved) == len(set(saved)) == len(list(tmp_path.rglob("*.flac"))) == 18
+    assert [provider for tier, provider, *_ in calls if tier == "HI_RES_LOSSLESS"] == (
+        [qobuz, tidal] if case == "suspended" else [qobuz, apple, tidal]
+    )
+    assert [provider for tier, provider, *_ in calls if tier == "LOSSLESS"] == (
+        [qobuz] if case == "complete" else [qobuz, deezer if case == "suspended" else apple]
+    )

@@ -3312,6 +3312,10 @@ async def _run_mornye_download_request(**kwargs):
                 raise VerificationPaused("Sorgente temporaneamente sospesa.", available, "suspended")
             if started := getattr(reporter, "atmos_request_started", None):
                 started(available[0])
+        elif kwargs.get("quality") in ("HI_RES_LOSSLESS", "LOSSLESS"):
+            snapshot = suspended_sources("flac", available)
+            if any(row["provider"] == available[0] for row in snapshot["sources"]):
+                raise VerificationPaused("Sorgente temporaneamente sospesa.", available, "suspended")
         scope = getattr(reporter, "mornye_transfer_scope", contextlib.nullcontext)
         with scope():
             return await _execute_mornye_download_request(**{**kwargs, "services": available})
@@ -3345,6 +3349,19 @@ async def _atmos_requests(download, request, provider, check_cancelled):
     return report
 
 
+class _FlacCircuitFinish:
+    def __init__(self, provider: str, alternatives: tuple[str, ...]):
+        self.provider = provider
+        self.alternatives = alternatives
+
+    def is_set(self) -> bool:
+        if not (mornye_circuit_remaining(self.provider) or 0) > 0:
+            return False
+        snapshot = suspended_sources("flac", list(self.alternatives))
+        suspended = {row["provider"] for row in snapshot["sources"]}
+        return any(provider not in suspended for provider in self.alternatives)
+
+
 async def _execute_mornye_download_request(
     *,
     urls: list[str],
@@ -3357,6 +3374,7 @@ async def _execute_mornye_download_request(
     reporter: Any,
     log_label: str,
     tidal_paths: dict[Path, str] | None = None,
+    flac_alternatives: tuple[str, ...] = (),
 ) -> tuple[Any, list[Path]]:
     """Execute a single AsyncMornye.download_request attempt and collect produced audio files."""
     from mornye import DownloadRequest
@@ -3454,6 +3472,11 @@ async def _execute_mornye_download_request(
                     if flac:
                         config.download.max_concurrent = min(download_limits.tracks(service) for service in services)
                     req = DownloadRequest(sources=urls, config=config)
+                    if flac_alternatives:
+                        # Mornye 2.3.6 copies these legacy options into its scoped
+                        # engine. Its finish signal keeps in-flight results and
+                        # releases workers waiting on a newly opened circuit.
+                        client._opts.finish_event = _FlacCircuitFinish(services[0], flac_alternatives)
                     with _observe_flac_circuit(reporter, flac):
                         if flac:
                             report = await client.download_request(req)
@@ -3688,6 +3711,43 @@ async def _publish_atmos_batch(verified, publication, target, identities, report
     return saved
 
 
+async def _publish_flac_batch(verified, publication, target, identities, reporter):
+    batch_identities = {number: identities[number] for number in sorted(verified)}
+    paths = {verified[number]: identity for number, identity in batch_identities.items()}
+    for number in batch_identities:
+        reporter.status(str(number), "Pubblicazione")
+
+    def commit():
+        _publish_audio_files(
+            list(paths), target, getattr(reporter, "begin_publication", None),
+            getattr(reporter, "check_cancelled", None),
+            suffix=".flac", publication=publication, identities=paths,
+        )
+        return publication.existing(batch_identities, ".flac", target)
+
+    def record(published):
+        if note := getattr(reporter, "note_published", None):
+            note(published)
+        for number in published:
+            reporter.finish(str(number), True, "File pubblicato")
+
+    task = asyncio.create_task(asyncio.to_thread(commit))
+    try:
+        published = await asyncio.shield(task)
+    except asyncio.CancelledError:
+        await asyncio.gather(task, return_exceptions=True)
+        if not task.cancelled() and task.exception() is None:
+            record(task.result())
+        raise
+    finally:
+        if end := getattr(reporter, "end_publication", None):
+            end()
+    record(published)
+    if published.keys() != verified.keys():
+        raise RuntimeError("Ricevute di pubblicazione FLAC incomplete")
+    return published
+
+
 async def download_mornye(
     candidate: dict[str, Any],
     selected_numbers: list[int],
@@ -3772,8 +3832,11 @@ async def download_mornye(
         individual_sources = (atmos_individual_sources(source_tracks) if fmt == "atmos"
                               else flac_individual_sources(source_tracks))
         if any(tr["number"] not in individual_sources for tr in selected_tracks):
-            raise RuntimeError("Servono riferimenti individuali univoci per i brani mancanti.")
-        urls = [individual_sources[tr["number"]] for tr in selected_tracks]
+            if fmt != "flac" or kind != "album" or not album_url:
+                raise RuntimeError("Servono riferimenti individuali univoci per i brani mancanti.")
+            urls = [album_url]
+        else:
+            urls = [individual_sources[tr["number"]] for tr in selected_tracks]
     elif download_all_album:
         urls = [album_url]
     else:
@@ -3790,7 +3853,6 @@ async def download_mornye(
             reporter.finish(str(tr["number"]), False, f"URL mancante per {tr['title']}")
         raise RuntimeError("Nessun URL valido disponibile per il download Mornye.")
 
-    saved_files: list[str] = []
     apple_it_cache = {}
     source_by_number = {tr["number"]: tr for tr in selected_tracks}
     with _download_workspace(job_id) as tmp_path:
@@ -4183,7 +4245,7 @@ async def download_mornye(
 
         else:
             ordered = flac_provider_order(flac_providers)
-            validated = {}
+            saved_files = {}
             unassociated = []
             pending = set(selected_set)
             diagnostics = []
@@ -4199,31 +4261,36 @@ async def download_mornye(
             hires_check_incomplete = False
             storefront_retried = set()
             it_pending = set()
-            tiers = [(quality, None, {}, False), ("LOSSLESS", None, {}, False),
-                     (quality, None, {}, True), ("LOSSLESS", None, {}, True)]
-            for tier_index, (tier, apple_retry, overrides, album_it) in enumerate(tiers):
+            tiers = [
+                (tier, provider, None, {}, False)
+                for tier in (quality, "LOSSLESS")
+                for provider in ordered if tier != quality or provider != "ext:deezer"
+            ]
+            if "ext:apple-music" in ordered:
+                tiers.extend((tier, "ext:apple-music", None, {}, True) for tier in (quality, "LOSSLESS"))
+            lossless_announced = False
+            for tier_index, (tier, provider, apple_retry, overrides, album_it) in enumerate(tiers):
+                if not pending:
+                    break
                 if album_it:
                     if not (it_pending & pending):
                         continue
                     apple_retry = it_pending & pending
-                suspended = {row["provider"] for row in suspended_sources("flac", ordered)["sources"]}
-                services = [provider for provider in ordered if provider not in suspended]
-                if not services:
-                    break
-                if tier == "HI_RES_LOSSLESS":
-                    services = [provider for provider in services if provider != "ext:deezer"]
-                    if not services:
-                        continue
-                if tier == quality and suspended:
-                    hires_check_incomplete = True
+                snapshot = suspended_sources("flac", ordered)
+                suspended = {row["provider"] for row in snapshot["sources"]}
+                if provider in suspended:
+                    hires_check_incomplete |= tier == quality
+                    continue
+                services = [provider]
                 wanted = [tr for tr in selected_tracks if tr["number"] in pending]
                 sources = urls
                 if pending != selected_set:
-                    wanted = [tr for tr in wanted if tr["number"] in references]
-                    sources = [references[tr["number"]] for tr in wanted]
+                    # An album source covers every missing recording if even
+                    # one has no unique track URL. Submit it once, and only
+                    # associate/validate results against pending below.
+                    sources = ([references[tr["number"]] for tr in wanted]
+                               if all(tr["number"] in references for tr in wanted) else [album_url])
                 if apple_retry is not None:
-                    if "ext:apple-music" not in services:
-                        continue
                     corrected = []
                     album_override = overrides.get(None)
                     for track in all_tracks:
@@ -4257,50 +4324,61 @@ async def download_mornye(
                     wanted, sources = map(list, zip(*corrected))
                     if album_override:
                         sources = [album_override]
-                    services = ["ext:apple-music"]
-                if not sources:
-                    break
+                if not sources or not all(sources):
+                    continue
+                remaining_providers = [
+                    other for later_tier, other, retry, _, it in tiers[tier_index + 1:]
+                    if later_tier == tier and other != provider and retry is None and not it
+                    and other not in suspended
+                    and (not snapshot.get("installation_known") or other in snapshot["installed"])
+                ]
                 ceiling_requests = {}
-                if tier == quality and apple_retry is None and _EXPLICIT_FLAC_CEILINGS.keys() & set(services):
+                if (tier == quality and apple_retry is None
+                        and _EXPLICIT_FLAC_CEILINGS.keys() & {provider, *remaining_providers}):
                     ceiling_requests = _flac_ceiling_requests(wanted, sources)
                 if ceiling_requests:
                     keys = {service: {(service, *identity) for identity in ceiling_requests.values()}
-                            for service in services if service in _EXPLICIT_FLAC_CEILINGS}
+                            for service in {provider, *remaining_providers} & _EXPLICIT_FLAC_CEILINGS.keys()}
                     cached = await asyncio.to_thread(provider_limits.hires_ceilings, set().union(*keys.values()))
-                    services = [service for service in services if service not in keys or not keys[service] <= cached]
-                    if not services:
+                    if provider in keys and keys[provider] <= cached:
                         continue
-                if tier == "LOSSLESS" and apple_retry is None:
+                    remaining_providers = [other for other in remaining_providers
+                                           if other not in keys or not keys[other] <= cached]
+                if tier == "LOSSLESS" and apple_retry is None and not lossless_announced:
+                    lossless_announced = True
                     reason = ("Verifica Hi-Res incompleta per errori o sospensioni."
                               if hires_check_incomplete else "Nessun file Hi-Res valido ottenuto per queste tracce.")
                     reporter.log(f"Passaggio a Lossless per {len(wanted)} tracce mancanti. {reason}")
-                suffix_retry = f"-apple-{tier_index}"
-                attempt = tmp_path / (tier if apple_retry is None else tier + suffix_retry)
+                attempt = tmp_path / f"{tier}-{tier_index}"
                 attempt.mkdir()
+                # Run Apple corrections after the regular providers of this
+                # tier, as when Mornye handled their fallback in one request.
+                retry_index = next((i for i in range(tier_index + 1, len(tiers))
+                                    if tiers[i][0] != tier or tiers[i][-1]), len(tiers))
+
                 try:
                     report, files = await _run_mornye_download_request(
                         urls=sources, tmp_path=attempt, services=services, quality=tier,
                         allow_fallback=False, transcode_to=None, selected_tracks=wanted,
                         reporter=reporter, log_label=f"Download FLAC {tier}: {preview['title']}",
+                        flac_alternatives=tuple(remaining_providers),
                     )
                 except Exception as exc:
                     check = getattr(reporter, "check_cancelled", None)
                     if check is not None:
                         check()
-                    if len(services) == 1:
-                        provider_limits.observe(services[0], exc, reported=True)
+                    provider_limits.observe(provider, exc, reported=True)
                     diagnostics.append(str(exc))
                     hires_check_incomplete = True
-                    apple_error = services == ["ext:apple-music"] or (
-                        "ext:apple-music" in services and _apple_catalog_miss(exc))
+                    apple_error = provider == "ext:apple-music"
                     alternate = (_apple_storefront_retry(sources[0], [exc], storefront_retried)
                                  if not album_it and apple_error and len(sources) == 1 else "")
                     if alternate:
                         entity = _apple_url_entity(alternate)
                         key = None if entity["type"] == "album" else wanted[0]["number"]
-                        tiers.insert(tier_index + 1, (tier, {tr["number"] for tr in wanted}, {key: alternate}, False))
+                        tiers.insert(retry_index, (tier, provider, {tr["number"] for tr in wanted}, {key: alternate}, False))
                     elif apple_retry is None and apple_error and _apple_catalog_miss(exc):
-                        tiers.insert(tier_index + 1, (tier, {tr["number"] for tr in wanted}, {}, False))
+                        tiers.insert(retry_index, (tier, provider, {tr["number"] for tr in wanted}, {}, False))
                     elif apple_retry is None and apple_error and _apple_trace_error(exc)["category"] == "catalog_check_failed":
                         it_pending.update(tr["number"] for tr in wanted)
                     continue
@@ -4331,8 +4409,6 @@ async def download_mornye(
                     uncertain = []
                     verified = await _await_flac_finalization(*args, direct, uncertain, tier == "LOSSLESS")
                     unassociated.extend(uncertain)
-                    validated.update(verified)
-                    pending.difference_update(verified)
                     note_provider = getattr(reporter, "provider", None)
                     reported_providers = {
                         Path(result.file_path).resolve(): getattr(result, "provider", None)
@@ -4340,13 +4416,18 @@ async def download_mornye(
                         if getattr(result, "file_path", None)
                     } if note_provider else {}
                     for number, path in verified.items():
-                        if note_provider and (provider := reported_providers.get(path.resolve())):
-                            note_provider(str(number), provider)
+                        if note_provider and (native_provider := reported_providers.get(path.resolve())):
+                            note_provider(str(number), native_provider)
+                    if verified:
+                        published = await _publish_flac_batch(
+                            verified, publication, target_dir, identities, reporter,
+                        )
+                        saved_files.update(published)
+                        pending.difference_update(published)
                 if not pending:
                     break
                 if not album_it and "ext:apple-music" in services:
-                    failed = [failure for failure in (getattr(report, "failed", None) or [])
-                              if str(getattr(failure, "provider", "")).removeprefix("ext:") in {"apple", "apple-music"}]
+                    failed = getattr(report, "failed", None) or []
                     by_source = ({_atmos_track_reference(url): tr["number"] for tr, url in zip(wanted, sources)}
                                  if len(wanted) == len(sources) else {})
                     alternatives = {}
@@ -4354,77 +4435,52 @@ async def download_mornye(
                     unresolved = set()
                     for failure in failed:
                         source = getattr(failure, "source", "") or ""
+                        reason = getattr(failure, "reason", "") or ""
+                        if not reason:
+                            continue
                         if not source and len(sources) == 1:
                             source = sources[0]
                         number = by_source.get(_atmos_track_reference(source))
                         entity = _apple_url_entity(source)
                         if (not verified and len(sources) == 1 and entity
                                 and entity["type"] == "album" and _apple_url_entity(sources[0]) == entity):
-                            alternative = _apple_storefront_retry(source, [failure.reason], storefront_retried)
+                            alternative = _apple_storefront_retry(source, [reason], storefront_retried)
                             if alternative:
                                 album_alternative = alternative
                                 continue
                         if number in pending:
-                            alternative = _apple_storefront_retry(source, [failure.reason], storefront_retried)
+                            alternative = _apple_storefront_retry(source, [reason], storefront_retried)
                             if alternative:
                                 alternatives[number] = alternative
                                 continue
-                        if apple_retry is None and _apple_catalog_miss(failure.reason):
+                        if apple_retry is None and _apple_catalog_miss(reason):
                             unresolved.update({number} if number is not None else (tr["number"] for tr in wanted))
-                        elif apple_retry is None and _apple_trace_error(failure.reason)["category"] == "catalog_check_failed":
+                        elif apple_retry is None and _apple_trace_error(reason)["category"] == "catalog_check_failed":
                             it_pending.update({number} if number is not None else (tr["number"] for tr in wanted))
                     if album_alternative:
-                        tiers.insert(tier_index + 1, (tier, {tr["number"] for tr in wanted}, {None: album_alternative}, False))
+                        tiers.insert(retry_index, (tier, provider, {tr["number"] for tr in wanted}, {None: album_alternative}, False))
                     elif remaining := ((unresolved | alternatives.keys()) & pending):
-                        tiers.insert(tier_index + 1, (tier, remaining, alternatives, False))
+                        tiers.insert(retry_index, (tier, provider, remaining, alternatives, False))
             suspended = {row["provider"] for row in suspended_sources("flac", ordered)["sources"]}
             paused = [provider for provider in ordered if provider in suspended]
             if unassociated:
                 recovery_id = await asyncio.to_thread(_recover_unassociated_flacs, unassociated, destination)
                 reporter.log(f"{len(unassociated)} FLAC con identità incerta conservati nell’area di recupero ({recovery_id}).")
-            if not validated and not already:
+            if pending and paused:
+                raise VerificationPaused("; ".join(filter(None, diagnostics)) or "Sorgenti FLAC sospese.",
+                                         paused, "suspended")
+            if not saved_files and not already:
                 if unassociated:
                     reason = f"Nessun FLAC associato. File da verificare nell’area di recupero ({recovery_id})."
-                    for tr in selected_tracks:
-                        reporter.finish(str(tr["number"]), False, reason)
-                    raise ValueError(reason)
-                details = "; ".join(filter(None, diagnostics))
-                if paused and not saw_files:
-                    raise VerificationPaused(details or "Sorgenti FLAC sospese.", paused)
-                reason = "Nessun file FLAC valido associato." if saw_files else details or "Nessun file Lossless disponibile."
+                else:
+                    details = "; ".join(filter(None, diagnostics))
+                    reason = "Nessun file FLAC valido associato." if saw_files else details or "Nessun file Lossless disponibile."
                 for tr in selected_tracks:
                     reporter.finish(str(tr["number"]), False, reason)
                 raise ValueError(reason)
-            note_suspension = getattr(reporter, "note_mornye_suspension", None)
-            if pending and paused and note_suspension is not None:
-                note_suspension(paused)
-        begin_commit = getattr(reporter, "begin_publication", None)
-        if validated:
-            for number in validated:
-                reporter.status(str(number), "Pubblicazione")
-            paths = [validated[tr["number"]] for tr in selected_tracks if tr["number"] in validated]
-            files = {path: identities[number] for number, path in validated.items()}
-            task = asyncio.create_task(asyncio.to_thread(
-                _publish_audio_files, paths, target_dir, begin_commit,
-                getattr(reporter, "check_cancelled", None),
-                suffix=suffix, publication=publication, identities=files,
-            ))
-            try:
-                saved_files = await asyncio.shield(task)
-                if note_published:
-                    published = await asyncio.to_thread(
-                        publication.existing, {n: identities[n] for n in validated}, suffix, target_dir,
-                    )
-                    note_published(published)
-            except asyncio.CancelledError:
-                await asyncio.gather(task, return_exceptions=True)
-                raise
+            for tr in selected_tracks:
+                if tr["number"] in pending:
+                    reporter.finish(str(tr["number"]), False, f"File non pubblicato: {tr['title']}")
 
-        for tr in selected_tracks:
-            key = str(tr["number"])
-            if tr["number"] in validated:
-                reporter.finish(key, True, f"Completata: {tr['title']}")
-            else:
-                reporter.finish(key, False, f"File non pubblicato: {tr['title']}")
-
-    return list(dict.fromkeys([*map(str, already.values()), *saved_files]))
+    return list(dict.fromkeys(str(path) for number in selected_numbers
+                              if (path := saved_files.get(number) or already.get(number))))

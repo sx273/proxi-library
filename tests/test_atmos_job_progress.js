@@ -5,7 +5,7 @@ const test = require("node:test");
 
 test("Atmos fallback displays cumulative transfers and the current attempt's progress", () => {
   const script = fs.readFileSync("app/static/app.js", "utf8");
-  const start = script.indexOf("function currentJobTrack(");
+  const start = script.indexOf("function mornyeFlacCompleted(");
   const end = script.indexOf("function renderActiveTrack(", start);
   const context = vm.createContext({ providerNames: { "ext:amazon": "Amazon Music" } });
   const helpers = script.slice(script.indexOf("const isActiveDownload"), script.indexOf("function renderDownloadTracks"));
@@ -88,4 +88,32 @@ test("a deferred queue event before retry cannot replace the next generation", (
   vm.runInContext('retryGenerations.set("A", 2)', ctx);
   ctx.applyQueue({ revision: 11, jobs: [{ id: "A", generation: 1 }] });
   assert.equal(ctx.queueRevision, 10);
+});
+
+test("Mornye FLAC album progress counts validated tracks across provider and tier changes", () => {
+  const script = fs.readFileSync("app/static/app.js", "utf8");
+  const ctx = vm.createContext({ providerNames: {} });
+  const start = script.indexOf("function mornyeFlacCompleted(");
+  const end = script.indexOf("function renderActiveTrack(", start);
+  const helpers = script.slice(script.indexOf("const isActiveDownload"), script.indexOf("function renderDownloadTracks"));
+  vm.runInContext(helpers + script.slice(start, end), ctx);
+  const job = {
+    format: "flac", service: "proxi-mornye", kind: "album", status: "downloading",
+    tracks: { 1: { phase: "owned" }, 2: { phase: "downloading" }, 3: { phase: "queued" } },
+    summary: { transferred: 0 },
+  };
+  const counts = [ctx.currentJobTrack(job, "").transferred];
+  job.tracks[2].phase = "validated";
+  job.tracks[3] = { phase: "transferred", transferred: true };
+  job.summary.transferred = 2;
+  counts.push(ctx.currentJobTrack(job, "").transferred);
+  job.tracks[2].phase = "publishing";
+  counts.push(ctx.currentJobTrack(job, "").transferred);
+  job.tracks[2].phase = "complete";
+  job.tracks[3] = { phase: "queued" };
+  job.summary.transferred = 1;
+  counts.push(ctx.currentJobTrack(job, "").transferred);
+  job.tracks[3].phase = "complete";
+  counts.push(ctx.currentJobTrack(job, "").transferred);
+  assert.deepEqual(counts, [1, 2, 2, 2, 3]);
 });

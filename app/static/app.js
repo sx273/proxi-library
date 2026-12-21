@@ -2725,6 +2725,12 @@ async function actOnJob(button) {
   }
 }
 
+function mornyeFlacCompleted(job) {
+  if (job.format !== "flac" || job.service !== "proxi-mornye") return null;
+  return Object.values(job.tracks || {}).filter(t =>
+    ["validated", "publishing", "complete", "owned"].includes(t.phase)).length;
+}
+
 function currentJobTrack(job, previous) {
   const ids = [...new Set((job.track_numbers || Object.keys(job.tracks || {})).map(String))];
   const c = job.tracks || {};
@@ -2754,7 +2760,7 @@ function currentJobTrack(job, previous) {
     title: track?.title || track?.label?.replace(/^\d+\.\s+/, "") || (job.kind !== "album" ? job.title : phase),
     total: ids.length,
     album: job.kind === "album" || ids.length > 1,
-    transferred: job.summary?.transferred ?? transferred.length,
+    transferred: mornyeFlacCompleted(job) ?? job.summary?.transferred ?? transferred.length,
     phase,
     transferring,
     percent: downloadingProgress && Number.isFinite(track.progress) ? track.progress : null,
@@ -2853,15 +2859,22 @@ function renderActiveJob(row, job) {
   albumProgress.hidden = !album;
   if (album) {
     const tracks = Object.values(job.tracks);
-    const received = tracks.filter(t => (t.phase !== "queued" && t.transferred) || ["transferred", "validated", "publishing", "complete", "owned"].includes(t.phase)).length;
-    const validated = tracks.filter(t => ["validated", "publishing", "complete", "owned"].includes(t.phase)).length;
-    const percent = received < tracks.length ? Math.floor(100 * received / tracks.length) : null;
-    const label = received === tracks.length && received
-      ? (validated === received ? "Pubblicazione" : `Verifica · ${validated}/${received} pronte`)
-      : `Trasferite o già presenti · ${received}/${tracks.length}`;
-    albumProgress.firstElementChild.textContent = percent === null ? label : `${label} · ${percent}%`;
-    if (percent === null) albumProgress.lastElementChild.removeAttribute("value");
-    else albumProgress.lastElementChild.value = percent;
+    const completed = mornyeFlacCompleted(job);
+    if (completed !== null) {
+      const percent = tracks.length ? Math.floor(100 * completed / tracks.length) : 0;
+      albumProgress.firstElementChild.textContent = `Validate o già presenti · ${completed}/${tracks.length} · ${percent}%`;
+      albumProgress.lastElementChild.value = percent;
+    } else {
+      const received = tracks.filter(t => (t.phase !== "queued" && t.transferred) || ["transferred", "validated", "publishing", "complete", "owned"].includes(t.phase)).length;
+      const validated = tracks.filter(t => ["validated", "publishing", "complete", "owned"].includes(t.phase)).length;
+      const percent = received < tracks.length ? Math.floor(100 * received / tracks.length) : null;
+      const label = received === tracks.length && received
+        ? (validated === received ? "Pubblicazione" : `Verifica · ${validated}/${received} pronte`)
+        : `Trasferite o già presenti · ${received}/${tracks.length}`;
+      albumProgress.firstElementChild.textContent = percent === null ? label : `${label} · ${percent}%`;
+      if (percent === null) albumProgress.lastElementChild.removeAttribute("value");
+      else albumProgress.lastElementChild.value = percent;
+    }
   }
   const paused = pausedJobs.get(job.id);
   const warning = row.querySelector(".job-warning");
