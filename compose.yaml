@@ -1,7 +1,7 @@
 name: proxi-library-ui
 services:
   proxi-library-ui:
-    image: ghcr.io/sx273/proxi-library:newengine-ui
+    image: ghcr.io/sx273/proxi-library:latest
     build: .
     container_name: proxi-library-ui
     restart: unless-stopped

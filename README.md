@@ -65,10 +65,10 @@ Mount the same host music directory in Navidrome if you want it to scan the down
 
 ### Docker Compose
 
-1. Clone the branch covered by this guide.
+1. Clone the repository. Its default branch is `main`.
 
    ```bash
-   git clone --branch newEngine-ui https://github.com/sx273/proxi-library.git
+   git clone https://github.com/sx273/proxi-library.git
    cd proxi-library
    ```
 
