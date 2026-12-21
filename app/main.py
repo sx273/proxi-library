@@ -445,6 +445,7 @@ class SettingsRequest(BaseModel):
     music_folder: str = Field(max_length=400)
     flac_providers: list[str] | None = None
     storage: str | None = Field(default=None, max_length=40)
+    startup_sound: bool | None = None
 
 
 class DownloadRequester(BaseModel):
@@ -513,7 +514,8 @@ def _read_settings() -> dict[str, Any]:
         service = "amazon"
     music_folder = str(value.get("music_folder", "")).strip()
     return {"service": service, "music_folder": music_folder, "storage": value.get("storage") or "music",
-            "flac_providers": mornye_service.flac_provider_order(value.get("flac_providers"))}
+            "flac_providers": mornye_service.flac_provider_order(value.get("flac_providers")),
+            "startup_sound": value.get("startup_sound") is not False}
 
 
 def _storages():
@@ -1676,6 +1678,7 @@ async def get_settings() -> dict[str, Any]:
         "music_root": str(storage.root),
         "storages": _storage_status(),
         "music_directory": str(destination),
+        "startup_sound_available": (APP_DIR / "static" / "startup.mp3").is_file(),
     }
 
 
@@ -1694,7 +1697,8 @@ async def update_settings(body: SettingsRequest) -> dict[str, Any]:
             folder = ""
     order = body.flac_providers if body.flac_providers is not None else previous.get("flac_providers")
     settings = {"service": body.service, "music_folder": folder, "storage": storage_id,
-                "flac_providers": mornye_service.flac_provider_order(order)}
+                "flac_providers": mornye_service.flac_provider_order(order),
+                "startup_sound": body.startup_sound if body.startup_sound is not None else previous["startup_sound"]}
     _write_settings(settings)
     _store_cache.clear()
     _artist_releases_cache.clear()

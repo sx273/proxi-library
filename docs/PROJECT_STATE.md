@@ -333,3 +333,9 @@ Per una traccia ancora mancante dopo i percorsi esistenti, Atmos e FLAC possono 
 La fixture FASHION risolve l'album `1694363174` e la traccia `1694363425`. I test controllano anche che il catalogo IT resti inutilizzato quando i percorsi esistenti portano a un trasferimento riuscito e che il job riusi la stessa ricerca per più tracce dello stesso album. I log indicano origine, ID pubblico, tipo, storefront e stadio di ricerca senza riferimenti di sessione. La consegna reale su ZimaOS resta da verificare.
 
 Verifica Docker isolata con 325 test Python e 15 Node superati.
+
+## Suono di apertura
+
+Lo splash avvia l'MP3 locale quando sono disponibili le impostazioni. Se il browser richiede un gesto, il primo tocco o click riprova la riproduzione. `sessionStorage` evita nuove riproduzioni dopo il primo avvio riuscito nella stessa scheda. L'opzione «Suono di apertura» è attiva per impostazione predefinita e si salva in AppData. La copia locale è attenuata al 35% di ampiezza per rispettare il volume anche sui dispositivi che ignorano il controllo software del player. Crediti e licenza sono in [CREDITS.md](../CREDITS.md).
+
+La fixture Chromium con viewport e tocco iPhone 13 simula il rifiuto dell'autoplay e riproduce il vero MP3 al primo tap. Verificati anche la ricarica nella stessa sessione, il ritorno in foreground simulato, la preferenza disattivata e l'asset assente.

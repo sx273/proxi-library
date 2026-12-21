@@ -91,13 +91,15 @@ const storeItemMap = new Map();
 
 // Audio preview state
 let currentPreview = null;
+let startupAudio = null;
 
 const PLAY_ICON_SVG = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5.5v13l10.5-6.5z"/></svg>';
 const PAUSE_ICON_SVG = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7.5 5.5h3.5v13H7.5zM13.5 5.5H17v13h-3.5z"/></svg>';
 
 /** Reveal the Store on the intro's timeline while its requests run in the background. */
-function initSplash() {
+function initSplash(settingsReady) {
   window.resetBootScroll?.();
+  settingsReady.then(startOpeningSound).catch(() => {});
   const overlay = document.querySelector("#splashOverlay");
   const intro = typeof prepareDeviceProfile === "function" && prepareDeviceProfile();
   const finish = () => {
@@ -130,6 +132,45 @@ function initSplash() {
   font.href = "https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap";
   font.onload = () => { font.media = "all"; };
   document.head.append(font);
+}
+
+function startOpeningSound() {
+  if (!currentSettings.startup_sound_available || currentSettings.startup_sound === false) return;
+  const sessionKey = "proxi-startup-sound-played";
+  try {
+    if (sessionStorage.getItem(sessionKey)) return;
+  } catch {
+    // The opening sound can still play once in this document with storage disabled.
+  }
+  const audio = new Audio();
+  startupAudio = audio;
+  audio.preload = "metadata";
+  audio.src = "/static/startup.mp3?v=1";
+  const gestures = ["touchend", "click"];
+
+  function stopListening() {
+    for (const gesture of gestures) window.removeEventListener(gesture, playOnGesture, true);
+  }
+
+  function markPlayed() {
+    try { sessionStorage.setItem(sessionKey, "1"); } catch { /* Storage is optional. */ }
+  }
+
+  function playOnGesture(event) {
+    if (!event.isTrusted) return;
+    stopListening();
+    if (currentSettings.startup_sound === false) return;
+    audio.play().then(markPlayed, () => {});
+  }
+
+  audio.addEventListener("error", stopListening, { once: true });
+  audio.play().then(markPlayed, error => {
+    if (error.name === "NotAllowedError" && currentSettings.startup_sound !== false) {
+      for (const gesture of gestures) {
+        window.addEventListener(gesture, playOnGesture, { capture: true, passive: true });
+      }
+    }
+  });
 }
 
 async function request(path, options = {}) {
@@ -226,6 +267,8 @@ async function loadSettings() {
 
 function applySettings(settings) {
   currentSettings = settings;
+  document.querySelector("#startupSound").checked = settings.startup_sound !== false;
+  if (settings.startup_sound === false) startupAudio?.pause();
   document.querySelector("#musicFolder").value = settings.music_folder;
   const storage = document.querySelector("#storageDefault");
   fillStorageOptions(storage);
@@ -3135,6 +3178,7 @@ async function saveSettings(event) {
         service: document.querySelector("#serviceSelect").value,
         music_folder: document.querySelector("#musicFolder").value,
         storage: document.querySelector("#storageDefault").value,
+        startup_sound: document.querySelector("#startupSound").checked,
       }),
     });
     applySettings(updated);
@@ -3849,7 +3893,8 @@ function openNotificationLink() {
 }
 
 async function initialize() {
-  initSplash();
+  const settingsReady = loadSettings();
+  initSplash(settingsReady);
   observeSkeletons();
   bindDock();
   prepareStoreSkeletons();
@@ -3892,7 +3937,7 @@ async function initialize() {
   window.addEventListener("online", loadAccessStatus);
   window.addEventListener("offline", loadAccessStatus);
   setInterval(loadAccessStatus, 20000);
-  loadSettings().then(() => loadStoreDiscover()).catch((error) => showToast(error.message));
+  settingsReady.then(() => loadStoreDiscover()).catch((error) => showToast(error.message));
   loadRecent().catch((error) => showToast(error.message));
   void loadFollowedReleases();
   loadAccessStatus();

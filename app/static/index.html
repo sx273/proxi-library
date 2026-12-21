@@ -380,6 +380,10 @@
         </div>
         <p class="field-hint">La cartella deve trovarsi nel volume musicale montato su Docker. Le sottocartelle artista/album vengono create automaticamente.</p>
         <fieldset class="notification-settings">
+          <legend>Audio dell’app</legend>
+          <label><input id="startupSound" type="checkbox" checked /> Suono di apertura</label>
+        </fieldset>
+        <fieldset class="notification-settings">
           <legend>Profilo di questo browser</legend>
           <label for="profileSettingsName">Nome</label>
           <input id="profileSettingsName" maxlength="64" autocomplete="given-name" />
@@ -493,6 +497,6 @@
     <script src="/static/follow.js?v=3" defer></script>
     <script src="/static/device-profile.js?v=4" defer></script>
     <script src="/static/notifications.js?v=4" defer></script>
-    <script src="/static/app.js?v=57" defer></script>
+    <script src="/static/app.js?v=58" defer></script>
   </body>
 </html>
