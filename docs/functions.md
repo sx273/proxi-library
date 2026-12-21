@@ -4,7 +4,7 @@ Install the app using the [quick start](../README.md#quick-start). Keep using th
 
 ## 1. Open or install the app on your phone
 
-You can open the server address in your browser from a trusted network. For PWA installation and notifications, use a **private HTTPS** address that your phone can reach, such as a private address configured through Tailscale.
+You can open the server address in your browser from a trusted network. For PWA installation and notifications, use a **private HTTPS** address that your phone can reach. The [ZimaOS HTTPS walkthrough](../README.md#zimaos-https-notifications) covers Tailscale Serve, the Compose environment settings, and container recreation.
 
 - **iPhone.** Open the address in Safari. From the Share menu, choose Add to Home Screen, turn on Open as Web App if offered, and tap Add. Launch Proxy-Library from the new icon. [Apple instructions](https://support.apple.com/en-us/guide/iphone/iphea86e5236/ios).
 - **Android.** Open the address in Chrome. If **Installa Proxi Library** is available in **Impostazioni**, tap it and confirm. You can also install from Chrome's menu. [Chrome instructions](https://support.google.com/chrome/answer/9658361?co=GENIE.Platform%3DAndroid&hl=en).
@@ -46,7 +46,13 @@ In the **Store**, tap **Proxi-Mornye** or **Amazon (Lucida)** below the search f
 1. In **Download**, review active jobs and each track's status. Jobs run on the server while you switch screens.
 2. If you see **Download sospesi per …**, wait for the countdown. Eligible jobs can resume automatically when the suspension expires, up to three times. If a job remains stopped, use **Riprova download** when available. Previously saved tracks are kept.
 3. Open **Recenti** to see completed downloads recorded by the app.
-4. To receive notifications, open the app on its private HTTPS address. On iPhone, launch it from the Home Screen. In **Impostazioni → Notifiche su questo dispositivo**, select **Esiti dei download**, tap **Attiva notifiche**, and grant browser permission. Use **Invia notifica di prova** to test the device. Web Push requires the server's origin and keys to be configured. The ZimaOS Compose file includes the optional `PROXI_PUSH_ORIGIN`, `PROXI_VAPID_SUBJECT`, and `PROXI_VAPID_KEY_FILE` variables.
+
+### Enable and test download notifications
+
+1. Set up the private HTTPS address, set `PROXI_PUSH_ORIGIN`, `PROXI_VAPID_SUBJECT`, and `PROXI_VAPID_KEY_FILE`, and recreate the container. See the [complete ZimaOS example](../README.md#zimaos-https-notifications). Keep the generated VAPID key in AppData when updating the container.
+2. Open the configured HTTPS address. On iPhone, launch the installed app from the Home Screen. Go to **Impostazioni → Notifiche su questo dispositivo**, select **Esiti dei download**, and tap **Attiva notifiche**.
+3. Allow notifications when prompted. Tap **Invia notifica di prova** to verify delivery on the device.
+4. If the origin changes, open the new address, reinstall the app, set up your browser profile again, and repeat the notification setup. The original installation and permissions are scoped to the old origin.
 
 ## 7. Settings, theme, and files
 
@@ -54,6 +60,26 @@ In the **Store**, tap **Proxi-Mornye** or **Amazon (Lucida)** below the search f
 - **Destination.** In **Impostazioni**, select **Destinazione predefinita**. **Cartella nella libreria** is optional and is created beneath the selected music volume.
 - **Files.** Downloads live in `Artists/<Artist>/<Album>/` beneath the chosen destination, for example `/music/Artists/Artist/Album/01 - Track.flac`. On ZimaOS, Compose maps `/music` inside the container to `/DATA/Media/Music` on the server.
 - **Navidrome.** Configure Navidrome to read the same host music directory. After the download is published, wait for the next scheduled scan or start one from your installation, for example with `navidrome scan` in the Navidrome environment. [Navidrome scan guide](https://navidrome.org/docs/usage/admin/cli/scan/).
+
+<a name="additional-disk"></a>
+
+### Set up an additional music disk on ZimaOS
+
+1. Mount the disk in ZimaOS and choose an existing music folder on that disk. The examples below use `/DATA/EXAMPLE_DISK/Music`. Replace it with the actual host path. For downloads, make sure the container can write to the folder.
+2. Create a plain-text file named `.proxi-volume-id` in the music folder on that disk, containing only `music-archive`. This identifier must match the one in Compose. If a marker already exists, confirm its value and reuse it consistently. Create the marker on the mounted disk itself so Proxy-Library can recognize the correct volume.
+3. In the existing service's `volumes` list, add the mount shown below, keeping the main music and AppData mounts. Inside the same service's existing `environment` block, replace the empty `PROXI_LIBRARY_STORAGES` array with the example. If you already have additional disks configured, append an entry to the existing JSON array and use a unique ID and container path.
+
+   ```yaml
+   environment:
+     PROXI_LIBRARY_STORAGES: '[{"id":"music-archive","path":"/music2","writable":true}]'
+   volumes:
+     - /DATA/Media/Music:/music
+     - /DATA/AppData/proxi-library-mornye-ui:/data
+     - /DATA/EXAMPLE_DISK/Music:/music2
+   ```
+
+   The JSON path `/music2` is the container path, and must match the right-hand side of the mount. For scanning only, use `"writable":false` and append `:ro` to that mount.
+4. Recreate the existing container with the edited configuration. Open **Impostazioni → Destinazione predefinita**, choose **music-archive**, and tap **Salva impostazioni**. A scan-only disk is not a download destination. If you use Navidrome, add the same host music folder to its library configuration.
 
 ## 8. Update while keeping your data and music
 
