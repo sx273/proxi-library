@@ -2034,26 +2034,91 @@ def _extract_numeric_apple_id(raw_id: Any) -> str:
     return val if val.isdigit() else ""
 
 
-def _apple_native_url(row: dict, kind: str) -> str:
+_APPLE_ENTITY_TYPES = {
+    "song": "track", "songs": "track", "track": "track", "tracks": "track",
+    "album": "album", "albums": "album", "artist": "artist", "artists": "artist",
+    "playlist": "playlist", "playlists": "playlist", "music-video": "video", "music-videos": "video",
+}
+
+
+def _apple_url_entity(value):
     from mornye.core.apple_music_metadata import parse_apple_music_url
 
-    identifier = _extract_numeric_apple_id(row.get("id") or row.get(f"{kind}_id"))
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = urlsplit(value)
+        if parsed.scheme == "https" and parsed.netloc == "music.apple.com":
+            return parse_apple_music_url(value)
+    except Exception:
+        pass
+    return None
+
+
+def _apple_entity_evidence(row, kind):
+    raw = row.get("id") or row.get(f"{kind}_id")
+    identifier = _extract_numeric_apple_id(raw)
+    declarations = [row.get(key) for key in ("type", "kind", "entity_type", "entityType")]
+    declarations.extend(str(raw or "").split(":")[:-1])
+    declared = {_APPLE_ENTITY_TYPES[value.casefold()] for value in declarations
+                if isinstance(value, str) and value.casefold() in _APPLE_ENTITY_TYPES}
+    if _extract_numeric_apple_id(row.get("artist_id") or row.get("artistId")) == identifier and identifier:
+        declared.add("artist")
+    urls = []
     for value in (row.get("external_urls"), row.get("external_url"),
                   row.get("album_url") if kind == "album" else None, row.get("url")):
         if isinstance(value, dict):
             value = value.get("apple-music") or value.get("apple")
-        if not isinstance(value, str):
-            continue
-        try:
-            parsed = urlsplit(value)
-            if parsed.scheme != "https" or parsed.netloc != "music.apple.com":
-                continue
-            entity = parse_apple_music_url(value)
-        except Exception:
-            continue
-        if entity["type"] == kind and identifier and entity["id"] == identifier:
-            return value
+        entity = _apple_url_entity(value)
+        if entity and identifier and entity["id"] == identifier:
+            declared.add(entity["type"])
+            if entity["type"] == kind:
+                urls.append(value)
+    return identifier, declared, urls
+
+
+def _apple_native_url(row: dict, kind: str) -> str:
+    _, declared, urls = _apple_entity_evidence(row, kind)
+    return urls[0] if declared == {kind} and urls else ""
+
+
+def _apple_candidate_url(row, kind, permissive=False):
+    identifier, declared, urls = _apple_entity_evidence(row, kind)
+    if not identifier or declared != {kind}:
+        return ""
+    if urls:
+        return urls[0]
+    if permissive:
+        segment = "album" if kind == "album" else "song"
+        return f"https://music.apple.com/us/{segment}/release/{identifier}"
     return ""
+
+
+def _apple_confirm_entity(provider, row, kind):
+    identifier, declared, _ = _apple_entity_evidence(row, kind)
+    if not identifier or (declared and declared != {kind}):
+        return None
+    if declared:
+        return row
+    if provider_limits.until("apple-music"):
+        return None
+    # A bare ID from checkAvailability or search does not establish its type.
+    lookup = provider.get_track if kind == "track" else provider.get_album
+    native = lookup(identifier)
+    if not isinstance(native, dict):
+        return None
+    actual, types, _ = _apple_entity_evidence(native, kind)
+    if actual != identifier or (types and types != {kind}):
+        return None
+    if not types and not (native.get("isrc") if kind == "track" else isinstance(native.get("tracks"), (list, dict))):
+        return None
+    return {**row, **native, "id": identifier, "type": kind}
+
+
+def _log_apple_resolution(url, origin, row=None):
+    if entity := _apple_url_entity(url):
+        logger.info("Apple catalogue origin=%s id=%s entity=%s storefront=%s evidence=%s",
+                    origin, entity["id"], entity["type"], entity["storefront"], _apple_atmos_traits(row))
 
 
 def _apple_release_title(value: str) -> str:
@@ -2069,12 +2134,7 @@ def _pick_apple_music_url(candidates, title, artist, kind, *, album="", isrc="",
     first_url = ""
     for raw in candidates:
         row = raw if isinstance(raw, dict) else getattr(raw, "model_dump", lambda: {})()
-        url = _apple_native_url(row, kind)
-        if permissive and not url:
-            identifier = _extract_numeric_apple_id(row.get(f"{kind}_id") or row.get("id"))
-            if identifier:
-                segment = "album" if kind == "album" else "song"
-                url = f"https://music.apple.com/us/{segment}/release/{identifier}"
+        url = _apple_candidate_url(row, kind, permissive=True)
         if not url:
             continue
         native = intelligence.describe(row, kind)
@@ -2115,6 +2175,7 @@ def _pick_apple_music_url(candidates, title, artist, kind, *, album="", isrc="",
 
 def _search_apple_music_extension_sync(
     query: str, kind: str, *, title="", artist="", isrc="", album="", duration_ms=0, metadata=None,
+    quality="DOLBY_ATMOS", apple_album_url="",
 ) -> list[Any]:
     from mornye.extensions.provider import JSExtensionProvider
 
@@ -2132,20 +2193,24 @@ def _search_apple_music_extension_sync(
             with contextlib.suppress(Exception):
                 avail = provider.check_availability(
                     isrc, title or query, artist,
-                    options={"quality": "DOLBY_ATMOS", "requestedQuality": "DOLBY_ATMOS",
+                    options={"quality": quality, "requestedQuality": quality,
                              "allowFallback": False, "album_name": album, "duration_ms": duration_ms},
                 )
                 if isinstance(avail, dict) and avail.get("available"):
                     track = (avail.get("prepared_context") or {}).get("track") or {}
-                    identifier = _extract_numeric_apple_id(avail.get("track_id") or avail.get("id"))
-                    if identifier:
-                        if str(track.get("id")) == identifier and select([track]):
-                            return [track]
-                        url = _extract_url_value(avail.get("external_urls") or avail.get("external_url") or avail.get("url"))
-                        row = {"id": identifier, "title": title or query, "artist": artist, "url": url}
-                        if not _apple_native_url(row, "track"):
-                            row["url"] = f"https://music.apple.com/us/song/track/{identifier}"
-                        if not exact:
+                    raw_id = avail.get("track_id") or avail.get("id")
+                    identifier, declared, _ = _apple_entity_evidence({**avail, "id": raw_id}, "track")
+                    if identifier and (not declared or declared == {"track"}):
+                        if str(track.get("id")) == identifier:
+                            row = track
+                        else:
+                            url = _extract_url_value(avail.get("external_urls") or avail.get("external_url") or avail.get("url"))
+                            row = {"id": identifier, "title": title or query, "artist": artist, "url": url}
+                            for key in ("type", "kind", "entity_type", "entityType", "artist_id", "artistId"):
+                                if key in avail:
+                                    row[key] = avail[key]
+                        row = _apple_confirm_entity(provider, row, "track")
+                        if row and select([row]):
                             return [row]
         methods = [("customSearch", (query, {"filter": filt, "limit": 5}))
                    for filt in (("albums",) if kind == "album" else ("tracks", "songs"))]
@@ -2158,15 +2223,41 @@ def _search_apple_music_extension_sync(
                 response = provider._call(method, *args)
                 items = (response.get("albums" if kind == "album" else "tracks") or response.get("items") or []
                          if isinstance(response, dict) else response)
-                if isinstance(items, list) and select(items):
-                    return items
+                if isinstance(items, list):
+                    if select(items):
+                        return items
+                    verified = []
+                    for row in items[:5]:
+                        row = row if isinstance(row, dict) else getattr(row, "model_dump", lambda: {})()
+                        with contextlib.suppress(Exception):
+                            if resolved := _apple_confirm_entity(provider, row, kind):
+                                verified.append(resolved)
+                    if select(verified):
+                        return verified
+        if kind == "track" and album and not provider_limits.until("apple-music"):
+            source = {**(metadata or {}), "title": title, "artist": artist, "album": album, "isrc": isrc}
+            if entity := _apple_url_entity(apple_album_url):
+                if entity["type"] == "album":
+                    if row := _apple_track_from_album(provider, entity["id"], source):
+                        return [row]
+            album_artist = source.get("album_artist") or artist
+            result = provider._call("customSearch", f"{album} {album_artist}",
+                                    {"filter": "albums", "limit": 5})
+            albums = (result.get("albums") or result.get("items") or [] if isinstance(result, dict) else result)
+            url = _pick_apple_music_url(albums or [], album, album_artist, "album")
+            if entity := _apple_url_entity(url):
+                if row := _apple_track_from_album(provider, entity["id"], source):
+                    return [row]
         return []
     finally:
         provider.close()
 
 
 def _apple_edition_track(album, album_id, source):
-    if not isinstance(album, dict) or _extract_numeric_apple_id(album.get("id")) != album_id:
+    if not isinstance(album, dict):
+        return None
+    identifier, declared, _ = _apple_entity_evidence(album, "album")
+    if identifier != album_id or (declared and declared != {"album"}):
         return None
     if _apple_release_title(album.get("title") or album.get("name")) != _apple_release_title(source.get("album")):
         return None
@@ -2174,32 +2265,59 @@ def _apple_edition_track(album, album_id, source):
     if isinstance(tracks, dict):
         tracks = tracks.get("items") or tracks.get("data") or []
     expected = intelligence.describe(source)
+    position = expected["track"] or source.get("number")
+    title = _apple_release_title(source.get("title"))
+    if not position or not title:
+        return None
     matched = []
     for track in tracks:
         if not isinstance(track, dict):
             continue
         row = {**track, **_ownership_track_metadata(track)}
         actual = intelligence.describe(row)
-        if (actual["track"] != (expected["track"] or source["number"])
-                or (actual["disc"] or 1) != (expected["disc"] or 1)
-                or not _has_atmos_marker(row)):
+        name = row.get("title") or row.get("name")
+        if (actual["track"] != position or (actual["disc"] or 1) != (expected["disc"] or 1)
+                or _apple_release_title(name) != title or title_variant(name or "") != title_variant(source["title"])):
             continue
-        same_isrc = bool(expected["isrc"] and expected["isrc"] == actual["isrc"])
-        # An alternative Atmos ISRC requires comparable duration and the
-        # exact position on this native album, plus compatible title/credits.
-        if not same_isrc and not (expected["duration"] and actual["duration"]
-                                  and abs(expected["duration"] - actual["duration"]) <= 2000):
+        track_id, types, _ = _apple_entity_evidence(row, "track")
+        if not track_id or track_id == album_id or (types and types != {"track"}):
             continue
-        if not amazon_edition._compatible_track({**source, "isrc": actual["isrc"],
-                                               "ownership_metadata": {}}, row):
-            continue
-        track_id = _extract_numeric_apple_id(row.get("id") or row.get("track_id"))
-        if track_id:
-            album_url = _apple_native_url(album, "album") or f"https://music.apple.com/it/album/release/{album_id}"
-            anchored = urlsplit(album_url)._replace(query=f"i={track_id}", fragment="").geturl()
-            row.update(id=track_id, external_urls=anchored)
-            matched.append(row)
+        album_url = _apple_native_url(album, "album") or f"https://music.apple.com/it/album/release/{album_id}"
+        anchored = urlsplit(album_url)._replace(query=f"i={track_id}", fragment="").geturl()
+        row.update(id=track_id, type="track", external_urls=anchored, _proxi_album_anchor=True)
+        matched.append(row)
     return matched[0] if len(matched) == 1 else None
+
+
+async def _apple_album_it(album_id):
+    from mornye.core.apple_music_metadata import AppleMusicMetadataClient
+
+    async with AppleMusicMetadataClient(storefront="it") as client:
+        album, tracks = await asyncio.wait_for(client.get_album_tracks(album_id, storefront="it"), timeout=6)
+    return {"id": album.get("id"), "type": album.get("type"), **(album.get("attributes") or {}),
+            "tracks": [{**track.model_dump(), "type": "track"} for track in tracks]}
+
+
+def _apple_track_from_album(provider, album_id, source):
+    if provider_limits.until("apple-music"):
+        return None
+    try:
+        album = provider.get_album(album_id)
+    except Exception as exc:
+        provider_limits.observe("apple-music", exc, reported=True)
+        album = None
+    row = _apple_edition_track(album, album_id, source)
+    if row or provider_limits.until("apple-music"):
+        return row
+    if isinstance(album, dict) and album:
+        entity = _apple_url_entity(_apple_native_url(album, "album"))
+        if (entity and entity["storefront"] == "it") or (entity is None and album.get("tracks")):
+            return None
+    try:
+        return _apple_edition_track(asyncio.run(_apple_album_it(album_id)), album_id, source)
+    except Exception as exc:
+        provider_limits.observe("apple-music", exc, reported=True)
+        return None
 
 
 def _apple_atmos_traits(row):
@@ -2225,7 +2343,7 @@ def _resolve_apple_retry_sync(album_id, source):
     provider = JSExtensionProvider("apple-music", timeout_s=10, signed_requests=True)
     try:
         try:
-            row = _apple_edition_track(provider.get_album(album_id), album_id, source)
+            row = _apple_track_from_album(provider, album_id, source)
         except Exception as exc:
             provider_limits.observe("apple-music", exc, reported=True)
             row = None
@@ -2256,8 +2374,10 @@ async def _resolve_apple_music_url(
     isrc: str = "",
     duration_ms: int = 0,
     metadata: dict | None = None,
+    quality: str = "DOLBY_ATMOS",
+    apple_album_url: str = "",
 ) -> str:
-    """Resolve a verified Apple catalogue URL for the Atmos fallback."""
+    """Resolve a verified Apple catalogue URL for the requested audio tier."""
     query = " ".join(part for part in (title, artist) if part).strip()
     if not query and album:
         query = " ".join(part for part in (album, artist) if part).strip()
@@ -2266,6 +2386,11 @@ async def _resolve_apple_music_url(
 
     exact = bool(kind == "track" and intelligence.describe({"isrc": isrc})["isrc"])
     def select(items):
+        for row in items:
+            if isinstance(row, dict) and row.get("_proxi_album_anchor"):
+                url = _apple_native_url(row, "track")
+                _log_apple_resolution(url, "album_position", row)
+                return url
         if exact:
             items = [row for row in items if isinstance(row, dict)
                      and intelligence.describe(row)["isrc"] == isrc.upper()]
@@ -2273,8 +2398,7 @@ async def _resolve_apple_music_url(
                                     duration_ms=duration_ms, metadata=metadata, permissive=not exact)
         if url:
             row = next((row for row in items if isinstance(row, dict) and _apple_native_url(row, kind) == url), None)
-            logger.info("Apple Atmos catalogue kind=%s refs=%s evidence=%s",
-                        kind, _trace_catalog_refs([url]), _apple_atmos_traits(row))
+            _log_apple_resolution(url, "search", row)
         return url
 
     try:
@@ -2286,6 +2410,7 @@ async def _resolve_apple_music_url(
                 title=title or album,
                 artist=artist,
                 isrc=isrc, album=album, duration_ms=duration_ms, metadata=metadata,
+                quality=quality, apple_album_url=apple_album_url,
             ),
             timeout=18.0,
         )
@@ -2313,6 +2438,36 @@ async def _resolve_apple_music_url(
         logger.debug("Apple Music metadata resolve skipped (%s)", type(exc).__name__)
 
     return ""
+
+
+def _apple_catalog_miss(reason):
+    return bool(re.search(r"no matching Apple Music recording|no verified Apple Music track match",
+                          str(reason), re.I))
+
+
+def _apple_storefront_retry(url, reasons, used):
+    entity = _apple_url_entity(url)
+    if not entity or entity["type"] not in {"album", "track"} or entity["storefront"] not in {"it", "us"}:
+        return ""
+    key = entity["type"], entity["id"]
+    if key in used or not any(
+        _apple_catalog_miss(reason)
+        or re.search(r"not (?:available|found) in (?:this |the |your )?(?:storefront|country|region)"
+                     r"|(?:track|song|album|catalog(?:ue)?) (?:not found|unavailable)|storefront.*(?:unavailable|not found)"
+                     r"|^(?:track|song|album) not available\.?$",
+                     str(reason), re.I)
+        or atmos_outcomes.classify(reason)["code"] == "not_found"
+        for reason in reasons
+    ):
+        return ""
+    used.add(key)
+    target = "us" if entity["storefront"] == "it" else "it"
+    parsed = urlsplit(url)
+    path = re.sub(r"^/[^/]+/", f"/{target}/", parsed.path, count=1)
+    query = f"i={entity['id']}" if entity["type"] == "track" and "/album/" in path else ""
+    alternative = parsed._replace(path=path, query=query, fragment="").geturl()
+    _log_apple_resolution(alternative, "storefront_retry")
+    return alternative
 
 
 def _sanitize_log_url(url: str) -> str:
@@ -3509,8 +3664,9 @@ async def download_mornye(
                      and not (resume == "ext:apple-music" and getattr(reporter, "automatic_resume", False) is True)
                      else 0)
             providers = ATMOS_SERVICES[start:]
-            plan = [(provider, None) for provider in providers]
-            for attempt_index, (provider, only_number) in enumerate(plan):
+            storefront_retried = set()
+            plan = [(provider, None, "") for provider in providers]
+            for attempt_index, (provider, only_number, storefront_url) in enumerate(plan):
                 if not pending:
                     break
                 if only_number is not None and only_number not in pending:
@@ -3541,7 +3697,9 @@ async def download_mornye(
                         wait_for_apple = True
                         break
                     continue
-                if only_number is not None:
+                if storefront_url:
+                    reporter.log("Apple Music: nuovo tentativo nello storefront alternativo")
+                elif only_number is not None:
                     reporter.log(f"{provider}: richiesta individuale della traccia {only_number}")
                 elif last_missing is not None:
                     reporter.log(f"Fallback su {provider}: {last_missing}")
@@ -3551,6 +3709,7 @@ async def download_mornye(
                 attempts.append(outcome)
                 report = None
                 reported_failures = []
+                request_error = None
                 rejected = {}
                 label = "eac3" if provider == "ext:amazon" else quality
                 attempt = Path(tempfile.mkdtemp(prefix=provider.removeprefix("ext:") + "-", dir=tmp_path))
@@ -3583,8 +3742,13 @@ async def download_mornye(
                             "tracks": [{k: t[k] for k in ("number", "title", "isrc", "duration_ms") if k in t}
                                        for t in attempt_tracks],
                         }, ensure_ascii=False))
+                    if storefront_url:
+                        sources = [storefront_url]
+                        use_album_source = _apple_url_entity(storefront_url)["type"] == "album"
+                        attempt_tracks = [tr for tr in selected_tracks if tr["number"] in pending
+                                          and (only_number is None or tr["number"] == only_number)]
                     if apple:
-                        if only_number is not None and apple_album_id:
+                        if only_number is not None and apple_album_id and not storefront_url:
                             album_track = next(tr for tr in album_tracks if tr["number"] == only_number)
                             try:
                                 row = await asyncio.wait_for(asyncio.to_thread(
@@ -3596,6 +3760,7 @@ async def download_mornye(
                             if row:
                                 sources = [_apple_native_url(row, "track")]
                                 resolved_traits[sources[0]] = _apple_atmos_traits(row)
+                                _log_apple_resolution(sources[0], "individual_retry", row)
                         for i, url in enumerate(sources):
                             entity_kind = "album" if use_album_source else "track"
                             if not _apple_native_url({"id": _extract_numeric_apple_id(
@@ -3607,7 +3772,11 @@ async def download_mornye(
                                     entity_kind,
                                     album=preview.get("album", ""), isrc=meta.get("isrc", ""),
                                     duration_ms=meta.get("duration_ms") or 0,
-                                    metadata={key: meta[key] for key in ("explicit", "version") if key in meta},
+                                    metadata={**{key: meta[key] for key in
+                                                  ("explicit", "version", "number", "track_number", "disc_number")
+                                                  if key in meta},
+                                              "album_artist": meta.get("album_artist") or preview.get("artist")},
+                                    apple_album_url=album_url,
                                 )
                                 if resolved and (use_album_source or not (published or individual_only or only_number is not None)
                                                  or _atmos_track_reference(resolved)):
@@ -3670,6 +3839,7 @@ async def download_mornye(
                     if isinstance(exc, OSError) and not isinstance(exc, (TimeoutError, ConnectionError)):
                         raise
                     provider_limits.observe(provider, exc, reported=True)
+                    request_error = exc
                     outcome["issues"].append(atmos_outcomes.classify(exc))
 
                 results = [("success", row) for row in (getattr(report, "succeeded", None) or [])]
@@ -3677,6 +3847,7 @@ async def download_mornye(
                 logger.info("Atmos delivery %s", json.dumps({
                     "job": job_id, "provider": provider, "request_kind": "album" if use_album_source else "track",
                     "references": _trace_catalog_refs(sources), "apple_album_id": apple_album_id if apple else "",
+                    "apple_entities": [entity for url in sources if (entity := _apple_url_entity(url))],
                     "requested_numbers": [track["number"] for track in attempt_tracks],
                     "resolved_traits": [{"ref": _trace_catalog_refs([url])[0], **traits}
                                         for url, traits in resolved_traits.items()],
@@ -3784,6 +3955,12 @@ async def download_mornye(
                     if apple and deadline and kind == "album" and (published or already):
                         wait_for_apple = True
                         break
+                elif apple and not storefront_url and not verified and len(sources) == 1 and (alternate := _apple_storefront_retry(
+                        sources[0], [request_error, *(failure.reason for failure in reported_failures
+                                                     if not getattr(failure, "source", None)
+                                                     or _apple_url_entity(failure.source) == _apple_url_entity(sources[0]))],
+                        storefront_retried)):
+                    plan.insert(attempt_index + 1, (provider, only_number, alternate))
                 elif only_number is None and kind == "album" and (use_album_source or len(attempt_tracks) > 1) and (
                         confirmed or individual or getattr(report, "succeeded", None)
                         or (apple and use_album_source and any(
@@ -3791,7 +3968,7 @@ async def download_mornye(
                             for failure in reported_failures))):
                     # A batch receipt may omit a track or report a file that cannot be
                     # associated. Try each unresolved native reference once in isolation.
-                    retry = [(provider, tr["number"]) for tr in attempt_tracks
+                    retry = [(provider, tr["number"], "") for tr in attempt_tracks
                              if tr["number"] in pending and tr["number"] in track_sources
                              and (missing[tr["number"]] in {"unknown", "identity", "ambiguous_identity", "delivery_failed"}
                                   or (tr["number"] in confirmed and tr["number"] not in rejected))]
@@ -3832,7 +4009,9 @@ async def download_mornye(
             # Exhaust the requested tier across the available providers before
             # asking for Lossless, even when the first tier produced no files.
             hires_check_incomplete = False
-            for tier in (quality, "LOSSLESS"):
+            storefront_retried = set()
+            tiers = [(quality, None, {}), ("LOSSLESS", None, {})]
+            for tier_index, (tier, apple_retry, overrides) in enumerate(tiers):
                 suspended = {row["provider"] for row in suspended_sources("flac", ordered)["sources"]}
                 services = [provider for provider in ordered if provider not in suspended]
                 if not services:
@@ -3844,13 +4023,37 @@ async def download_mornye(
                 if pending != selected_set:
                     wanted = [tr for tr in wanted if tr["number"] in references]
                     sources = [references[tr["number"]] for tr in wanted]
+                if apple_retry is not None:
+                    if "ext:apple-music" not in services:
+                        continue
+                    corrected = []
+                    album_override = overrides.get(None)
+                    for track in all_tracks:
+                        if track["number"] not in (pending & apple_retry):
+                            continue
+                        ref = album_override or overrides.get(track["number"]) or await _resolve_apple_music_url(
+                            track["title"], track.get("artist") or preview["artist"], "track",
+                            album=track["album"], isrc=track.get("isrc", ""),
+                            duration_ms=intelligence.describe(track)["duration"],
+                            metadata={**track, "album_artist": preview["artist"]},
+                            quality=tier, apple_album_url=album_url,
+                        )
+                        if ref and ref != references.get(track["number"]):
+                            corrected.append((track, ref))
+                    if not corrected:
+                        continue
+                    wanted, sources = map(list, zip(*corrected))
+                    if album_override:
+                        sources = [album_override]
+                    services = ["ext:apple-music"]
                 if not sources:
                     break
-                if tier == "LOSSLESS":
+                if tier == "LOSSLESS" and apple_retry is None:
                     reason = ("Verifica Hi-Res incompleta per errori o sospensioni."
                               if hires_check_incomplete else "Nessun file Hi-Res valido ottenuto per queste tracce.")
                     reporter.log(f"Passaggio a Lossless per {len(wanted)} tracce mancanti. {reason}")
-                attempt = tmp_path / tier
+                suffix_retry = f"-apple-{tier_index}"
+                attempt = tmp_path / (tier if apple_retry is None else tier + suffix_retry)
                 attempt.mkdir()
                 try:
                     report, files = await _run_mornye_download_request(
@@ -3866,6 +4069,16 @@ async def download_mornye(
                         provider_limits.observe(services[0], exc, reported=True)
                     diagnostics.append(str(exc))
                     hires_check_incomplete = True
+                    apple_error = services == ["ext:apple-music"] or (
+                        "ext:apple-music" in services and _apple_catalog_miss(exc))
+                    alternate = (_apple_storefront_retry(sources[0], [exc], storefront_retried)
+                                 if apple_error and len(sources) == 1 else "")
+                    if alternate:
+                        entity = _apple_url_entity(alternate)
+                        key = None if entity["type"] == "album" else wanted[0]["number"]
+                        tiers.insert(tier_index + 1, (tier, {tr["number"] for tr in wanted}, {key: alternate}))
+                    elif apple_retry is None and apple_error and _apple_catalog_miss(exc):
+                        tiers.insert(tier_index + 1, (tier, {tr["number"] for tr in wanted}, {}))
                     continue
                 diagnostics.append(_format_mornye_failures(report, ""))
                 if tier == quality:
@@ -3874,6 +4087,7 @@ async def download_mornye(
                                          str(getattr(failure, "reason", "")), re.I)
                         for failure in getattr(report, "failed", []) or []
                     ) or any(provider_limits.until(service) for service in services)
+                verified = {}
                 if files:
                     saw_files = True
                     recovered = getattr(reporter, "mornye_transfer_recovered", None)
@@ -3902,6 +4116,37 @@ async def download_mornye(
                             note_provider(str(number), provider)
                 if not pending:
                     break
+                if "ext:apple-music" in services:
+                    failed = [failure for failure in (getattr(report, "failed", None) or [])
+                              if str(getattr(failure, "provider", "")).removeprefix("ext:") in {"apple", "apple-music"}]
+                    by_source = ({_atmos_track_reference(url): tr["number"] for tr, url in zip(wanted, sources)}
+                                 if len(wanted) == len(sources) else {})
+                    alternatives = {}
+                    album_alternative = ""
+                    unresolved = set()
+                    for failure in failed:
+                        source = getattr(failure, "source", "") or ""
+                        if not source and len(sources) == 1:
+                            source = sources[0]
+                        number = by_source.get(_atmos_track_reference(source))
+                        entity = _apple_url_entity(source)
+                        if (not verified and len(sources) == 1 and entity
+                                and entity["type"] == "album" and _apple_url_entity(sources[0]) == entity):
+                            alternative = _apple_storefront_retry(source, [failure.reason], storefront_retried)
+                            if alternative:
+                                album_alternative = alternative
+                                continue
+                        if number in pending:
+                            alternative = _apple_storefront_retry(source, [failure.reason], storefront_retried)
+                            if alternative:
+                                alternatives[number] = alternative
+                                continue
+                        if apple_retry is None and _apple_catalog_miss(failure.reason):
+                            unresolved.update({number} if number is not None else (tr["number"] for tr in wanted))
+                    if album_alternative:
+                        tiers.insert(tier_index + 1, (tier, {tr["number"] for tr in wanted}, {None: album_alternative}))
+                    elif remaining := ((unresolved | alternatives.keys()) & pending):
+                        tiers.insert(tier_index + 1, (tier, remaining, alternatives))
             suspended = {row["provider"] for row in suspended_sources("flac", ordered)["sources"]}
             paused = [provider for provider in ordered if provider in suspended]
             if unassociated:

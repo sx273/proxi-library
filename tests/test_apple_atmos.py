@@ -205,18 +205,18 @@ def test_historical_apple_audio_modes_alone_are_enough_for_direct_bad_boy(monkey
     extension._call.assert_not_called()
 
 
-def test_apple_album_retry_rejects_stereo_edition_and_uses_exact_isrc(monkeypatch):
+def test_apple_album_retry_rejects_wrong_position_and_uses_exact_isrc(monkeypatch):
     from mornye.extensions import provider
 
     fake = MagicMock()
     source = {"number": 4, "track_number": 4, "title": TRACK["name"], "artist": TRACK["artists"],
               "album": TRACK["album_name"], "isrc": TRACK["isrc"], "duration_ms": TRACK["duration_ms"]}
-    stereo = {**TRACK, "track_number": 4, "audio_modes": "STEREO"}
+    wrong_position = {**TRACK, "track_number": 3, "audio_modes": "STEREO"}
     wrong = {**TRACK, "id": "1756487773", "isrc": "ITM382400153",
              "external_urls": TRACK["external_urls"].replace("1756487772", "1756487773")}
     correct = {**TRACK, "id": "1756487774",
                "external_urls": TRACK["external_urls"].replace("1756487772", "1756487774")}
-    fake.get_album.return_value = {"id": "1756487771", "name": TRACK["album_name"], "tracks": [stereo]}
+    fake.get_album.return_value = {"id": "1756487771", "name": TRACK["album_name"], "tracks": [wrong_position]}
     fake._call.return_value = [wrong, correct]
     monkeypatch.setattr(provider, "JSExtensionProvider", lambda *args, **kwargs: fake)
     monkeypatch.setattr(ms.provider_limits, "until", lambda _: 0)
@@ -228,3 +228,45 @@ def test_apple_album_retry_rejects_stereo_edition_and_uses_exact_isrc(monkeypatc
     assert resolved["id"] == TRACK["id"]
     assert resolved["external_urls"] == "https://music.apple.com/it/album/release/1756487771?i=1756487772"
     fake._call.assert_not_called()
+
+
+def test_fashion_rejects_featured_artist_and_resolves_native_italian_album(monkeypatch, caplog):
+    import asyncio
+    import logging
+
+    from mornye.extensions import provider
+
+    fake = MagicMock()
+    fashion = {"number": 4, "track_number": 4, "title": "FASHION (feat. ANNA, Lazza, Tony Effe & Benny Benassi)",
+               "artist": "Drillionaire", "album": "10", "isrc": "ITUM72301010", "duration_ms": 180000}
+    artist = {"id": "1244906381", "type": "artists", "name": fashion["title"],
+              "artist": "Tony Effe", "url": "https://music.apple.com/it/artist/tony-effe/1244906381"}
+    assert not ms._pick_apple_music_url([artist], fashion["title"], fashion["artist"], "track", permissive=True)
+    bare = {"id": artist["id"], "title": fashion["title"], "artist": fashion["artist"]}
+    assert not ms._pick_apple_music_url([bare], fashion["title"], fashion["artist"], "track", permissive=True)
+    fake.get_track.return_value = artist
+    assert ms._apple_confirm_entity(fake, bare, "track") is None
+    fake.get_track.reset_mock()
+    typed = {"id": "1694363425", "type": "songs", "title": fashion["title"], "artist": fashion["artist"]}
+    assert ms._pick_apple_music_url([artist, typed], fashion["title"], fashion["artist"], "track",
+                                    permissive=True) == "https://music.apple.com/us/song/release/1694363425"
+
+    fake.check_availability.return_value = {"available": True, "track_id": artist["id"],
+                                          "prepared_context": {"track": artist}}
+    fake._call.return_value = [artist]
+    fake.get_album.return_value = {
+        "id": "1694363174", "type": "albums", "name": "10",
+        "url": "https://music.apple.com/it/album/10/1694363174",
+        "tracks": [{**typed, "isrc": fashion["isrc"], "trackNumber": 4, "duration_ms": 198000}],
+    }
+    monkeypatch.setattr(provider, "JSExtensionProvider", lambda *args, **kwargs: fake)
+    monkeypatch.setattr(ms.provider_limits, "until", lambda _: 0)
+    monkeypatch.setattr(ms.logger, "propagate", True)
+    caplog.set_level(logging.INFO, logger="proxi-library")
+    result = asyncio.run(ms._resolve_apple_music_url(
+        fashion["title"], fashion["artist"], "track", album=fashion["album"], isrc=fashion["isrc"],
+        duration_ms=fashion["duration_ms"], metadata=fashion, apple_album_url=fake.get_album.return_value["url"],
+    ))
+    assert result == "https://music.apple.com/it/album/10/1694363174?i=1694363425"
+    fake.get_track.assert_not_called()
+    assert "id=1694363425 entity=track storefront=it" in caplog.text

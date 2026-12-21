@@ -776,3 +776,70 @@ def test_apple_album_delivery_failure_retries_confirmed_public_track_once(monkey
     assert attempt["confirmed"] and attempt["tracks"][4]["code"] == "confirmed_unavailable"
     assert "apple:track:204" in caplog.text and "dolby-atmos" in caplog.text
     assert "secret.invalid" not in caplog.text and "token=hidden" not in caplog.text
+
+
+def test_flac_apple_catalog_retry_keeps_hires_and_uses_verified_track(monkeypatch, tmp_path):
+    original = "https://open.spotify.com/track/0000000000000000000004"
+    apple_url = "https://music.apple.com/it/album/10/1694363174?i=1694363425"
+    candidate = _sample_candidate(original)
+    candidate["preview"].update(artist="Drillionaire", title="FASHION", album="10")
+    candidate["preview"]["tracks"][0].update(number=4, title="FASHION", artist="Drillionaire", isrc="ITUM72301010")
+    calls = []
+    _install_fake_mornye(monkeypatch, calls, [
+        {"failed": [SimpleNamespace(provider="apple", source=original,
+                                    reason="No matching Apple Music recording available")]},
+        {"create_file": "04 FASHION.flac"},
+    ])
+    monkeypatch.setattr(ms, "_finalize_flac_results", lambda files, *_: {4: files[0]})
+
+    async def resolve(title, artist, kind, **metadata):
+        assert (title, artist, kind) == ("FASHION", "Drillionaire", "track")
+        assert metadata["isrc"] == "ITUM72301010" and metadata["quality"] == "HI_RES_LOSSLESS"
+        return apple_url
+
+    monkeypatch.setattr(ms, "_resolve_apple_music_url", resolve)
+    saved = asyncio.run(ms.download_mornye(candidate, [4], tmp_path / "music", "flac", _DummyReporter()))
+    assert len(saved) == 1
+    assert [call["sources"] for call in calls] == [[original], [apple_url]]
+    assert [call["quality"] for call in calls] == ["HI_RES_LOSSLESS", "HI_RES_LOSSLESS"]
+    assert calls[-1]["services"] == ["apple"]
+    assert not calls[-1]["allow_fallback"] and calls[-1]["transcode_to"] is None
+
+
+@pytest.mark.parametrize(("store", "alternate", "recovered"), [("us", "it", True), ("it", "us", False)])
+def test_atmos_apple_storefront_retries_same_id_once(monkeypatch, tmp_path, store, alternate, recovered):
+    origin = f"https://music.apple.com/{store}/song/fashion/1694363425"
+    alternative = origin.replace(f"/{store}/song/", f"/{alternate}/song/")
+    calls = []
+    error = "Track not available in this storefront"
+    _install_fake_mornye(monkeypatch, calls, [
+        {"failed": [SimpleNamespace(provider="amazon", source=origin, reason="HTTP 404")]},
+        {"failed": [SimpleNamespace(provider="apple", source=origin, reason=error)]},
+        ({"create_file": "01 Atmos Track.m4a"} if recovered else
+         {"failed": [SimpleNamespace(provider="apple", source=alternative, reason=error)]}),
+    ])
+    run = ms.download_mornye(_sample_candidate(origin), [1], tmp_path / "music", "atmos", _DummyReporter())
+    if recovered:
+        assert len(asyncio.run(run)) == 1
+    else:
+        with pytest.raises(RuntimeError):
+            asyncio.run(run)
+    assert [call["sources"] for call in calls] == [[origin], [origin], [alternative]]
+
+
+def test_flac_native_storefront_retry_keeps_hires(monkeypatch, tmp_path):
+    origin = "https://music.apple.com/it/song/fashion/1694363425"
+    alternate = "https://music.apple.com/us/song/fashion/1694363425"
+    calls = []
+    _install_fake_mornye(monkeypatch, calls, [
+        {"failed": [SimpleNamespace(provider="apple", source=origin, reason="Track not available in this storefront")]},
+        {"create_file": "01 Atmos Track.flac"},
+    ])
+    monkeypatch.setattr(ms, "_finalize_flac_results", lambda files, *_: {1: files[0]})
+    saved = asyncio.run(ms.download_mornye(
+        _sample_candidate(origin), [1], tmp_path / "music", "flac", _DummyReporter(),
+        flac_providers=["ext:apple-music"],
+    ))
+    assert len(saved) == 1
+    assert [call["sources"] for call in calls] == [[origin], [alternate]]
+    assert [call["quality"] for call in calls] == ["HI_RES_LOSSLESS", "HI_RES_LOSSLESS"]

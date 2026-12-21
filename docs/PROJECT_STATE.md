@@ -319,3 +319,9 @@ python -m app.services.repair_album_tags --apply /tmp/thasup-report.json
 ```
 
 Suite completa Docker isolata con 312 test Python e 15 Node superati. Dopo gli ultimi ritocchi sono passati anche i gruppi mirati Apple, Amazon, FLAC e riparazione alias. La riparazione è stata applicata soltanto a fixture FLAC e M4A.
+
+## Tipo entità e storefront Apple Music · baseline 23713ad
+
+La risoluzione Apple richiede un tipo entità coerente con il riferimento pubblico o verificato dal catalogo. Il primo tentativo conserva lo storefront risolto. Dopo una mancata disponibilità a catalogo, il riferimento pubblico può essere ritentato una volta nell'altro storefront tra Italia e Stati Uniti con lo stesso ID. Quando la ricerca traccia si esaurisce, una riga univoca per titolo, disco e posizione nell'album nativo può fornire il riferimento `?i=`, anche con durata diversa o marker Atmos assente. I log riportano ID pubblico, tipo e storefront. La pipeline Atmos continua a controllare JOC dopo il trasferimento. FLAC può riprovare presso Apple allo stesso livello qualitativo dopo un errore di associazione del catalogo, prima di passare a Lossless.
+
+Verifica Docker isolata con 317 test Python e 15 Node superati. I test mirati coprono l'ID artista spurio, la durata divergente, il mantenimento del primo storefront, un solo cambio US↔IT e il recupero FLAC allo stesso tier.

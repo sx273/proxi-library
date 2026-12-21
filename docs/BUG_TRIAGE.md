@@ -592,3 +592,5 @@ Stati ammessi: da verificare, confermato, parziale, corretto, falso positivo, su
 
 - FASHION · la mancata consegna e una conferma di indisponibilità Atmos producono esiti separati. La fixture verifica il rifiuto della variante stereo e la richiesta individuale dopo il tentativo album. I log di produzione restano necessari per stabilire quale ramo interessa FASHION.
 - Alias thasup · normalizzazione in scrittura su FLAC e M4A. La riparazione delle copie esistenti riusa rapporto, backup e verifica dei pacchetti. Le librerie di produzione restano da elaborare tramite la CLI.
+
+- FASHION · la fixture riproduce l'ID artista Apple restituito al posto di un ID traccia. La risoluzione scarta l'entità incompatibile, prosegue la ricerca e può ancorare la traccia all'album nativo italiano. Il trasferimento reale resta da verificare.
