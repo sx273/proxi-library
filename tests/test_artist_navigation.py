@@ -343,7 +343,8 @@ def test_store_refresh_and_artist_hero_mobile_and_desktop():
                 await follow.wait_for()
                 follow_before = await follow.bounding_box()
                 assert abs(follow_before["x"] + follow_before["width"] / 2 - width / 2) < 1
-                assert follow_before["y"] >= heading["y"] + heading["height"]
+                name = await hero.locator(".artist-name-text").bounding_box()
+                assert 0 < follow_before["y"] - (name["y"] + name["height"]) <= 15
                 picture.set()
                 await page.wait_for_function("document.querySelector('.artist-portrait')?.naturalWidth > 0")
                 assert await hero.bounding_box() == before
@@ -387,6 +388,9 @@ def test_store_refresh_and_artist_hero_mobile_and_desktop():
                 await hero.locator(".artist-portrait-fallback").wait_for()
                 await hero.get_by_role("heading", name=OTHER["name"]).wait_for()
                 assert await hero.locator(".artist-logo").count() == 0
+                name = await hero.locator(".artist-name-text").bounding_box()
+                follow_fallback = await hero.get_by_role("button", name="Segui +").bounding_box()
+                assert 0 < follow_fallback["y"] - (name["y"] + name["height"]) <= 15
                 assert not await page.locator("#toast").evaluate("(e) => e.classList.contains('visible')")
                 assert await hero.bounding_box() == before
                 if screenshots:

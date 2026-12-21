@@ -165,7 +165,7 @@ body[data-screen="artist-page"] > .topbar { display: none; }
   object-fit: contain;
   filter: drop-shadow(0 2px 8px #0008);
 }
-.artist-name-text { transition-property: none; }
+.artist-name-text { align-self: end; transition-property: none; }
 .artist-name.has-logo .artist-name-text { opacity: 0; }
 @media (prefers-reduced-motion: no-preference) {
   .artist-logo { animation: artist-logo-in .22s ease-out both; }
