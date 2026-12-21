@@ -28,7 +28,7 @@ from app.services.timing import timed
 from app.services import provider_limits
 from app.services import amazon_edition, atmos_outcomes, library_intelligence as intelligence, tidal_edition
 from app.services.audio_publication import Publication, recording_identity, title_variant, write_journal
-from app.services.album_tags import apply_album_tags, canonical_edition, edition_fields, match_edition_tracks
+from app.services.album_tags import AtmosIdentityError, apply_album_tags, canonical_edition, edition_fields, match_edition_tracks
 from app.services.atmos_container import audio_packet_hash, finalize_container
 from app.services.atmos_validation import _run as _run_audio_tool, validate_atmos_file
 
@@ -1454,7 +1454,20 @@ def _match_atmos_successes(
             else:
                 track = match_edition_tracks([src], tracks, bound=True)[src]
         except (ValueError, OSError) as exc:
-            reporter.log(f"Risultato Atmos ignorato: {exc}")
+            if isinstance(exc, AtmosIdentityError):
+                def public(text):
+                    return re.sub(r"https?://\S+", "[URL]", str(text))[:160]
+                metadata = {k: public(v) if isinstance(v, str) else v for k, v in exc.metadata.items()}
+                choices = [{"number": tr["number"], "title": public(tr["title"]),
+                            "artist": public(tr.get("artist", "")),
+                            "isrc": intelligence.describe(tr)["isrc"],
+                            "duration_ms": intelligence.describe(tr)["duration"]}
+                           for tr in tracks if tr["number"] in pending]
+                diagnostic = json.dumps({"file": metadata, "pending": choices}, ensure_ascii=False)
+                reporter.log(f"Atmos non associato: {diagnostic}")
+                logger.info("Atmos non associato: %s", diagnostic)
+            else:
+                reporter.log(f"Risultato Atmos ignorato: {exc}")
             if rejected is not None:
                 title = re.sub(r"^\d+(?:-\d+)?[. _-]+", "", path.stem)
                 numbers = [t["number"] for t in tracks if intelligence.normalized(t["title"]) ==
@@ -3385,9 +3398,12 @@ async def download_mornye(
                      and not (resume == "ext:apple-music" and getattr(reporter, "automatic_resume", False) is True)
                      else 0)
             providers = ATMOS_SERVICES[start:]
-            for provider in providers:
+            plan = [(provider, None) for provider in providers]
+            for attempt_index, (provider, only_number) in enumerate(plan):
                 if not pending:
                     break
+                if only_number is not None and only_number not in pending:
+                    continue
                 scope = _signed_session_scope(provider)
                 tidal = provider == "ext:tidal-web"
                 apple = provider == "ext:apple-music"
@@ -3414,7 +3430,9 @@ async def download_mornye(
                         wait_for_apple = True
                         break
                     continue
-                if last_missing is not None:
+                if only_number is not None:
+                    reporter.log(f"{provider}: richiesta individuale della traccia {only_number}")
+                elif last_missing is not None:
                     reporter.log(f"Fallback su {provider}: {last_missing}")
                     logger.info("Atmos job=%s fallback=%s motivi=%s", job_id, provider, last_missing)
                 if observe := getattr(reporter, "select_atmos_provider", None):
@@ -3430,7 +3448,11 @@ async def download_mornye(
                     attempt_tracks = selected_tracks
                     sources = list(urls)
                     use_album_source = download_all_album and not published
-                    if apple and kind == "album" and album_url and (published or already):
+                    if only_number is not None:
+                        attempt_tracks = [tr for tr in selected_tracks if tr["number"] == only_number]
+                        sources = [track_sources[only_number]]
+                        use_album_source = False
+                    elif apple and kind == "album" and album_url and (published or already):
                         attempt_tracks = [tr for tr in selected_tracks if tr["number"] in pending]
                         sources = [album_url]
                         use_album_source = True
@@ -3463,10 +3485,10 @@ async def download_mornye(
                                     duration_ms=meta.get("duration_ms") or 0,
                                     metadata={key: meta[key] for key in ("explicit", "version") if key in meta},
                                 )
-                                if resolved and (use_album_source or not (published or individual_only)
+                                if resolved and (use_album_source or not (published or individual_only or only_number is not None)
                                                  or _atmos_track_reference(resolved)):
                                     sources[i] = resolved
-                    if not use_album_source and (published or individual_only):
+                    if not use_album_source and (published or individual_only or only_number is not None):
                         refs = [_atmos_track_reference(url) for url in sources]
                         if len(set(refs)) != len(refs):
                             sources = [track_sources[tr["number"]] for tr in attempt_tracks]
@@ -3567,8 +3589,9 @@ async def download_mornye(
                             number = matches[0]
                     if number is not None and not native_events.get(str(number), {}).get("issue"):
                         individual.setdefault(number, []).append(atmos_outcomes.classify(failure.reason))
-                missing = {n: rejected.get(n) or ",".join(i["code"] for i in individual.get(n, [])) or "unknown"
-                           for n in sorted(pending)}
+                missing = {n: rejected.get(n) or ",".join(i["code"] for i in individual.get(n, []))
+                           or ((last_missing or {}).get(n) if only_number is not None and n != only_number else None)
+                           or "unknown" for n in sorted(pending)}
                 last_missing = missing
                 requested = sorted(t["number"] for t in (album_tracks if use_album_source else attempt_tracks))
                 transfers = getattr(reporter, "native_transfers", None)
@@ -3612,6 +3635,15 @@ async def download_mornye(
                     if apple and deadline and kind == "album" and (published or already):
                         wait_for_apple = True
                         break
+                elif only_number is None and kind == "album" and (use_album_source or len(attempt_tracks) > 1) and (
+                        confirmed or individual or getattr(report, "succeeded", None)):
+                    # A batch receipt may omit a track or report a file that cannot be
+                    # associated. Try each unresolved native reference once in isolation.
+                    retry = [(provider, tr["number"]) for tr in attempt_tracks
+                             if tr["number"] in pending and tr["number"] in track_sources
+                             and (missing[tr["number"]] in {"unknown", "identity", "ambiguous_identity"}
+                                  or (tr["number"] in confirmed and tr["number"] not in rejected))]
+                    plan[attempt_index + 1:attempt_index + 1] = retry
             note_outcome = getattr(reporter, "note_atmos_outcome", None)
             if note_outcome is not None and (pending or attempts):
                 note_outcome(atmos_outcomes.aggregate(attempts, ATMOS_SERVICES, single=kind == "track"))

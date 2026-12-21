@@ -62,6 +62,8 @@ def test_partial_atmos_album_never_uses_tidal(monkeypatch, tmp_path):
             candidate["atmos_evidence"] = {"observations": []}
             return SimpleNamespace(succeeded=[], failed=[]), []
         assert name == "ext:amazon"
+        if [t["number"] for t in kwargs["selected_tracks"]] == [2]:
+            return SimpleNamespace(succeeded=[], failed=[]), []
         path = kwargs["tmp_path"] / "1.m4a"
         path.write_text(name)
         return SimpleNamespace(succeeded=[SimpleNamespace(file_path=path)], failed=[]), [path]
@@ -78,7 +80,8 @@ def test_partial_atmos_album_never_uses_tidal(monkeypatch, tmp_path):
     reporter.mornye_verification_paused.return_value = False
     saved = asyncio.run(ms.download_mornye(candidate, [1, 2], tmp_path, "atmos", reporter))
     assert len(saved) == 1
-    assert seen == [("ext:amazon", [original]), ("ext:apple-music", [original])]
+    assert seen == [("ext:amazon", [original]), ("ext:amazon", [tracks[1]["url"]]),
+                    ("ext:apple-music", [original])]
 
 
 def test_effective_id_is_bound_to_the_actual_finished_file(monkeypatch, tmp_path):

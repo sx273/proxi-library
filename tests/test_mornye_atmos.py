@@ -453,7 +453,7 @@ def test_atmos_publication_after_fallbacks(monkeypatch, tmp_path, outcome, count
     assert set(map(Path, saved)) == set(library.rglob("*.m4a"))
     assert all(Path(path).with_suffix(".lrc").read_text().strip() == "[00:10.99]Parola" for path in saved)
     assert [int(key) for key, ok, _ in reporter.finished if ok] == list(range(1, count + 1))
-    assert len(calls) == (1 if outcome == "complete" else 2)
+    assert calls == (["ext:amazon"] if outcome == "complete" else ["ext:amazon", "ext:amazon", "ext:apple-music"])
 
     index = ms.intelligence.LibraryIndex(
         tmp_path / "library.sqlite", lambda: [library], lambda parts: ("", "", parts[-1]),
@@ -645,3 +645,83 @@ def test_atmos_title_conflict_rejected_even_with_matching_isrc(monkeypatch, tmp_
         tags={"title": [f"Getting Older ({variant})"], "isrc": [track["isrc"]]}))
     report = SimpleNamespace(succeeded=[SimpleNamespace(file_path=path)])
     assert ms._match_atmos_successes(report, tmp_path, [track], {1}, "album", _DummyReporter()) == {}
+
+
+@pytest.mark.parametrize("recover", [False, True])
+def test_atmos_featured_credits_and_individual_retry_keep_published_track(monkeypatch, tmp_path, caplog, recover):
+    candidate = _sample_candidate()
+    candidate["kind"] = "album"
+    album_url = "https://open.spotify.com/album/0000000000000000000001"
+    candidate["item"]["album_url"] = album_url
+    candidate["preview"].update(title="10", album="10", artist="Drillionaire")
+    tracks = [
+        {"number": 4, "title": "FASHION (feat. ANNA, Lazza, Tony Effe & Benny Benassi)", "artist": "Drillionaire",
+         "isrc": "ITABC2300004", "duration_ms": 180000, "url": "https://open.spotify.com/track/0000000000000000000004"},
+        {"number": 8, "title": "CHIAMA (feat. Capo Plaza & Salmo)", "artist": "Drillionaire",
+         "isrc": "ITABC2300008", "duration_ms": 200000, "url": "https://open.spotify.com/track/0000000000000000000008"},
+    ]
+    candidate["preview"]["tracks"] = tracks
+    monkeypatch.setattr(ms, "_ensure_valid_registry_settings", lambda: None)
+    monkeypatch.setattr(ms, "suspended_sources", lambda _: {"sources": []})
+    calls, validated = [], []
+
+    async def download(**kwargs):
+        provider = kwargs["services"][0]
+        numbers = [track["number"] for track in kwargs["selected_tracks"]]
+        calls.append((provider, kwargs["urls"], numbers))
+        if provider == "ext:amazon" and numbers == [4, 8]:
+            files = [kwargs["tmp_path"] / name for name in ("04 - FASHION.m4a", "08 - incongruente.m4a")]
+            for file in files:
+                file.write_bytes(b"fixture")
+            return SimpleNamespace(succeeded=[SimpleNamespace(file_path=file) for file in files]), files
+        assert numbers == [8]
+        if provider == "ext:amazon" and recover:
+            path = kwargs["tmp_path"] / "08 - CHIAMA.m4a"
+            path.write_bytes(b"fixture")
+            return SimpleNamespace(succeeded=[SimpleNamespace(file_path=path)]), [path]
+        return SimpleNamespace(failed=[SimpleNamespace(reason="HTTP 404", source=tracks[1]["url"])]), []
+
+    def audio(path):
+        good = path.name.startswith("04")
+        tags = {"title": ["FASHION" if good else "CHIAMA"], "artist": [
+            "Drillionaire, ANNA, Lazza, Tony Effe & Benny Benassi" if good else
+            "Drillionaire, Capo Plaza & Salmo" if path.name.endswith("CHIAMA.m4a") else "Altro artista"],
+            "album": ["10"], "tracknumber": ["4" if good else "8"],
+            "isrc": ["ITABC2400004" if good else "ITABC2400008"]}
+        return SimpleNamespace(tags=tags, info=SimpleNamespace(length=180 if good else 200))
+
+    def finalize(path):
+        validated.append(path.name)
+        return path
+
+    monkeypatch.setattr(ms, "_run_mornye_download_request", download)
+    monkeypatch.setattr("app.services.album_tags.mutagen.File", audio)
+    monkeypatch.setattr(ms, "_finalize_atmos_track", finalize)
+    caplog.set_level(logging.INFO, logger="proxi-library")
+    reporter = _DummyReporter()
+    saved = asyncio.run(ms.download_mornye(candidate, [4, 8], tmp_path, "atmos", reporter))
+    assert len(saved) == (2 if recover else 1)
+    assert validated == (["04 - FASHION.m4a", "08 - CHIAMA.m4a"] if recover else ["04 - FASHION.m4a"])
+    expected = [
+        ("ext:amazon", [album_url], [4, 8]),
+        ("ext:amazon", [tracks[1]["url"]], [8]),
+    ]
+    if not recover:
+        expected.append(("ext:apple-music", [album_url], [8]))
+    assert calls == expected
+    assert "Atmos non associato" in caplog.text and "ITABC2400008".lower() in caplog.text
+    assert "duration_ms" in caplog.text and "Altro artista" in caplog.text
+
+
+@pytest.mark.parametrize(("position", "duration"), [("3", 180), ("4", 183)])
+def test_atmos_isrc_change_requires_consistent_position_and_duration(monkeypatch, tmp_path, position, duration):
+    from app.services.album_tags import match_edition_tracks
+
+    path = tmp_path / "04 - FASHION.m4a"
+    track = {"number": 4, "title": "FASHION (feat. ANNA)", "artist": "Drillionaire",
+             "isrc": "ITABC2300004", "duration_ms": 180000}
+    monkeypatch.setattr("app.services.album_tags.mutagen.File", lambda _: SimpleNamespace(
+        tags={"title": ["FASHION"], "artist": ["Drillionaire, ANNA"], "tracknumber": [position],
+              "isrc": ["ITABC2400004"]}, info=SimpleNamespace(length=duration)))
+    with pytest.raises(ValueError, match="non associabile"):
+        match_edition_tracks([path], [track])

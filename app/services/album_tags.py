@@ -153,10 +153,31 @@ def canonical_edition(index, candidate):
     return edition
 
 
+def _atmos_title(title):
+    return _track_key(library.FEATURE.sub("", library.BRACKET_FEATURE.sub("", title)))
+
+
+def _primary_artist(artist):
+    return _track_key(re.split(r"\s*[,;]\s*", library.FEATURE.sub("", artist), maxsplit=1)[0])
+
+
+def _atmos_position(value):
+    first = value[0] if isinstance(value, list) and value else value
+    if isinstance(first, tuple):
+        first = first[0] if first else None
+    return library.positive(_text(first).split("/", 1)[0])
+
+
+class AtmosIdentityError(ValueError):
+    def __init__(self, path, metadata):
+        super().__init__(f"Traccia non associabile con certezza all’edizione selezionata: {path.name}")
+        self.metadata = metadata
+
+
 def match_edition_tracks(
     paths: list[Path], tracks: list[dict], *, bound: bool = False
 ) -> dict[Path, dict]:
-    """Associate Atmos files before container validation, without positional guesses."""
+    """Associate Atmos files before container validation using independent recording evidence."""
     matched = {}
     used = set()
     for path in paths:
@@ -167,58 +188,74 @@ def match_edition_tracks(
         tags = audio.tags if audio is not None and audio.tags is not None else {}
         mp4 = isinstance(audio, MP4)
         title = _text((tags.get("©nam") if mp4 else None) or tags.get("title"))
-        artist = _track_key(_text((tags.get("©ART") if mp4 else None) or tags.get("artist")))
+        artist = _text((tags.get("©ART") if mp4 else None) or tags.get("artist"))
         album_title = _text((tags.get("©alb") if mp4 else None) or tags.get("album"))
         album = _track_key(re.sub(r"\s*\[explicit\]$", "", album_title, flags=re.I))
         isrc = _key(_text((tags.get("----:com.apple.iTunes:ISRC") if mp4 else None) or tags.get("isrc")))
-        name = re.sub(r"^\d+(?:-\d+)?[. _-]+", "", path.stem)
-        by_isrc = [t for t in tracks if isrc and isrc in (_key(t.get("isrc") or ""), t.get("amazon_isrc"))]
-        by_title = [t for t in tracks if title and _track_key(title) == _track_key(t["title"])]
-        by_filename = [t for t in tracks if _track_key(name) == _track_key(t["title"])]
-        strong = by_isrc[0] if len(by_isrc) == 1 and by_isrc[0] in by_title else None
-        # As in newEngine, narrow ambiguous IDs by title then filename.
-        # A conflicting known title cannot be repaired by the filename.
-        candidates = by_isrc or by_title or by_filename or (tracks if bound and not title else [])
-        if by_title:
-            candidates = [t for t in candidates if t in by_title]
-        if by_filename and strong is None:
-            candidates = [t for t in candidates if t in by_filename]
-
+        prefix = re.match(r"^(?:(\d+)-)?(\d+)[. _-]+", path.stem)
+        name = path.stem[prefix.end():] if prefix else path.stem
+        number = _atmos_position(tags.get("trkn") or tags.get("tracknumber") or tags.get("track_number"))
+        disc = _atmos_position(tags.get("disk") or tags.get("discnumber"))
+        if prefix:
+            number = number or int(prefix[2])
+            disc = disc or (int(prefix[1]) if prefix[1] else 0)
         duration = library.duration_ms(getattr(getattr(audio, "info", None), "length", 0), 1000)
-        compatible = []
-        for track in candidates:
-            expected_artist = _track_key(track.get("artist") or "")
-            expected_album = _track_key(re.sub(r"\s*\[explicit\]$", "", track.get("album") or "", flags=re.I))
-            expected_isrc = _key(track.get("isrc") or "")
+        actual_release = library.mbid(_text(tags.get(
+            "----:com.apple.iTunes:MusicBrainz Album Id" if mp4 else "musicbrainz_albumid")))
+        references = {ref for key in ("purl", "website", "source_url", "url")
+                      if (ref := library.reference(_text(tags.get(key)), "track"))}
+
+        known_isrc = bool(isrc and any(isrc == _key(track.get(key) or "")
+                                       for track in tracks for key in ("isrc", "amazon_isrc")))
+        ranked = []
+        for track in tracks:
+            expected = library.describe(track)
+            expected_title = _atmos_title(track["title"])
+            bare_title = re.sub(r"^\d+(?:-\d+)?[. _-]+", "", title)
+            title_matches = bool(title and _atmos_title(bare_title) == expected_title)
+            filename_matches = _atmos_title(name) == expected_title
             variant = title_variant(track["title"])
-            if title and track not in by_title:
-                # A numbered native title is also used as a filename by Mornye.
-                bare = re.sub(r"^\d+(?:-\d+)?[. _-]+", "", title)
-                if track not in by_filename or _track_key(bare) != _track_key(track["title"]):
+            if (title and (not title_matches or title_variant(library.BRACKET_FEATURE.sub("", title)) != variant)
+                    or (title_variant(name) and title_variant(name) != variant)):
+                continue
+            if album and track.get("album") and title_variant(album_title) != title_variant(track["album"]):
+                continue
+            if actual_release and expected["release"] and actual_release != expected["release"]:
+                continue
+            expected_isrcs = {_key(track.get(key) or "") for key in ("isrc", "amazon_isrc")}
+            strong_isrc = bool(isrc and isrc in expected_isrcs)
+            provider_ref = bool(references.intersection(expected["references"]))
+            artist_matches = bool(artist and _primary_artist(artist) == _primary_artist(track.get("artist") or ""))
+            position = (number == (expected["track"] or track["number"])
+                        and not (disc and expected["disc"] and disc != expected["disc"]))
+            duration_matches = bool(duration and expected["duration"] and abs(duration - expected["duration"]) <= 2000)
+            if known_isrc and not strong_isrc:
+                continue
+            if isrc and any(expected_isrcs) and not strong_isrc:
+                expected_album = _track_key(re.sub(r"\s*\[explicit\]$", "", track.get("album") or "", flags=re.I))
+                if not (title_matches and artist_matches and position and duration_matches
+                        and (not album or album == expected_album)):
                     continue
-            if title_variant(name) and title_variant(name) != variant:
+            if strong_isrc and title_matches:
+                rank = 5
+            elif provider_ref and (title_matches or filename_matches):
+                rank = 4
+            elif title_matches and artist_matches and position and duration_matches:
+                rank = 3
+            elif artist and track.get("artist") and not artist_matches:
                 continue
-            if album and expected_album and title_variant(album_title) != title_variant(track["album"]):
+            elif strong_isrc or title_matches:
+                rank = 2 if filename_matches else 1
+            elif filename_matches or (bound and not title):
+                rank = 1
+            else:
                 continue
-            if track is not strong and artist and expected_artist and artist != expected_artist:
-                continue
-            expected_release = library.describe(track)["release"]
-            actual_release = library.mbid(_text(tags.get(
-                "----:com.apple.iTunes:MusicBrainz Album Id" if mp4 else "musicbrainz_albumid")))
-            if expected_release and actual_release and expected_release != actual_release:
-                continue
-            if isrc and expected_isrc and isrc not in (expected_isrc, track.get("amazon_isrc")):
-                expected_duration = library.describe(track)["duration"]
-                # A stereo/Atmos ISRC change needs independent recording
-                # evidence from the delivered file.
-                if not (track in by_title and artist and artist == expected_artist and
-                        (not album or album == expected_album) and duration and expected_duration and
-                        abs(duration - expected_duration) <= 2000):
-                    continue
-            compatible.append(track)
-        candidates = compatible
+            ranked.append((rank, track))
+
+        best = max((rank for rank, _ in ranked), default=0)
+        candidates = [track for rank, track in ranked if rank == best]
         if len(candidates) != 1 or candidates[0]["number"] in used:
-            raise ValueError(f"Traccia non associabile con certezza all’edizione selezionata: {path.name}")
+            raise AtmosIdentityError(path, {"title": title, "artist": artist, "isrc": isrc, "duration_ms": duration})
         track = candidates[0]
         used.add(track["number"])
         matched[path] = track

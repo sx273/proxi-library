@@ -178,19 +178,19 @@ def test_atmos_reconciliation(monkeypatch, tmp_path, case):
         elif suspend:
             failed.append(DownloadFailure(provider=provider, reason="verification paused"))
         else:
-            assert len(list(library.rglob("*.m4a"))) == 16 - len(missing)
+            assert len(list(library.rglob("*.m4a"))) >= 16 - len(missing)
 
         async def deliver(n):
             await asyncio.sleep(0)
             no_delivery = (case == "tidal_last" and provider in {"ext:amazon", "apple"}
                            or case == "apple_paused" and provider == "ext:amazon")
-            if (suspend or no_delivery or (first and case == "partial")) and n in missing:
+            if (suspend or no_delivery or (provider == "ext:amazon" and case == "partial")) and n in missing:
                 return
             path = config.output.directory / f"{n:02} - {TITLES[n-1].replace(' ', '_')}.m4a"
             shutil.copyfile(plain, path)
             if n in (1, 3, 15):
                 audio = MP4(path)
-                audio["©nam"] = [TITLES[n-1] + (" (Live)" if case == "invalid" and first and n == 3 else "")]
+                audio["©nam"] = [TITLES[n-1] + (" (Live)" if case == "invalid" and provider == "ext:amazon" and n == 3 else "")]
                 audio["©ART"] = ["Billie Eilish"]
                 audio["©alb"] = [album]
                 audio["----:com.apple.iTunes:ISRC"] = [f"USABC22000{n:02}".encode()]
@@ -297,6 +297,14 @@ def test_atmos_reconciliation(monkeypatch, tmp_path, case):
     expected = [("ext:amazon", numbers)]
     if case in {"pause", "exhausted", "apple_paused"}:
         expected.extend(("ext:amazon", [n]) for n in (missing[:1] if case == "exhausted" else missing))
+    if case in {"partial", "tidal_last"}:
+        expected.extend(("ext:amazon", [n]) for n in missing)
+    if case == "invalid":
+        expected.append(("ext:amazon", [3]))
+    if case == "apple_paused":
+        expected.extend(("ext:amazon", [n]) for n in missing)
     if case in {"partial", "invalid", "apple_paused", "tidal_last"}:
         expected.append(("apple", numbers))
+    if case == "tidal_last":
+        expected.extend(("apple", [n]) for n in missing)
     assert calls == expected

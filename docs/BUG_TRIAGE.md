@@ -587,3 +587,5 @@ Stati ammessi: da verificare, confermato, parziale, corretto, falso positivo, su
 - Logo artista · il candidato Apple unico con nome esatto può essere usato anche con discografie divergenti. Le cache negative precedenti vengono rivalutate. Il crossfade usa blur e opacità, con filtro disattivato al termine sul logo.
 
 - Coda 409 dopo rimozione · riprodotta in fixture la divergenza fra pubblicazione verificata in SQLite e ownership prima dell'aggiornamento dell'indice. Preview, aggiornamento dello sheet e submit usano la stessa evidenza. Verificati anche i retry di un sottoinsieme e i vecchi file fuori libreria. Il ramo scattato nel caso Drillionaire reale va letto dal log `Conflitto coda branch=` alla prossima occorrenza.
+
+- Atmos Drillionaire · riprodotte con fixture le divergenze di featuring e ISRC al momento dell'associazione. Verificati la pubblicazione parziale, il tentativo individuale prima del fallback e lo stop quando non restano tracce mancanti. La disponibilità reale di FASHION e CHIAMA presso i provider resta da verificare.

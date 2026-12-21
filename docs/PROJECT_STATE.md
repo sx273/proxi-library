@@ -300,3 +300,9 @@ La preview e la conferma consultano l'evidenza SQLite delle pubblicazioni quando
 I 409 strutturati e i log riportano ramo, job, stato, visibilità, numero e titolo. Il percorso di pubblicazione è relativo alla libreria. Lo sheet aggiorna tick e selezione se una traccia viene pubblicata tra la preview e la conferma.
 
 Suite isolata superata con 303 test Python e 15 Node. La fixture HTTP verifica le tre mancanti dopo la rimozione, il dettaglio delle due classi di conflitto e l'aggiornamento dell'ownership mentre l'indice è ancora in ritardo.
+
+## Associazione dei file Atmos · baseline 907a7dd
+
+L'associazione usa il titolo al netto dei featuring e accetta crediti estesi dell'artista principale. Un ISRC diverso richiede conferme indipendenti da titolo, artista, posizione e durata. Un file non associato produce un riepilogo di tag e candidati pendenti. Dopo aver pubblicato i file validati, il ciclo prova individualmente le tracce irrisolte con riferimenti univoci presso lo stesso provider. Si ferma quando la selezione è completa e continua a rispettare le sospensioni. I controlli JOC e dec3 restano quelli della pipeline Atmos.
+
+Suite completa Docker isolata con 307 test Python e 15 Node superati. Il controllo mirato finale ha superato 147 test Python, inclusi lo stop dopo il recupero individuale e il rifiuto di crediti, posizione o durata incompatibili. Le fixture simulano le risposte dei provider.
