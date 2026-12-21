@@ -1478,6 +1478,7 @@ async function upgradeCover(hero, url) {
 function lightAlbum(image, fade = false) {
   whenLoaded(image, () => {
     if (!image.isConnected || image.nextElementSibling || !image.naturalWidth) return;
+    image.parentElement.style.setProperty("--sheet-artwork", `url(${JSON.stringify(image.src)})`);
     if (image.parentElement.classList.contains("shimmer")) {
       image.parentElement.classList.remove("shimmer");
       if (fade && !reducedMotion.matches) image.animate([{ opacity: 0 }, { opacity: 1 }], 180);
@@ -1615,6 +1616,7 @@ function renderConfirmSheet({
   }
   const hero = confirmDialog.querySelector(".hero-image");
   if (!updating || !hero.querySelector("img")) {
+    hero.style.removeProperty("--sheet-artwork");
     hero.dataset.art = artworkUrl;
     hero.classList.toggle("shimmer", Boolean(artworkUrl));
     hero.innerHTML = heroArt;

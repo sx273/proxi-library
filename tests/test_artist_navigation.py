@@ -3,6 +3,7 @@
 import asyncio
 import io
 import json
+import os
 import wave
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
@@ -252,6 +253,7 @@ def test_store_refresh_and_artist_hero_mobile_and_desktop():
                     deviceId: "00000000-0000-4000-8000-000000000001", name: "", introduced: true
                 }));""")
                 picture = asyncio.Event()
+                reveal_logo = asyncio.Event()
                 calls = []
 
                 async def routes(route):
@@ -261,14 +263,21 @@ def test_store_refresh_and_artist_hero_mobile_and_desktop():
                         return await route.abort()
                     if path == "/":
                         return await route.fulfill(path=STATIC / "index.html")
-                    if path == "/static/artist.css":
-                        css = (STATIC / "artist.css").read_text().replace("env(safe-area-inset-top)", f"{inset}px")
+                    if path in {"/static/artist.css", "/static/styles.css"}:
+                        css = (STATIC / Path(path).name).read_text().replace("env(safe-area-inset-top)", f"{inset}px")
+                        css = css.replace("env(safe-area-inset-top, 0px)", f"{inset}px")
                         return await route.fulfill(body=css, content_type="text/css")
                     if path.startswith("/static/"):
                         return await route.fulfill(path=STATIC / path.removeprefix("/static/"))
                     if path == "/api/artwork":
                         await picture.wait()
-                        return await route.fulfill(body=SVG, content_type="image/svg+xml")
+                        return await route.fulfill(content_type="image/svg+xml", body=(
+                            '<svg xmlns="http://www.w3.org/2000/svg" width="600" height="600">'
+                            '<defs><linearGradient id="a" x2="0" y2="1"><stop stop-color="#213569"/>'
+                            '<stop offset="1" stop-color="#db7568"/></linearGradient></defs>'
+                            '<rect width="600" height="600" fill="url(#a)"/>'
+                            '<circle cx="300" cy="210" r="115" fill="#c6a194"/>'
+                            '<path d="M92 600v-92a208 185 0 0 1 416 0v92z" fill="#171c3a"/></svg>'))
                     if path == "/api/settings":
                         payload = {"service": "proxi-mornye"}
                     elif path.endswith("/discover"):
@@ -283,8 +292,32 @@ def test_store_refresh_and_artist_hero_mobile_and_desktop():
                         payload = {"artist": name, "releases": []}
                     elif path == "/api/artists/deezer/41":
                         payload = ARTIST
+                    elif path == "/api/artists/deezer/42":
+                        payload = OTHER
+                    elif path == "/api/artists/deezer/41/releases":
+                        payload = {"items": [ALBUM]}
+                    elif path == "/api/artists/deezer/41/logo":
+                        await reveal_logo.wait()
+                        payload = {"url": "/api/artists/deezer/41/logo/image"}
+                    elif path == "/api/artists/deezer/42/logo":
+                        return await route.fulfill(status=429 if inset else 200, json={"url": None})
+                    elif path == "/api/artists/deezer/41/logo/image":
+                        return await route.fulfill(content_type="image/svg+xml", body=(
+                            '<svg xmlns="http://www.w3.org/2000/svg" width="520" height="128">'
+                            '<text x="260" y="88" text-anchor="middle" fill="white" '
+                            'font-family="serif" font-size="68">Artista Uno</text></svg>'))
+                    elif path == "/api/follow/artists/41" or path == "/api/follow/artists/42":
+                        payload = {"following": False}
+                    elif path == "/api/catalog/resolve":
+                        native = route.request.post_data_json["native"]
+                        payload = {"id": native, **(ALBUM if native == "61" else TRACK)}
+                    elif path in {"/api/candidates/61/preview", "/api/candidates/62/preview"}:
+                        native = path.split("/")[3]
+                        payload = {"id": native, **(ALBUM if native == "61" else TRACK),
+                                   "dolby_atmos": False, "available_count": 1,
+                                   "tracks": [{**TRACK, "number": 1, "available": True}]}
                     else:
-                        payload = {"items": [], "jobs": [], "ownership": [], "ready": True}
+                        payload = {"items": [], "jobs": [], "downloads": [], "ownership": [], "ready": True}
                     await route.fulfill(json=payload)
 
                 await page.route("**/*", routes)
@@ -304,13 +337,60 @@ def test_store_refresh_and_artist_hero_mobile_and_desktop():
                 assert (before["x"], before["y"], before["width"]) == (0, 0, width)
                 assert height * .54 < before["height"] < height * .66
                 assert back["y"] >= inset
-                assert heading["y"] > before["height"] * .70
+                assert heading["y"] > before["height"] * .50
+                assert abs(heading["x"] + heading["width"] / 2 - width / 2) < 1
+                follow = hero.get_by_role("button", name="Segui +")
+                await follow.wait_for()
+                follow_before = await follow.bounding_box()
+                assert abs(follow_before["x"] + follow_before["width"] / 2 - width / 2) < 1
+                assert follow_before["y"] >= heading["y"] + heading["height"]
                 picture.set()
                 await page.wait_for_function("document.querySelector('.artist-portrait')?.naturalWidth > 0")
                 assert await hero.bounding_box() == before
-                await page.evaluate("artist => setArtistProfile(artist)", OTHER)
-                await hero.locator(".artist-portrait-fallback").wait_for()
+                assert "58%" in await hero.locator(".artist-hero-art").evaluate("(e) => getComputedStyle(e).maskImage")
+                reveal_logo.set()
+                await hero.locator(".artist-logo").wait_for()
                 assert await hero.bounding_box() == before
+                assert await hero.locator("h1").bounding_box() == heading
+                assert await follow.bounding_box() == follow_before
+                assert await hero.get_by_role("heading", name="Artista Uno").count() == 1
+                assert await hero.locator(".artist-name-text").evaluate("(e) => getComputedStyle(e).opacity") == "0"
+                assert await hero.locator(".artist-logo").evaluate("(e) => getComputedStyle(e).animationName") == "none"
+                screenshots = os.environ.get("PROXI_UI_SCREENSHOTS")
+                if screenshots:
+                    await page.screenshot(path=str(Path(screenshots) / f"artist-{width}.png"))
+                await page.evaluate("album => openStoreAlbumModal(album)", ALBUM)
+                await page.locator("#confirmTitle").get_by_text(ALBUM["title"]).wait_for()
+                sheet = page.locator(".sheet-hero")
+                cover = sheet.locator("img.sheet-cover").first
+                await cover.evaluate("(e) => e.decode()")
+                assert .55 < await sheet.evaluate("(e) => e.clientHeight / innerHeight") < .65
+                assert "46%" in await cover.evaluate("(e) => getComputedStyle(e).maskImage")
+                assert "38%" in await sheet.locator(".sheet-hero-fade").evaluate("(e) => getComputedStyle(e).backgroundImage")
+                assert await page.get_by_role("button", name="Chiudi").evaluate(
+                    "(e) => e.getBoundingClientRect().top") >= inset
+                if screenshots:
+                    await page.screenshot(path=str(Path(screenshots) / f"sheet-{width}.png"))
+                await page.get_by_role("button", name="Chiudi").click()
+                await page.locator("#confirmDialog").wait_for(state="hidden")
+                await page.evaluate("track => openStoreAlbumModal(track)", TRACK)
+                await page.locator("#confirmTitle").get_by_text(TRACK["title"]).wait_for()
+                await page.locator("#confirmAlbumLink button").get_by_text(ALBUM["title"]).wait_for()
+                await sheet.locator("img.sheet-cover").first.evaluate("(e) => e.decode()")
+                assert "46%" in await sheet.locator("img.sheet-cover").first.evaluate("(e) => getComputedStyle(e).maskImage")
+                if screenshots:
+                    await page.screenshot(path=str(Path(screenshots) / f"sheet-track-{width}.png"))
+                await page.get_by_role("button", name="Chiudi").click()
+                await page.locator("#confirmDialog").wait_for(state="hidden")
+                async with page.expect_response(lambda response: response.url.endswith("/42/logo")):
+                    await page.evaluate("artist => showArtist(artist)", OTHER)
+                await hero.locator(".artist-portrait-fallback").wait_for()
+                await hero.get_by_role("heading", name=OTHER["name"]).wait_for()
+                assert await hero.locator(".artist-logo").count() == 0
+                assert not await page.locator("#toast").evaluate("(e) => e.classList.contains('visible')")
+                assert await hero.bounding_box() == before
+                if screenshots:
+                    await page.screenshot(path=str(Path(screenshots) / f"artist-fallback-{width}.png"))
                 await page.close()
             await browser.close()
 

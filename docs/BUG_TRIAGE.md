@@ -578,3 +578,6 @@ Stati ammessi: da verificare, confermato, parziale, corretto, falso positivo, su
 - Completamento album · Apple può completare un parziale Amazon a partire dall'album originale. Pubblicazione selettiva e stop immediato quando non restano tracce mancanti. Ripresa Amazon sulle mancanti dopo la sospensione Apple. Il risultato del catalogo reale resta da verificare.
 - Finalizzazione e coda · gli errori isolati lasciano procedere il fallback. Gli errori sistemici fermano il job. Il dispatcher recupera le eccezioni e libera sempre lo slot al termine.
 - Verifica locale da b0b1378 · 285 Python e 15 JavaScript superati in Docker senza rete. Nessun fallimento da attribuire alla baseline nella suite finale.
+
+- Bordo copertina nello sheet da `8dd2cca` · la copertina quadrata terminava prima della sfumatura esterna. La maschera segue ora i bordi dell’immagine e il gradiente prosegue nello sfondo dello sheet. Estesa anche la dissolvenza della foto artista.
+- Logo artista · verifica offline con PNG trasparente, logo assente, omonimi, timeout e HTTP 429. Il nome rimane visibile durante il caricamento e in caso di esito inconclusivo. Gli esiti positivi e negativi e la sospensione dedicata sopravvivono al riavvio.

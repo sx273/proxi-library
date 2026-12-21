@@ -440,7 +440,7 @@ function artistPhoto(profile) {
 function setArtistProfile(profile) {
   artistState.profile = profile;
   artistFollowButton(profile);
-  const heading = artistView.querySelector(".artist-heading h1");
+  const heading = artistView.querySelector(".artist-name-text");
   if (heading) heading.textContent = profile.name;
   artistView.querySelector(".artist-compact-title").textContent = artistState.collection
     ? artistSections[artistState.collection] : profile.name;
@@ -521,7 +521,12 @@ function mountArtistPage(artist, collection, snapshot, routeScroll = 0) {
       </button>
     </header>` : `
       <div class="artist-hero"><div class="artist-hero-art"></div><div class="artist-hero-light"></div>
-        <div class="artist-heading"><h1></h1><button type="button" class="glass-pill artist-follow" data-follow-artist aria-pressed="false" hidden>Segui +</button></div>
+        <div class="artist-heading">
+          <h1 class="artist-name"><span class="artist-name-text"></span></h1>
+          <button type="button" class="artist-follow" data-follow-artist aria-pressed="false" aria-label="Segui +" hidden>
+            <span class="artist-follow-icon" aria-hidden="true">+</span><span>Segui</span>
+          </button>
+        </div>
       </div>`}
     <div class="artist-message" aria-live="polite"></div>
     <dialog class="artist-picker" aria-labelledby="artistPickerTitle"></dialog>
@@ -576,6 +581,7 @@ async function prepareArtistPage(state, controller, routeScroll) {
       ? state.collection : "releases";
     const pending = [loadArtistPart(first, 0)];
     if (!state.collection) {
+      void pending[0].then(() => valid() && loadArtistLogo(profile.id, signal));
       pending.push(loadArtistPart("top", 0));
       const lazy = ["collaborations", "related"].filter(part => !state.loaded[part]);
       if (lazy.length) {
@@ -608,6 +614,26 @@ async function prepareArtistPage(state, controller, routeScroll) {
     state.unresolved = true;
     message.innerHTML = `<p>${escapeHtml(error.message)}</p><button class="text-button" type="button" data-artist-retry="profile">Riprova</button>`;
     renderArtistSections();
+  }
+}
+
+async function loadArtistLogo(native, signal) {
+  const heading = artistView.querySelector(".artist-name");
+  if (!heading || !/^\d{1,20}$/.test(native)) return;
+  const endpoint = `/api/artists/deezer/${native}/logo`;
+  try {
+    const { url } = await request(endpoint, { signal });
+    if (url !== endpoint + "/image" || signal.aborted || !heading.isConnected) return;
+    const image = new Image();
+    image.alt = "";
+    image.className = "artist-logo";
+    image.src = url;
+    await image.decode();
+    if (signal.aborted || !heading.isConnected) return;
+    heading.classList.add("has-logo");
+    heading.append(image);
+  } catch {
+    // The accessible name is already in place while the optional logo loads.
   }
 }
 

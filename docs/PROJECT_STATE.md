@@ -278,3 +278,11 @@ Apple usa nuovamente sessioni firmate e la ricerca del percorso 53bfda3. La rich
 La procedura precedente di pull e ricreazione usa il volume esistente. Per verificare l'asset usare `curl -fsS http://127.0.0.1:6070/ | grep 'app.js?v=51'`. Il timer Apple ancora attivo continua dalla scadenza registrata sul volume. La prova reale del catalogo Amazon resta aperta.
 
 Verifica finale nell'immagine Docker esistente, con rete disabilitata. Superati tutti i 285 test Python e 15 JavaScript. Le fixture coprono 16/16 da Amazon, completamento Amazon+Apple senza TIDAL, TIDAL con sole tracce mancanti, ripresa Apple con diagnostica sessioni indisponibile, replay del timer dopo riavvio e validazione JOC. Nessun fallimento nella suite finale.
+
+## Logo artista e dissolvenza delle copertine
+
+La pagina artista conserva l’hero mobile a 62svh con nome o logo centrati e il pulsante Segui sotto. Il logo viene caricato in modo asincrono dopo la discografia. La ricerca iTunes nello storefront IT verifica il nome e le pubblicazioni in comune con Deezer. Per gli omonimi servono più riscontri e un solo candidato confermato. I PNG trasparenti convalidati sono serviti dal backend e salvati in `artist-logos.sqlite3` in AppData per 28 giorni. L’assenza conclusiva dura 3 giorni. HTTP 429 sospende soltanto questo servizio e conserva la scadenza anche al riavvio.
+
+Lo sheet conserva la copertina grande. La dissolvenza è applicata anche all’interno dell’immagine quadrata e lo sfondo sfocato estende i suoi colori nel resto dello sheet. Nella pagina artista la foto sfuma dal 58% dell’hero. I contratti di download e notifica restano quelli della baseline.
+
+Verifica Docker isolata sulla baseline di lavoro `8dd2cca` con 297 test Python e 15 Node superati. Playwright ha verificato e acquisito schermate a 402×874 con inset superiore simulato di 59 px e a 1440×900. La risoluzione e la disponibilità dei loghi Apple sono state verificate con fixture.

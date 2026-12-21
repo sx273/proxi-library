@@ -50,7 +50,7 @@ from app.services.library_storage import StorageUnavailable, configured as libra
 from app.services.download_queue import DownloadQueue, InsufficientSpace, ReservationConflict, encode, publication_stamp
 from app.services import download_limits, notifications, provider_limits
 from app.services.timing import timed
-from app.services import artist_catalog, artist_follow, library_intelligence as intelligence, mornye_service
+from app.services import artist_catalog, artist_follow, artist_logo, library_intelligence as intelligence, mornye_service
 
 
 APP_DIR = Path(__file__).resolve().parent
@@ -3169,6 +3169,35 @@ async def artist_profile(catalog: str, native: str):
         return await artist_catalog.artist_part(_artist_id(catalog, native), "profile", 0, _is_artwork_url)
     except artist_catalog.CatalogError as exc:
         raise HTTPException(exc.status, str(exc)) from exc
+
+
+_artist_logos = artist_logo.ArtistLogos(DATA_DIR / "artist-logos.sqlite3")
+
+
+@app.get("/api/artists/{catalog}/{native}/logo")
+async def artist_logo_metadata(catalog: str, native: str):
+    _artist_id(catalog, native)
+
+    async def evidence():
+        try:
+            profile = await artist_catalog.artist_part(native, "profile", 0, _is_artwork_url)
+            releases, _ = await artist_catalog.artist_part(native, "releases", 0, _is_artwork_url, profile)
+        except artist_catalog.CatalogError as exc:
+            raise artist_logo.LogoUnavailable from exc
+        return profile, releases
+
+    available = await _artist_logos.get(native, evidence)
+    return {"url": f"/api/artists/deezer/{native}/logo/image" if available else None}
+
+
+@app.get("/api/artists/{catalog}/{native}/logo/image")
+async def artist_logo_image(catalog: str, native: str):
+    _artist_id(catalog, native)
+    png = await _artist_logos.image(native)
+    if not png:
+        raise HTTPException(404, "Logo artista non disponibile.")
+    return Response(png, media_type="image/png",
+                    headers={"Cache-Control": "private, max-age=86400", "X-Content-Type-Options": "nosniff"})
 
 
 @app.get("/api/artists/{catalog}/{native}/{part}")
