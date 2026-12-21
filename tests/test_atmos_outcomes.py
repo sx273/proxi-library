@@ -24,7 +24,7 @@ from app.services import atmos_outcomes, mornye_service as ms
     ("quality_unavailable", "quality_unknown"),
     ("TIDAL API did not report EAC3_JOC for this track", "quality_unknown"),
     ("No verified TIDAL track match found", "resolution"),
-    ("download_failed", "unknown"),
+    ("download_failed", "delivery_failed"),
 ])
 def test_classification(reason, code):
     assert atmos_outcomes.classify(reason)["code"] == code
@@ -33,6 +33,7 @@ def test_classification(reason, code):
 @pytest.mark.parametrize("exceptional,code", [
     (None, "confirmed_unavailable"),
     ("HTTP 404 for /dl/amaze", "media_not_found"),
+    ("HTTP 404", "apple_unavailable"),
     ("quality_unavailable", "quality_unknown"),
     ("HTTP 503", "temporary_gateway"),
 ])

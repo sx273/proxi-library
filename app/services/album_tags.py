@@ -153,12 +153,50 @@ def canonical_edition(index, candidate):
     return edition
 
 
+_THA_SUPREME = re.compile(r"(?<!\w)tha\s+supreme(?!\w)", re.I)
+_CREDIT_TAGS = {"artist", "artists", "albumartist", "albumartists", "performer", "performers",
+                "featuredartist", "featuredartists", "featuring", "composer", "composers", "lyricist",
+                "©art", "aart", "©wrt", "artistsort", "albumartistsort", "soar", "soaa"}
+
+
+def normalize_artist_tags(audio):
+    changed = False
+    for key, values in (audio.tags or {}).items():
+        name = re.sub(r"[ _-]", "", key.rsplit(":", 1)[-1].casefold())
+        if name not in _CREDIT_TAGS and name not in {"title", "©nam"}:
+            continue
+        def replace(value):
+            if name in {"title", "©nam"}:
+                return library.FEATURE.sub(lambda match: _THA_SUPREME.sub("thasup", match[0]), value)
+            return _THA_SUPREME.sub("thasup", value)
+        updated = []
+        for value in values:
+            if isinstance(value, str):
+                edited = replace(value)
+            elif isinstance(value, bytes):
+                try:
+                    text = value.decode("utf-8")
+                except UnicodeDecodeError:
+                    updated.append(value)
+                    continue
+                new = replace(text)
+                edited = (type(value)(new.encode(), dataformat=value.dataformat)
+                          if new != text and hasattr(value, "dataformat") else value if new == text else new.encode())
+            else:
+                edited = value
+            updated.append(edited)
+        if updated != values:
+            audio.tags[key] = updated
+            changed = True
+    return changed
+
+
 def _atmos_title(title):
     return _track_key(library.FEATURE.sub("", library.BRACKET_FEATURE.sub("", title)))
 
 
 def _primary_artist(artist):
-    return _track_key(re.split(r"\s*[,;]\s*", library.FEATURE.sub("", artist), maxsplit=1)[0])
+    return library.artist_identity(_track_key(re.split(r"\s*[,;]\s*", library.FEATURE.sub("", artist), maxsplit=1)[0]))
 
 
 def _atmos_position(value):

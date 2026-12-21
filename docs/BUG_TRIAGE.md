@@ -589,3 +589,6 @@ Stati ammessi: da verificare, confermato, parziale, corretto, falso positivo, su
 - Coda 409 dopo rimozione · riprodotta in fixture la divergenza fra pubblicazione verificata in SQLite e ownership prima dell'aggiornamento dell'indice. Preview, aggiornamento dello sheet e submit usano la stessa evidenza. Verificati anche i retry di un sottoinsieme e i vecchi file fuori libreria. Il ramo scattato nel caso Drillionaire reale va letto dal log `Conflitto coda branch=` alla prossima occorrenza.
 
 - Atmos Drillionaire · riprodotte con fixture le divergenze di featuring e ISRC al momento dell'associazione. Verificati la pubblicazione parziale, il tentativo individuale prima del fallback e lo stop quando non restano tracce mancanti. La disponibilità reale di FASHION e CHIAMA presso i provider resta da verificare.
+
+- FASHION · la mancata consegna e una conferma di indisponibilità Atmos producono esiti separati. La fixture verifica il rifiuto della variante stereo e la richiesta individuale dopo il tentativo album. I log di produzione restano necessari per stabilire quale ramo interessa FASHION.
+- Alias thasup · normalizzazione in scrittura su FLAC e M4A. La riparazione delle copie esistenti riusa rapporto, backup e verifica dei pacchetti. Le librerie di produzione restano da elaborare tramite la CLI.

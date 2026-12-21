@@ -76,6 +76,7 @@ def _track_identity(row, title):
 
 
 def _same_credits(left, right):
+    left, right = tuple(map(lib.artist_identity, left or ())), tuple(map(lib.artist_identity, right or ()))
     return bool(left and right and left[0] == right[0] and set(left) == set(right))
 
 

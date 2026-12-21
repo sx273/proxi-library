@@ -15,7 +15,7 @@ from mutagen.flac import FLAC
 from mutagen.mp4 import MP4
 
 from app.services import library_intelligence as library
-from app.services.album_tags import _key, _track_key, album_tag_field, apply_album_tags
+from app.services.album_tags import _key, _track_key, album_tag_field, apply_album_tags, normalize_artist_tags
 from app.services.atmos_container import audio_packet_hash, dec3_configuration
 from app.services.atmos_validation import _run
 from app.services.audio_publication import Publication, _fingerprint, _sync_dir, write_journal
@@ -67,13 +67,15 @@ def _safe_file(path, device):
         raise ValueError(f"File estraneo al volume indicato: {path}")
 
 
-def dry_run(index, storages, directory):
+def dry_run(index, storages, directory, *, artist_aliases=False):
     storage = _storage_for(storages, directory)
     volume = storage.identity()
-    if directory == storage.root or not directory.is_dir():
+    if (directory == storage.root and not artist_aliases) or not directory.is_dir():
         raise ValueError("Indicare una cartella album del volume.")
     report = {"version": 1, "id": uuid4().hex, "storage": storage.id, "volume": volume,
               "directory": str(directory), "files": [], "excluded": []}
+    if artist_aliases:
+        report["operation"] = "artist_aliases"
     with closing(index.connect()) as db:
         state = db.execute("SELECT dev,inode FROM scan_state WHERE root=?", (str(storage.root),)).fetchone()
         if state is None or list(state) != volume:
@@ -93,6 +95,12 @@ def dry_run(index, storages, directory):
             tags = json.loads(row["data"])["tags"]
             if index.signature(path.stat()) != tuple(row)[2:]:
                 report["excluded"].append({"path": str(path), "reason": "indice obsoleto"})
+                continue
+            if artist_aliases:
+                audio = mutagen.File(path)
+                if isinstance(audio, (FLAC, MP4)) and normalize_artist_tags(audio):
+                    report["files"].append({"path": str(path), "sha256": _digest(path),
+                                            "certainty": "alias esplicito tha Supreme → thasup"})
                 continue
             title = _track_key(tags.get("title") or "")
             isrc = _key(tags.get("isrc") or "")
@@ -128,8 +136,11 @@ def apply(index, storages, report):
     directory = Path(report["directory"])
     storage = _storage_for(storages, directory)
     volume = report["volume"]
+    artist_aliases = report.get("operation") == "artist_aliases"
+    if report.get("operation") not in (None, "artist_aliases"):
+        raise ValueError("Operazione del rapporto sconosciuta.")
     if (report["version"] != 1 or storage.id != report["storage"] or storage.identity() != volume
-            or directory == storage.root or UUID(report["id"]).hex != report["id"]):
+            or (directory == storage.root and not artist_aliases) or UUID(report["id"]).hex != report["id"]):
         raise ValueError("Rapporto o identità del volume non validi.")
     if not report["files"]:
         return 0
@@ -171,12 +182,18 @@ def apply(index, storages, report):
                 original = mutagen.File(backup)
                 shutil.copy2(backup, staged)
                 audio = mutagen.File(staged)
-                if _album_values(audio) != entry["before"]:
-                    raise ValueError(f"I tag originali differiscono dal rapporto: {path}")
-                apply_album_tags(audio, entry["tags"], {})
+                if artist_aliases:
+                    if not normalize_artist_tags(audio):
+                        raise ValueError(f"Nessun alias applicabile: {path}")
+                    expected_album, expected_specific = _album_values(audio), _specific_tags(audio)
+                else:
+                    if _album_values(audio) != entry["before"]:
+                        raise ValueError(f"I tag originali differiscono dal rapporto: {path}")
+                    apply_album_tags(audio, entry["tags"], {})
+                    expected_album, expected_specific = entry["after"], _specific_tags(original)
                 audio.save()
                 verified = mutagen.File(staged)
-                if (_album_values(verified) != entry["after"] or _specific_tags(verified) != _specific_tags(original)
+                if (_album_values(verified) != expected_album or _specific_tags(verified) != expected_specific
                         or getattr(verified, "pictures", []) != getattr(original, "pictures", [])
                         or _audio_identity(backup) != _audio_identity(staged)):
                     raise ValueError(f"La verifica di integrità è fallita: {path}")
@@ -218,6 +235,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--album-dir", type=Path, help="directory indicizzata da analizzare")
+    mode.add_argument("--artist-aliases-dir", type=Path, help="directory o volume indicizzato da riparare")
     mode.add_argument("--apply", type=Path, metavar="REPORT", help="applica un rapporto già generato")
     args = parser.parse_args()
     from app.main import _library_index, _storages
@@ -226,7 +244,8 @@ def main():
         changed = apply(_library_index, _storages(), json.loads(args.apply.read_text(encoding="utf-8")))
         print(f"File aggiornati: {changed}")
     else:
-        print(json.dumps(dry_run(_library_index, _storages(), args.album_dir.absolute()), ensure_ascii=False, indent=2))
+        print(json.dumps(dry_run(_library_index, _storages(), (args.artist_aliases_dir or args.album_dir).absolute(),
+                                 artist_aliases=bool(args.artist_aliases_dir)), ensure_ascii=False, indent=2))
 
 
 if __name__ == "__main__":

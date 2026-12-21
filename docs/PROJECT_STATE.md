@@ -306,3 +306,16 @@ Suite isolata superata con 303 test Python e 15 Node. La fixture HTTP verifica l
 L'associazione usa il titolo al netto dei featuring e accetta crediti estesi dell'artista principale. Un ISRC diverso richiede conferme indipendenti da titolo, artista, posizione e durata. Un file non associato produce un riepilogo di tag e candidati pendenti. Dopo aver pubblicato i file validati, il ciclo prova individualmente le tracce irrisolte con riferimenti univoci presso lo stesso provider. Si ferma quando la selezione è completa e continua a rispettare le sospensioni. I controlli JOC e dec3 restano quelli della pipeline Atmos.
 
 Suite completa Docker isolata con 307 test Python e 15 Node superati. Il controllo mirato finale ha superato 147 test Python, inclusi lo stop dopo il recupero individuale e il rifiuto di crediti, posizione o durata incompatibili. Le fixture simulano le risposte dei provider.
+
+## Diagnosi consegna Apple Atmos e alias thasup · baseline 96e92ec
+
+La diagnostica `Atmos delivery` riporta riferimenti pubblici, modalità album o traccia, evidenze audio dichiarate e codici classificati. L'assenza del marker resta distinta da una risposta esplicita sullo stream. Dopo un fallimento album, il tentativo individuale Apple può verificare posizione e identità nell'album nativo e cercare l'ISRC esatto. Le fixture confrontano tracce consegnate e mancanti. La causa produttiva della mancata consegna di FASHION resta da confermare.
+
+La finalizzazione normalizza tha Supreme in thasup nei crediti scritti. Per una libreria esistente la CLI produce prima un rapporto, poi applica soltanto il rapporto approvato. Mantiene percorso, sidecar e pacchetti audio, con backup sul volume e riconciliazione dell'indice.
+
+```sh
+python -m app.services.repair_album_tags --artist-aliases-dir /music > /tmp/thasup-report.json
+python -m app.services.repair_album_tags --apply /tmp/thasup-report.json
+```
+
+Suite completa Docker isolata con 312 test Python e 15 Node superati. Dopo gli ultimi ritocchi sono passati anche i gruppi mirati Apple, Amazon, FLAC e riparazione alias. La riparazione è stata applicata soltanto a fixture FLAC e M4A.

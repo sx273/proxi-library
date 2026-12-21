@@ -28,6 +28,7 @@ def classify(reason):
             (r"verification|turnstile|cloudflare|captcha", "verification"),
             (r"authenticat|no session_handler|signed requests? (are )?unavailable|login required|session expired", "authentication"),
             (r"timeout|timed out", "timeout"),
+            (r"download_failed|transfer failed|expired stream|APPLE_STILL_PREPARING", "delivery_failed"),
             (r"quality_unavailable|codec_unavailable|quality below requested|returned lower tier|did not report EAC3_JOC", "quality_unknown"),
             (r"no verified .*match|track not available|checkAvailability|invalid.url|url not recognized|publication.*match|riferimento individuale", "resolution"),
         ):
@@ -47,5 +48,9 @@ def aggregate(attempts, providers, *, single):
         codes = {issue["code"] for attempt in attempts for issue in attempt["issues"]}
         # An explicit denial on just one provider is not a global denial.
         codes.discard("confirmed_unavailable")
-        code = next(iter(codes)) if len(codes) == 1 else "mixed" if codes else "unknown"
+        apple = by_provider.get("ext:apple-music", {})
+        if single and apple.get("confirmed") and codes <= {"unknown", "not_found", "resolution"}:
+            code = "apple_unavailable"
+        else:
+            code = next(iter(codes)) if len(codes) == 1 else "mixed" if codes else "unknown"
     return {"code": code, "attempts": attempts}

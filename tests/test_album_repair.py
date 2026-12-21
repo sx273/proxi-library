@@ -103,3 +103,44 @@ def test_repair_dry_run_atomic_and_idempotent(tmp_path, suffix, codec):
                        for key in mutagen.File(path).tags.keys())
     assert sorted(repair_album_tags._digest(path) for path in
                   (root / ".proxi-album-repair").rglob("*.original")) == sorted(hashes)
+
+
+@pytest.mark.parametrize("suffix,codec,keys", [
+    (".flac", "flac", ("artist", "albumartist", "title")),
+    (".m4a", "eac3", ("©ART", "aART", "©nam")),
+])
+def test_artist_alias_repairs_existing_files_and_normalizes_new_tags(tmp_path, suffix, codec, keys):
+    from app.services.mornye_service import _prepare_audio_tags
+
+    root = tmp_path / "music"
+    root.mkdir()
+    storage = Storage("fixture", root, True, False)
+    path = root / ("Track" + suffix)
+    subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "anullsrc=r=48000:cl=5.1",
+                    "-t", "0.12", "-c:a", codec, "-f", "flac" if suffix == ".flac" else "mp4", str(path)], check=True)
+    old = ["tha Supreme, Guest", "tha Supreme", "Track (feat. tha Supreme)"]
+    expected = ["thasup, Guest", "thasup", "Track (feat. thasup)"]
+    audio = mutagen.File(path)
+    for key, value in zip(keys, old):
+        audio[key] = [value]
+    audio.save()
+    tags = _prepare_audio_tags(path, strict=True)
+    assert [tags[key][0] for key in keys] == expected
+    index = make_index(tmp_path, root)
+    index.reconcile()
+    storages = {storage.id: storage}
+    original_audio = repair_album_tags._audio_identity(path)
+    report = repair_album_tags.dry_run(index, storages, root, artist_aliases=True)
+    assert len(report["files"]) == 1
+    assert [mutagen.File(path)[key][0] for key in keys] == old
+    assert repair_album_tags.apply(index, storages, report) == 1
+    assert [mutagen.File(path)[key][0] for key in keys] == expected
+    assert repair_album_tags._audio_identity(path) == original_audio
+    assert repair_album_tags.apply(index, storages, report) == 0
+    assert repair_album_tags.dry_run(index, storages, root, artist_aliases=True)["files"] == []
+    from app.services.audio_publication import recording_identity, same_recording
+    query = {"title": "Track", "number": 1}
+    old_id = recording_identity({**query, "artist": "tha Supreme"}, "Artists/tha Supreme/Album")
+    new_id = recording_identity({**query, "artist": "thasup"}, "Artists/thasup/Album")
+    assert same_recording(old_id, new_id)
+    assert same_recording(new_id, old_id)

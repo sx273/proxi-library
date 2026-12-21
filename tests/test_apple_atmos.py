@@ -203,3 +203,28 @@ def test_historical_apple_audio_modes_alone_are_enough_for_direct_bad_boy(monkey
     monkeypatch.setattr(provider, "JSExtensionProvider", lambda *_args, **_kwargs: extension)
     assert ms._probe_extension_atmos_sync("apple-music", TRACK["name"], TRACK["artists"], "", "track")
     extension._call.assert_not_called()
+
+
+def test_apple_album_retry_rejects_stereo_edition_and_uses_exact_isrc(monkeypatch):
+    from mornye.extensions import provider
+
+    fake = MagicMock()
+    source = {"number": 4, "track_number": 4, "title": TRACK["name"], "artist": TRACK["artists"],
+              "album": TRACK["album_name"], "isrc": TRACK["isrc"], "duration_ms": TRACK["duration_ms"]}
+    stereo = {**TRACK, "track_number": 4, "audio_modes": "STEREO"}
+    wrong = {**TRACK, "id": "1756487773", "isrc": "ITM382400153",
+             "external_urls": TRACK["external_urls"].replace("1756487772", "1756487773")}
+    correct = {**TRACK, "id": "1756487774",
+               "external_urls": TRACK["external_urls"].replace("1756487772", "1756487774")}
+    fake.get_album.return_value = {"id": "1756487771", "name": TRACK["album_name"], "tracks": [stereo]}
+    fake._call.return_value = [wrong, correct]
+    monkeypatch.setattr(provider, "JSExtensionProvider", lambda *args, **kwargs: fake)
+    monkeypatch.setattr(ms.provider_limits, "until", lambda _: 0)
+    assert ms._resolve_apple_retry_sync("1756487771", source) == correct
+    fake._call.assert_called_once_with("searchTracks", TRACK["isrc"], 5)
+    fake.get_album.return_value["tracks"] = [{**TRACK, "track_number": 4}]
+    fake._call.reset_mock()
+    resolved = ms._resolve_apple_retry_sync("1756487771", source)
+    assert resolved["id"] == TRACK["id"]
+    assert resolved["external_urls"] == "https://music.apple.com/it/album/release/1756487771?i=1756487772"
+    fake._call.assert_not_called()

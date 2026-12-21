@@ -725,3 +725,54 @@ def test_atmos_isrc_change_requires_consistent_position_and_duration(monkeypatch
               "isrc": ["ITABC2400004"]}, info=SimpleNamespace(length=duration)))
     with pytest.raises(ValueError, match="non associabile"):
         match_edition_tracks([path], [track])
+
+
+def test_apple_album_delivery_failure_retries_confirmed_public_track_once(monkeypatch, tmp_path, caplog):
+    candidate = _sample_candidate()
+    candidate["kind"] = "album"
+    album_url = "https://music.apple.com/it/album/10/100"
+    candidate["item"]["album_url"] = album_url
+    candidate["preview"].update(title="10", album="10", artist="Drillionaire", tracks=[
+        {"number": number, "title": title, "artist": "Drillionaire", "isrc": f"ITABC230000{number}",
+         "url": f"https://music.apple.com/it/song/brano/{100+number}"}
+        for number, title in ((1, "Altro"), (2, "CHIAMA"), (4, "FASHION"))
+    ])
+    monkeypatch.setattr(ms, "_ensure_valid_registry_settings", lambda: None)
+    monkeypatch.setattr(ms, "suspended_sources", lambda _: {"sources": []})
+    source = "https://music.apple.com/it/album/10/100?i=204"
+    calls = []
+
+    def resolve(album_id, track):
+        assert (album_id, track["number"]) == ("100", 4)
+        return {"id": "204", "url": source, "audioTraits": ["dolby-atmos", "https://secret.invalid/?token=hidden"]}
+
+    async def download(**opts):
+        provider = opts["services"][0]
+        tracks = [track["number"] for track in opts["selected_tracks"]]
+        calls.append((provider, opts["urls"], tracks))
+        if provider == "ext:apple-music" and tracks == [4]:
+            return SimpleNamespace(failed=[SimpleNamespace(reason="no_atmos_stream", source=source)]), []
+        number, title = (1, "Altro") if provider == "ext:amazon" else (2, "CHIAMA")
+        path = opts["tmp_path"] / f"{number:02} - {title}.m4a"
+        path.write_bytes(b"fixture")
+        failure = SimpleNamespace(source=candidate["preview"]["tracks"][-1]["url"],
+                                  reason="HTTP 404" if provider == "ext:amazon" else "download_failed")
+        failures = [failure]
+        if provider == "ext:amazon":
+            failures.append(SimpleNamespace(source=candidate["preview"]["tracks"][1]["url"], reason="HTTP 404"))
+        return SimpleNamespace(succeeded=[SimpleNamespace(file_path=path)], failed=failures), [path]
+
+    monkeypatch.setattr(ms, "_resolve_apple_retry_sync", resolve)
+    monkeypatch.setattr(ms, "_run_mornye_download_request", download)
+    reporter = _DummyReporter()
+    outcomes = []
+    reporter.note_atmos_outcome = outcomes.append
+    caplog.set_level(logging.INFO, logger="proxi-library")
+    saved = asyncio.run(ms.download_mornye(candidate, [1, 2, 4], tmp_path, "atmos", reporter))
+    assert len(saved) == 2
+    assert calls[-1] == ("ext:apple-music", [source], [4])
+    assert [call[0] for call in calls] == ["ext:amazon", "ext:apple-music", "ext:apple-music"]
+    attempt = outcomes[0]["attempts"][-1]
+    assert attempt["confirmed"] and attempt["tracks"][4]["code"] == "confirmed_unavailable"
+    assert "apple:track:204" in caplog.text and "dolby-atmos" in caplog.text
+    assert "secret.invalid" not in caplog.text and "token=hidden" not in caplog.text

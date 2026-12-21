@@ -2629,6 +2629,8 @@ function startQueuePolling() {
 function atmosIssueMessage(code) {
   return {
     confirmed_unavailable: "Il provider ha confermato l’indisponibilità Atmos.",
+    apple_unavailable: "Apple Music ha confermato che questa traccia non è disponibile in Dolby Atmos.",
+    delivery_failed: "Il provider non ha consegnato il flusso Dolby Atmos richiesto.",
     not_installed: "Estensione del provider non installata.",
     media_not_found: "Il provider non ha trovato il contenuto audio richiesto.",
     not_found: "Il provider ha restituito una risorsa non trovata.",
@@ -2993,8 +2995,14 @@ function renderJob(job, artwork) {
   const tracks = allTracks.map((track, index) => {
     const unpublished = ["error", "partial"].includes(job.status) && !["complete", "owned"].includes(track.phase);
     const phase = unpublished ? "error" : track.phase;
+    const number = Object.keys(job.tracks || {})[index];
+    const appleUnavailable = (job.atmos_outcome?.attempts || []).some(attempt =>
+      attempt.provider === "ext:apple-music" && attempt.confirmed && attempt.tracks?.[number]?.code === "confirmed_unavailable");
+    const deliveryFailed = (job.atmos_outcome?.attempts || []).some(attempt =>
+      attempt.tracks?.[number]?.issues?.some(entry => entry.code === "delivery_failed"));
     const label = ({
-      error: "File non pubblicato", finalizing: "Finalizzazione", transferred: "Trasferito",
+      error: appleUnavailable ? atmosIssueMessage("apple_unavailable") :
+        deliveryFailed ? atmosIssueMessage("delivery_failed") : "File non pubblicato", finalizing: "Finalizzazione", transferred: "Trasferito",
       validated: "Validata", validation_failed: "Validazione non riuscita",
     })[phase] || track.status;
     const tick = phase === "complete"

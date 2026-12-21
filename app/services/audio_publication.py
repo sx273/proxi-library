@@ -43,8 +43,17 @@ def same_recording(left, right):
             return False
     if any(left[key] and left[key] == right[key] for key in ("isrc", "recording", "catalog")):
         return True
-    return bool(left["artist"] and left["artist"] == right["artist"] and
-                left["position"] == right["position"])
+    def edition(position):
+        parts = position[0].split("/")
+        if len(parts) >= 2:
+            artist = library.normalized(parts[-2])
+            alias = library.artist_identity(artist)
+            if alias != artist or alias in library.ARTIST_ALIASES.values():
+                parts[-2] = alias
+        return parts, position[1:]
+
+    return bool(left["artist"] and library.artist_identity(left["artist"]) == library.artist_identity(right["artist"])
+                and edition(left["position"]) == edition(right["position"]))
 
 
 def _fingerprint(path):
