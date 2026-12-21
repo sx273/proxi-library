@@ -108,7 +108,7 @@ def test_flac_fallback_waits_for_upstream_report_and_keeps_provider_order(monkey
 
     asyncio.run(run())
     assert [tier for tier, *_ in calls] == ["HI_RES_LOSSLESS", "LOSSLESS"]
-    assert calls[0][2] == [QOBUZ, "apple", "ext:deezer", "ext:tidal-web"]
+    assert calls[0][2] == [QOBUZ, "apple", "ext:tidal-web"]
     assert calls[1][2] == ["apple", "ext:deezer", "ext:tidal-web"]
 
 
@@ -241,7 +241,7 @@ def test_flac_ceiling_filters_each_provider_only_until_expiry_and_fails_open(mon
 
     monkeypatch.setattr(ms, "_run_mornye_download_request", download)
     monkeypatch.setattr(ms, "_await_flac_finalization", AsyncMock(side_effect=lambda paths, *_: {1: paths[0]}))
-    full_order = ms.flac_provider_order()
+    full_order = [provider for provider in ms.flac_provider_order() if provider != "ext:deezer"]
 
     def run(name, expected):
         calls.clear()

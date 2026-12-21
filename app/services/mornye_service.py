@@ -4210,6 +4210,10 @@ async def download_mornye(
                 services = [provider for provider in ordered if provider not in suspended]
                 if not services:
                     break
+                if tier == "HI_RES_LOSSLESS":
+                    services = [provider for provider in services if provider != "ext:deezer"]
+                    if not services:
+                        continue
                 if tier == quality and suspended:
                     hires_check_incomplete = True
                 wanted = [tr for tr in selected_tracks if tr["number"] in pending]

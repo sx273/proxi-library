@@ -86,7 +86,8 @@ def test_flac_publication_rolls_back_without_overwriting(monkeypatch, tmp_path):
     assert all(path.exists() for path in paths)
 
 
-def test_flac_tiers_preserve_priority_and_skip_suspended(monkeypatch, tmp_path):
+@pytest.mark.parametrize("only_deezer", (False, True))
+def test_flac_tiers_preserve_priority_and_skip_suspended(monkeypatch, tmp_path, only_deezer):
     track = dict(number=1, title="Track", artist="Fixture", url="https://example.invalid/track")
     candidate = dict(kind="track", item={"url": track["url"]},
                      preview=dict(title="Track", artist="Fixture", tracks=[track]))
@@ -102,12 +103,16 @@ def test_flac_tiers_preserve_priority_and_skip_suspended(monkeypatch, tmp_path):
 
     monkeypatch.setattr(ms, "_ensure_valid_registry_settings", lambda: None)
     monkeypatch.setattr(ms, "_run_mornye_download_request", download)
-    monkeypatch.setattr(ms, "suspended_sources", lambda *_: {"sources": [{"provider": "ext:qobuz-web"}]})
+    suspended = [p for p in ms.FLAC_SERVICES if p != "ext:deezer"] if only_deezer else ["ext:qobuz-web"]
+    monkeypatch.setattr(ms, "suspended_sources", lambda *_: {"sources": [{"provider": p} for p in suspended]})
     monkeypatch.setattr(ms, "_finalize_flac_results", lambda paths, *_: {1: paths[0]})
     saved = asyncio.run(ms.download_mornye(candidate, [1], tmp_path, "flac", MagicMock(),
                                           flac_providers=["deezer", "apple", "deezer"]))
-    expected = ["ext:deezer", "ext:apple-music", "ext:tidal-web"]
-    assert calls == [(tier, expected, False, None) for tier in ("HI_RES_LOSSLESS", "LOSSLESS")]
+    expected = [("LOSSLESS", ["ext:deezer"], False, None)] if only_deezer else [
+        ("HI_RES_LOSSLESS", ["ext:apple-music", "ext:tidal-web"], False, None),
+        ("LOSSLESS", ["ext:deezer", "ext:apple-music", "ext:tidal-web"], False, None),
+    ]
+    assert calls == expected
     assert len(saved) == 1
 
 

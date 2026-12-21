@@ -293,7 +293,7 @@ def test_flac_download_success(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) 
     )
 
     assert len(saved) == 1
-    assert calls[0]["services"] == ["ext:qobuz-web", "apple", "ext:deezer", "ext:tidal-web"]
+    assert calls[0]["services"] == ["ext:qobuz-web", "apple", "ext:tidal-web"]
     assert calls[0]["quality"] == "HI_RES_LOSSLESS"
     assert calls[0]["allow_fallback"] is False
     assert calls[0]["transcode_to"] is None
