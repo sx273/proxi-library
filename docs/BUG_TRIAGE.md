@@ -594,3 +594,4 @@ Stati ammessi: da verificare, confermato, parziale, corretto, falso positivo, su
 - Alias thasup · normalizzazione in scrittura su FLAC e M4A. La riparazione delle copie esistenti riusa rapporto, backup e verifica dei pacchetti. Le librerie di produzione restano da elaborare tramite la CLI.
 
 - FASHION · la fixture riproduce l'ID artista Apple restituito al posto di un ID traccia. La risoluzione scarta l'entità incompatibile, prosegue la ricerca e può ancorare la traccia all'album nativo italiano. Il trasferimento reale resta da verificare.
+- FASHION senza riferimento Apple · se il catalogo predefinito non risolve l'album, il cambio di storefront non dispone di un ID da riusare. La fixture di regressione riproduce il caso e verifica la scoperta dell'album IT seguita dall'ancoraggio della traccia, anche con una durata diversa. Verificata la precedenza dei trasferimenti esistenti in Atmos e FLAC. La disponibilità reale di FASHION rimane aperta.

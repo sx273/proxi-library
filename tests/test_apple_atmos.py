@@ -270,3 +270,77 @@ def test_fashion_rejects_featured_artist_and_resolves_native_italian_album(monke
     assert result == "https://music.apple.com/it/album/10/1694363174?i=1694363425"
     fake.get_track.assert_not_called()
     assert "id=1694363425 entity=track storefront=it" in caplog.text
+
+
+@pytest.mark.parametrize("existing", ["extension", "metadata", "ambiguous", None])
+def test_fashion_italian_catalogue_is_last_resort(monkeypatch, caplog, existing):
+    import asyncio
+    import logging
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from mornye.api_mixins import search
+    from mornye.core import apple_music_metadata
+    from mornye.extensions import provider
+
+    fashion = {"number": 1, "title": "FASHION (feat. ANNA, Lazza, Tony Effe & Benny Benassi)",
+               "artist": "Drillionaire, ANNA, Lazza, Tony Effe, Benny Benassi", "album": "10",
+               "isrc": "ITUM72301010", "duration_ms": 180000,
+               "ownership_metadata": {"track_number": 4, "album_artist": "Drillionaire"}}
+    resolved = {**fashion, "id": "1694363425", "type": "track",
+                "url": "https://music.apple.com/us/song/fashion/1694363425"}
+    fake = MagicMock()
+    fake.check_availability.return_value = {"available": False}
+    fake._call.return_value = [resolved] if existing == "extension" else []
+    monkeypatch.setattr(provider, "JSExtensionProvider", lambda *args, **kwargs: fake)
+    generic = AsyncMock(return_value={"tracks": [resolved] if existing == "metadata" else []})
+    monkeypatch.setattr(search, "search_metadata_async", generic)
+    monkeypatch.setattr(ms.provider_limits, "until", lambda _: 0)
+    monkeypatch.setattr(ms.logger, "propagate", True)
+    caplog.set_level(logging.INFO, logger="proxi-library")
+
+    hit = {"id": "1694363174", "name": "10", "artists": "Drillionaire",
+           "external_url": "https://music.apple.com/it/album/10/1694363174"}
+    client = AsyncMock()
+    client.__aenter__.return_value = client
+    client.search_by_type_async.return_value = [{**hit, "id": "999", "artists": "Tony Effe"}, hit]
+    if existing == "ambiguous":
+        client.search_by_type_async.return_value.append({**hit, "id": "999", "external_url": "https://music.apple.com/it/album/10/999"})
+    client.get_album_tracks.return_value = (
+        {"id": hit["id"], "type": "albums", "attributes": {"name": "10"}},
+        [SimpleNamespace(model_dump=lambda: {"id": "1694363425", "title": fashion["title"],
+                                             "artists": fashion["artist"], "track_number": 4,
+                                             "disc_number": 1, "duration_ms": 198000})],
+    )
+    constructor = MagicMock(return_value=client)
+    monkeypatch.setattr(apple_music_metadata, "AppleMusicMetadataClient", constructor)
+
+    cache = {}
+
+    async def resolve():
+        return await ms._resolve_apple_music_url(
+            fashion["title"], fashion["artist"], "track", album=fashion["album"], isrc=fashion["isrc"],
+            duration_ms=fashion["duration_ms"], metadata=fashion, apple_it_cache=cache,
+        )
+
+    result = asyncio.run(resolve())
+    if existing in {"extension", "metadata"}:
+        assert result == resolved["url"]
+        constructor.assert_not_called()
+        assert generic.await_count == (1 if existing == "metadata" else 0)
+    else:
+        assert asyncio.run(resolve()) == result
+        assert generic.await_count == 2
+        assert not asyncio.run(ms._resolve_apple_it_url(
+            "Traccia assente", fashion["artist"], "track", "10", "", fashion, cache,
+        ))
+        constructor.assert_called_once_with(storefront="it")
+        client.search_by_type_async.assert_awaited_once_with("10 Drillionaire", "album", limit=10, storefront="it")
+        assert "stage=track_search" in caplog.text and "stage=album_default" in caplog.text
+        if existing == "ambiguous":
+            client.get_album_tracks.assert_not_awaited()
+            assert result == "" and "stage=album_it" in caplog.text
+        else:
+            client.get_album_tracks.assert_awaited_once_with("1694363174", storefront="it")
+            assert result == "https://music.apple.com/it/album/10/1694363174?i=1694363425"
+            assert "origin=album_it id=1694363425 entity=track storefront=it" in caplog.text

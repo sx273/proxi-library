@@ -843,3 +843,49 @@ def test_flac_native_storefront_retry_keeps_hires(monkeypatch, tmp_path):
     assert len(saved) == 1
     assert [call["sources"] for call in calls] == [[origin], [alternate]]
     assert [call["quality"] for call in calls] == ["HI_RES_LOSSLESS", "HI_RES_LOSSLESS"]
+
+
+@pytest.mark.parametrize("legacy_success", [True, False])
+def test_atmos_italian_lookup_waits_for_existing_transfer(monkeypatch, tmp_path, legacy_success):
+    original = "https://open.spotify.com/track/0000000000000000000004"
+    native = "https://music.apple.com/it/album/10/1694363174?i=1694363425"
+    calls = []
+    _install_fake_mornye(monkeypatch, calls, [
+        {"failed": [SimpleNamespace(provider="amazon", source=original, reason="HTTP 404")]},
+        ({"create_file": "01 Atmos Track.m4a"} if legacy_success else
+         {"failed": [SimpleNamespace(provider="apple", source=original, reason="checkAvailability returned no track_id")]}),
+        {"create_file": "01 Atmos Track.m4a"},
+    ])
+
+    async def italian(*args):
+        assert not legacy_success and len(calls) == 2
+        return native
+
+    monkeypatch.setattr(ms, "_resolve_apple_it_url", italian)
+    saved = asyncio.run(ms.download_mornye(_sample_candidate(original), [1], tmp_path, "atmos", _DummyReporter()))
+    assert len(saved) == 1
+    assert [call["sources"] for call in calls] == ([[original], [original]] if legacy_success else
+                                                   [[original], [original], [native]])
+
+
+@pytest.mark.parametrize("legacy_success", [True, False])
+def test_flac_italian_lookup_waits_for_existing_quality_paths(monkeypatch, tmp_path, legacy_success):
+    original = "https://open.spotify.com/track/0000000000000000000004"
+    native = "https://music.apple.com/it/album/10/1694363174?i=1694363425"
+    calls = []
+    miss = {"failed": [SimpleNamespace(provider="apple", source=original, reason="No matching Apple Music recording available")]}
+    _install_fake_mornye(monkeypatch, calls, [
+        miss, {"create_file": "01 Atmos Track.flac"} if legacy_success else miss,
+        {"create_file": "01 Atmos Track.flac"},
+    ])
+    monkeypatch.setattr(ms, "_finalize_flac_results", lambda files, *_: {1: files[0]})
+
+    async def italian(*args):
+        assert not legacy_success and [call["quality"] for call in calls] == ["HI_RES_LOSSLESS", "LOSSLESS"]
+        return native
+
+    monkeypatch.setattr(ms, "_resolve_apple_it_url", italian)
+    saved = asyncio.run(ms.download_mornye(_sample_candidate(original), [1], tmp_path, "flac", _DummyReporter()))
+    assert len(saved) == 1
+    assert [call["sources"] for call in calls] == ([[original], [original]] if legacy_success else
+                                                   [[original], [original], [native]])

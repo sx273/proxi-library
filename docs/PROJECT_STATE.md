@@ -325,3 +325,11 @@ Suite completa Docker isolata con 312 test Python e 15 Node superati. Dopo gli u
 La risoluzione Apple richiede un tipo entità coerente con il riferimento pubblico o verificato dal catalogo. Il primo tentativo conserva lo storefront risolto. Dopo una mancata disponibilità a catalogo, il riferimento pubblico può essere ritentato una volta nell'altro storefront tra Italia e Stati Uniti con lo stesso ID. Quando la ricerca traccia si esaurisce, una riga univoca per titolo, disco e posizione nell'album nativo può fornire il riferimento `?i=`, anche con durata diversa o marker Atmos assente. I log riportano ID pubblico, tipo e storefront. La pipeline Atmos continua a controllare JOC dopo il trasferimento. FLAC può riprovare presso Apple allo stesso livello qualitativo dopo un errore di associazione del catalogo, prima di passare a Lossless.
 
 Verifica Docker isolata con 317 test Python e 15 Node superati. I test mirati coprono l'ID artista spurio, la durata divergente, il mantenimento del primo storefront, un solo cambio US↔IT e il recupero FLAC allo stesso tier.
+
+## Ricerca Apple Music per album nel catalogo IT · baseline a6d164a
+
+Per una traccia ancora mancante dopo i percorsi esistenti, Atmos e FLAC possono cercare l'album nel catalogo IT. Occorre un solo album con titolo e artista corrispondenti e una sola traccia nativa con titolo, disco e posizione corrispondenti. L'URL Apple conserva lo storefront IT. La durata e l'assenza del marker Atmos non scartano l'associazione. La verifica JOC resta a valle del trasferimento.
+
+La fixture FASHION risolve l'album `1694363174` e la traccia `1694363425`. I test controllano anche che il catalogo IT resti inutilizzato quando i percorsi esistenti portano a un trasferimento riuscito e che il job riusi la stessa ricerca per più tracce dello stesso album. I log indicano origine, ID pubblico, tipo, storefront e stadio di ricerca senza riferimenti di sessione. La consegna reale su ZimaOS resta da verificare.
+
+Verifica Docker isolata con 325 test Python e 15 Node superati.
