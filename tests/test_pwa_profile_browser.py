@@ -196,6 +196,7 @@ def test_startup_sound_first_tap_and_persistent_setting():
             page = await context.new_page()
             page_errors = []
             page.on("pageerror", page_errors.append)
+            settings_ready = asyncio.Event()
             settings = {
                 "service": "proxi-mornye", "music_folder": "", "music_root": "/music",
                 "music_directory": "/music", "storage": "music",
@@ -207,6 +208,7 @@ def test_startup_sound_first_tap_and_persistent_setting():
                 if not url.startswith(origin):
                     return await route.abort()
                 if url == origin + "/api/settings":
+                    await settings_ready.wait()
                     if route.request.method == "PUT":
                         settings.update(route.request.post_data_json)
                     return await route.fulfill(json=settings)
@@ -235,11 +237,13 @@ def test_startup_sound_first_tap_and_persistent_setting():
             await page.goto(origin)
             await page.locator("#profileIntroForm").wait_for()
             await page.wait_for_function("startupAttempts.length === 1")
+            assert not settings_ready.is_set()
             assert await page.evaluate("startupAttempts") == [{"src": "/static/startup.mp3?v=1", "active": False}]
             await page.locator("#profileIntroName").tap()
-            await page.wait_for_function("sessionStorage.getItem('proxi-startup-sound-played') === '1'")
+            await page.wait_for_function("startupAudio.currentTime > 0")
             assert await page.evaluate("startupAttempts.map(attempt => attempt.active)") == [False, True]
             assert 3 < await page.evaluate("startupAudio.duration") < 5
+            settings_ready.set()
             await page.locator("#profileSkip").tap()
             await page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
             assert await page.evaluate("startupAttempts.length") == 2
@@ -263,6 +267,15 @@ def test_startup_sound_first_tap_and_persistent_setting():
             await fresh.locator("#settingsOpen").tap()
             assert await fresh.get_by_role("checkbox", name="Suono di apertura").is_checked()
             assert await fresh.evaluate("startupAttempts.length") == 0
+            settings["startup_sound_available"] = True
+            late = await context.new_page()
+            await late.clock.install()
+            await late.goto(origin)
+            await late.wait_for_function("startupAttempts.length === 1")
+            await late.clock.fast_forward(2600)
+            await late.locator("#settingsOpen").tap()
+            assert await late.evaluate("startupAttempts.length") == 1
+            assert await late.evaluate("startupAudio.paused && startupAudio.preload === 'auto'")
             assert not page_errors
             await browser.close()
 

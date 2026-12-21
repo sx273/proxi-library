@@ -17,6 +17,7 @@ let artistEntrance = [];
 let artistSearchRequest;
 let searchedArtists = [];
 let artistExit;
+let artistBackPending = false;
 let artistFrame;
 let artistOwnershipVisible = [];
 
@@ -159,6 +160,8 @@ function dismissMusicPanel() {
   if (confirmDialog.open) {
     albumPreviewRequest?.abort();
     albumMotion?.cancel();
+    albumExit?.cancel();
+    albumExit = null;
     confirmDialog.close();
     confirmDialog.classList.remove("is-leaving");
     unlockBodyScroll();
@@ -210,9 +213,7 @@ function restoreMusicRoute(destination) {
   pendingSearch?.abort();
   artistSearchRequest?.abort();
   albumPreviewRequest?.abort();
-  const sameView = screen === route.screen && (route.screen !== "artist-page" ||
-    (artistKey(artistState?.requested) === artistKey(route.artist) &&
-      artistState?.collection === (route.collection || "")));
+  const sameView = isCurrentMusicView(route);
   if (!sameView) dismissMusicPanel();
   const correctProvider = !route.service || route.service === currentSettings.service;
   if (route.screen === "artist-page" && route.artist) {
@@ -265,6 +266,12 @@ function restoreMusicRoute(destination) {
   void refreshVisibleOwnership();
 }
 
+function isCurrentMusicView(route) {
+  return screen === route.screen && (route.screen !== "artist-page" ||
+    (artistKey(artistState?.requested) === artistKey(route.artist) &&
+      artistState?.collection === (route.collection || "")));
+}
+
 function bindMusicNavigation() {
   // History stores references only. Older entries can be fetched again.
   activeMusicRoute = { screen: "home", key: `${Date.now()}-0` };
@@ -273,6 +280,25 @@ function bindMusicNavigation() {
   window.addEventListener("popstate", event => {
     const route = event.state?.proxi;
     if (route && ["home", "search", "downloads", "history", "artist-page"].includes(route.screen)) {
+      artistBackPending = false;
+      if (albumExit && confirmDialog.open && !route.panel && !isCurrentMusicView(route)) {
+        albumExit.finished.then(() => {
+          if (history.state?.proxi?.key === route.key) restoreMusicRoute(route);
+        }).catch(() => {});
+        return;
+      }
+      if (screen === "artist-page" && !confirmDialog.open && !isCurrentMusicView(route)) {
+        artistExit ??= animateSurfaceExit(artistView);
+        if (artistExit) {
+          const exit = artistExit;
+          exit.finished.then(() => {
+            if (artistExit === exit && history.state?.proxi?.key === route.key) restoreMusicRoute(route);
+          }).catch(() => {});
+          return;
+        }
+      }
+      artistExit?.cancel();
+      artistExit = null;
       restoreMusicRoute(route);
     }
   });
@@ -321,7 +347,7 @@ function bindMusicNavigation() {
   });
 }
 
-function artistTransition(entering) {
+function artistTransition() {
   const groups = artistView.classList.contains("artist-compact")
     ? [[".artist-compact-title", "translateY(4px) scale(.98)", 2, 0],
        [".artist-sections", "translateY(8px)", 0, 22]]
@@ -331,28 +357,20 @@ function artistTransition(entering) {
   return groups.flatMap(([selector, transform, blur, delay]) => {
     const element = artistView.querySelector(selector);
     if (!element || element.getBoundingClientRect().top > innerHeight) return [];
-    const moving = { opacity: entering ? .15 : .1, transform, ...(blur && { filter: `blur(${blur}px)` }) };
+    const moving = { opacity: .15, transform, ...(blur && { filter: `blur(${blur}px)` }) };
     const resting = { opacity: 1, transform: "none", ...(blur && { filter: "none" }) };
-    return [element.animate(entering ? [moving, resting] : [resting, moving], {
-      duration: entering ? 300 : 165, delay: entering ? delay : 0,
-      easing: entering ? "cubic-bezier(.22,.74,.24,1)" : "cubic-bezier(.45,0,.7,1)",
-      fill: entering ? "backwards" : "forwards",
+    return [element.animate([moving, resting], {
+      duration: 300, delay,
+      easing: "cubic-bezier(.22,.74,.24,1)",
+      fill: "backwards",
     })];
   });
 }
 
 function returnFromArtist() {
-  if (reducedMotion.matches) {
-    history.back();
-    return;
-  }
-  if (artistExit) return;
-  const routeKey = activeMusicRoute?.key;
-  artistEntrance.forEach(animation => animation.cancel());
-  artistExit = artistTransition(false);
-  Promise.all(artistExit.map(animation => animation.finished)).then(() => {
-    if (activeMusicRoute?.key === routeKey) history.back();
-  }).catch(() => {});
+  if (artistBackPending || artistExit) return;
+  artistBackPending = true;
+  history.back();
 }
 
 function showArtistPicker(artists) {
@@ -408,9 +426,10 @@ function stopArtistRequests() {
   artistPageObserver?.disconnect();
   artistEntrance.forEach(animation => animation.cancel());
   artistEntrance = [];
-  artistExit?.forEach(animation => animation.cancel());
+  artistExit?.cancel();
   artistView.querySelector(".artist-picker[open]")?.close();
   artistExit = null;
+  artistBackPending = false;
   artistOwnershipVisible = [];
   if (artistFrame !== undefined) cancelAnimationFrame(artistFrame);
   artistFrame = undefined;
@@ -537,7 +556,7 @@ function mountArtistPage(artist, collection, snapshot, routeScroll = 0) {
   renderArtistSections(null, artwork);
   window.scrollTo(0, routeScroll || 0);
   artistScrollUpdate();
-  if (!collection && !reducedMotion.matches) artistEntrance = artistTransition(true);
+  if (!collection && !reducedMotion.matches) artistEntrance = artistTransition();
   void prepareArtistPage(state, controller, routeScroll);
 }
 

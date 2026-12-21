@@ -515,10 +515,30 @@ def test_store_sheet_and_artist_collections():
                         await panel.dispatch_event("click")
                     else:
                         await page.go_back()
+                    if inset:
+                        await page.wait_for_function("""() =>
+                          confirmDialog.open && albumExit?.effect.getTiming().duration === 270 &&
+                          getComputedStyle(confirmDialog, "::backdrop").animationName === "sheet-backdrop-exit"
+                        """)
                     await panel.wait_for(state="hidden")
                     assert await page.evaluate("history.state.proxi.key") == initial_route
                     assert not await panel.evaluate("(node) => node.open")
                     await card.get_by_role("img", name="Già presente").wait_for()
+
+                if inset:
+                    await title.click()
+                    await panel.locator("#confirmTitle").get_by_text("Brano Uno").wait_for()
+                    await panel.locator("#rejectDownload").click()
+                    await page.wait_for_function("confirmDialog.open && albumExit")
+                    await page.evaluate("""() => openStoreAlbumModal({
+                      id: "other-panel", kind: "album", title: "Altro album", artist: "Altro artista"
+                    }, null, { id: "other-panel", title: "Altro album", artist: "Altro artista",
+                      available_count: 0, tracks: [] })""")
+                    await panel.locator("#confirmTitle").get_by_text("Altro album").wait_for()
+                    assert await panel.evaluate("(node) => node.open && !albumExit")
+                    await panel.locator("#rejectDownload").click()
+                    await panel.wait_for(state="hidden")
+                    assert await page.evaluate("history.state.proxi.key") == initial_route
 
                 await page.evaluate("(artist) => openMusicArtist(artist)", ARTIST)
                 follow = page.get_by_role("button", name="Segui +", exact=True)
@@ -554,6 +574,20 @@ def test_store_sheet_and_artist_collections():
                 await page.get_by_role("button", name="Dal più vecchio").wait_for()
                 assert await page.locator("[data-artist-back]").evaluate("(e) => e.getBoundingClientRect().top") >= inset
                 await page.get_by_role("button", name="Indietro").click()
+                if inset:
+                    await page.wait_for_function("""() =>
+                      artistView.classList.contains("artist-collection-mode") &&
+                      artistExit?.effect.target === artistView && artistExit.effect.getTiming().duration === 270
+                    """)
+                await page.locator("#artist-page:not(.artist-collection-mode)").wait_for()
+                await page.go_back()
+                if inset:
+                    await page.wait_for_function("""() =>
+                      !artistView.hidden && artistExit?.effect.target === artistView
+                    """)
+                await page.locator("#artist-page").wait_for(state="hidden")
+                await page.go_forward()
+                await page.locator("#artist-page").wait_for()
                 await page.emulate_media(reduced_motion="reduce")
                 await page.locator('[data-artist-section="singles"]').get_by_role("button", name="Vedi tutto").click()
                 await page.get_by_role("heading", name="Singoli ed EP").wait_for()

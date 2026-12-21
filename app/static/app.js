@@ -92,14 +92,16 @@ const storeItemMap = new Map();
 // Audio preview state
 let currentPreview = null;
 let startupAudio = null;
+let cancelStartupGesture;
+const startupSoundPreference = "proxi-startup-sound";
 
 const PLAY_ICON_SVG = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5.5v13l10.5-6.5z"/></svg>';
 const PAUSE_ICON_SVG = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7.5 5.5h3.5v13H7.5zM13.5 5.5H17v13h-3.5z"/></svg>';
 
 /** Reveal the Store on the intro's timeline while its requests run in the background. */
-function initSplash(settingsReady) {
+function initSplash() {
   window.resetBootScroll?.();
-  settingsReady.then(startOpeningSound).catch(() => {});
+  startOpeningSound();
   const overlay = document.querySelector("#splashOverlay");
   const intro = typeof prepareDeviceProfile === "function" && prepareDeviceProfile();
   const finish = () => {
@@ -135,41 +137,53 @@ function initSplash(settingsReady) {
 }
 
 function startOpeningSound() {
-  if (!currentSettings.startup_sound_available || currentSettings.startup_sound === false) return;
   const sessionKey = "proxi-startup-sound-played";
   try {
     if (sessionStorage.getItem(sessionKey)) return;
-  } catch {
-    // The opening sound can still play once in this document with storage disabled.
-  }
+    sessionStorage.setItem(sessionKey, "1");
+  } catch { /* Storage is optional. */ }
+  try {
+    if (localStorage.getItem(startupSoundPreference) === "off") return;
+  } catch { /* The preference defaults to on. */ }
+  if (document.hidden) return;
+  const deadline = performance.now() + 2500;
   const audio = new Audio();
   startupAudio = audio;
-  audio.preload = "metadata";
+  audio.preload = "auto";
   audio.src = "/static/startup.mp3?v=1";
   const gestures = ["touchend", "click"];
+  let expires;
 
   function stopListening() {
+    clearTimeout(expires);
     for (const gesture of gestures) window.removeEventListener(gesture, playOnGesture, true);
+    document.removeEventListener("visibilitychange", stopWhenHidden);
+    cancelStartupGesture = null;
   }
 
-  function markPlayed() {
-    try { sessionStorage.setItem(sessionKey, "1"); } catch { /* Storage is optional. */ }
+  function stopWhenHidden() {
+    if (!document.hidden) return;
+    stopListening();
+    audio.pause();
   }
 
   function playOnGesture(event) {
     if (!event.isTrusted) return;
     stopListening();
-    if (currentSettings.startup_sound === false) return;
-    audio.play().then(markPlayed, () => {});
+    if (performance.now() < deadline) audio.play().catch(() => {});
   }
 
   audio.addEventListener("error", stopListening, { once: true });
-  audio.play().then(markPlayed, error => {
-    if (error.name === "NotAllowedError" && currentSettings.startup_sound !== false) {
+  document.addEventListener("visibilitychange", stopWhenHidden);
+  cancelStartupGesture = stopListening;
+  audio.play().then(stopListening, error => {
+    const remaining = deadline - performance.now();
+    if (error.name === "NotAllowedError" && cancelStartupGesture && remaining > 0) {
       for (const gesture of gestures) {
         window.addEventListener(gesture, playOnGesture, { capture: true, passive: true });
       }
-    }
+      expires = setTimeout(stopListening, remaining);
+    } else stopListening();
   });
 }
 
@@ -267,8 +281,13 @@ async function loadSettings() {
 
 function applySettings(settings) {
   currentSettings = settings;
-  document.querySelector("#startupSound").checked = settings.startup_sound !== false;
-  if (settings.startup_sound === false) startupAudio?.pause();
+  const startupEnabled = settings.startup_sound !== false;
+  document.querySelector("#startupSound").checked = startupEnabled;
+  try { localStorage.setItem(startupSoundPreference, startupEnabled ? "on" : "off"); } catch {}
+  if (!startupEnabled || settings.startup_sound_available === false) {
+    cancelStartupGesture?.();
+    startupAudio?.pause();
+  }
   document.querySelector("#musicFolder").value = settings.music_folder;
   const storage = document.querySelector("#storageDefault");
   fillStorageOptions(storage);
@@ -1707,9 +1726,15 @@ function renderConfirmSheet({
 }
 
 async function openStoreAlbumModal(item, origin, loadedPreview = null, snapshot = null) {
-  if (!item || (!restoringMusicRoute && (panelBackPending || confirmDialog.classList.contains("is-leaving")))) return;
+  if (!item) return;
+  const leaving = confirmDialog.classList.contains("is-leaving");
+  if (!restoringMusicRoute) {
+    if (panelBackPending) return;
+    if (leaving && (origin || item.id === confirmCandidate ||
+        (confirmSheetItem && musicPanelKey(confirmSheetItem) === musicPanelKey(item)))) return;
+  }
   const sourceItem = item;
-  if (!restoringMusicRoute && confirmDialog.open && !confirmDialog.classList.contains("is-leaving") &&
+  if (!restoringMusicRoute && confirmDialog.open && !leaving &&
       activeMusicRoute?.panel && musicPanelKey(activeMusicRoute.panel) === musicPanelKey(item)) return;
   recordMusicPanel(item);
   confirmPanelGeneration++;
@@ -2131,6 +2156,15 @@ function unlockBodyScroll() {
 }
 
 let albumMotion;
+let albumExit;
+
+function animateSurfaceExit(surface) {
+  if (reducedMotion.matches || typeof surface.animate !== "function") return null;
+  return surface.animate([
+    { opacity: 1, transform: "none", filter: "none" },
+    { opacity: 0, transform: "translateY(12px)", filter: "blur(2px)" },
+  ], { duration: 270, easing: "cubic-bezier(.22,.74,.24,1)", fill: "forwards" });
+}
 function bindAlbumScroll() {
   const scroller = confirmDialog.querySelector(".sheet-scroll");
   const art = scroller.querySelector(".hero-image");
@@ -2155,6 +2189,8 @@ function bindAlbumScroll() {
 }
 
 function openConfirmModal() {
+  albumExit?.cancel();
+  albumExit = null;
   confirmDialog.classList.remove("compact");
   confirmDialog.append(miniPlayer, toast);
   confirmDialog.classList.remove("is-leaving");
@@ -2187,10 +2223,12 @@ function closeConfirmModal({ fromHistory = false } = {}) {
     confirmDialog.classList.remove("is-leaving");
     unlockBodyScroll();
   };
-  if (!albumMotion || !albumMotion.currentTime || reducedMotion.matches) return finish();
-  albumMotion.onfinish = finish;
-  albumMotion.playbackRate = -1.26;
-  albumMotion.play();
+  // Let any in-flight header entrance finish beneath the whole-sheet exit.
+  const exit = albumExit = animateSurfaceExit(confirmDialog);
+  if (!exit) return finish();
+  exit.finished.then(() => {
+    if (albumExit === exit) finish();
+  }).catch(() => {});
 }
 
 /** Prepare the confirmation dialog using the exact candidate and track list. */
@@ -3289,6 +3327,7 @@ function bindEvents() {
     else closeConfirmModal();
   });
   confirmDialog.addEventListener("click", (event) => {
+    if (confirmDialog.classList.contains("is-leaving")) return;
     if (event.target.closest("[data-music-artist], [data-music-panel], [data-music-search]")) return;
     const formatOverlay = confirmDialog.querySelector("#formatSheetOverlay");
     if (formatOverlay && !formatOverlay.hidden) {
@@ -3368,6 +3407,8 @@ function bindEvents() {
     entrances.get(confirmDialog.querySelector("#confirmTracks"))?.disconnect();
     albumMotion?.cancel();
     albumMotion = null;
+    albumExit?.cancel();
+    albumExit = null;
     confirmDialog.classList.remove("is-leaving");
     unlockBodyScroll();
   });
@@ -3893,8 +3934,8 @@ function openNotificationLink() {
 }
 
 async function initialize() {
+  initSplash();
   const settingsReady = loadSettings();
-  initSplash(settingsReady);
   observeSkeletons();
   bindDock();
   prepareStoreSkeletons();

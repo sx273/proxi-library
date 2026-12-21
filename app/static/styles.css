@@ -1826,6 +1826,15 @@ p {
   background: rgba(0, 0, 0, 0.85);
 }
 
+@media (prefers-reduced-motion: no-preference) {
+  .confirm-dialog.is-leaving::backdrop {
+    animation: sheet-backdrop-exit 270ms cubic-bezier(.22,.74,.24,1) forwards;
+  }
+  @keyframes sheet-backdrop-exit {
+    to { opacity: 0; }
+  }
+}
+
 .dialog-inner {
   padding: 24px;
 }
