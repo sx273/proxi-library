@@ -2725,10 +2725,17 @@ async function actOnJob(button) {
   }
 }
 
-function mornyeFlacCompleted(job) {
+const mornyeFlacProgressByJob = new Map();
+
+function mornyeFlacProgress(job) {
   if (job.format !== "flac" || job.service !== "proxi-mornye") return null;
-  return Object.values(job.tracks || {}).filter(t =>
-    ["validated", "publishing", "complete", "owned"].includes(t.phase)).length;
+  // FLAC marks the whole provider batch as finalizing. Only tracks with a
+  // completed transfer count at that stage, before validation confirms files.
+  const received = Object.values(job.tracks || {}).filter(track => track.transferred ||
+    ["transferred", "converting", "validated", "publishing", "complete", "owned"].includes(track.phase)).length;
+  const progress = Math.max(received, mornyeFlacProgressByJob.get(job.id) ?? 0);
+  mornyeFlacProgressByJob.set(job.id, progress);
+  return progress;
 }
 
 function currentJobTrack(job, previous) {
@@ -2753,6 +2760,7 @@ function currentJobTrack(job, previous) {
   const downloadingProgress = job.status === "downloading" && track?.phase === "downloading";
   const transferring = !job.publishing && (downloadingProgress ||
     (["queued", "downloading"].includes(job.status) && ["queued", "waiting"].includes(track?.phase)));
+  const flacProgress = mornyeFlacProgress(job);
   return {
     key: key || "",
     attempt: track?.attempt || 0,
@@ -2760,7 +2768,8 @@ function currentJobTrack(job, previous) {
     title: track?.title || track?.label?.replace(/^\d+\.\s+/, "") || (job.kind !== "album" ? job.title : phase),
     total: ids.length,
     album: job.kind === "album" || ids.length > 1,
-    transferred: mornyeFlacCompleted(job) ?? job.summary?.transferred ?? transferred.length,
+    flacProgress,
+    transferred: flacProgress ?? job.summary?.transferred ?? transferred.length,
     phase,
     transferring,
     percent: downloadingProgress && Number.isFinite(track.progress) ? track.progress : null,
@@ -2854,15 +2863,15 @@ function renderActiveJob(row, job) {
   const requester = row.querySelector("[data-requester]");
   requester.hidden = !job.requester_name;
   requester.textContent = job.requester_name ? `Richiesto da ${job.requester_name}` : "";
-  renderActiveTrack(row, currentJobTrack(job, row.querySelector(".job-playing-track").dataset.track));
+  const frame = currentJobTrack(job, row.querySelector(".job-playing-track").dataset.track);
+  renderActiveTrack(row, frame);
   const albumProgress = row.querySelector(".album-progress");
   albumProgress.hidden = !album;
   if (album) {
     const tracks = Object.values(job.tracks);
-    const completed = mornyeFlacCompleted(job);
-    if (completed !== null) {
-      const percent = tracks.length ? Math.floor(100 * completed / tracks.length) : 0;
-      albumProgress.firstElementChild.textContent = `Validate o già presenti · ${completed}/${tracks.length} · ${percent}%`;
+    if (frame.flacProgress !== null) {
+      const percent = frame.total ? Math.floor(100 * frame.transferred / frame.total) : 0;
+      albumProgress.firstElementChild.textContent = `Trasferite, validate o già presenti · ${frame.transferred}/${frame.total} · ${percent}%`;
       albumProgress.lastElementChild.value = percent;
     } else {
       const received = tracks.filter(t => (t.phase !== "queued" && t.transferred) || ["transferred", "validated", "publishing", "complete", "owned"].includes(t.phase)).length;
