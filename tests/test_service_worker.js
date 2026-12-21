@@ -5,7 +5,7 @@ const fs = require("node:fs");
 
 test("the dashboard updates its script and revalidates the notification worker", async () => {
   const html = fs.readFileSync("app/static/index.html", "utf8");
-  assert.match(html, /\/static\/app\.js\?v=55"/);
+  assert.match(html, /\/static\/app\.js\?v=56"/);
   assert.match(html, /\/static\/device-profile\.js\?v=4"/);
   const source = fs.readFileSync("app/static/device-profile.js", "utf8");
   const registrations = [];

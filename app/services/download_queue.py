@@ -8,7 +8,7 @@ from pathlib import Path
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from app.services.audio_publication import same_recording
-from app.services import notifications
+from app.services import library_intelligence, notifications
 
 ACTIVE = {"queued", "downloading", "cancelling", "paused"}
 
@@ -55,8 +55,9 @@ def published_file_is_present(track):
 
 
 class DownloadQueue:
-    def __init__(self, path):
+    def __init__(self, path, publication_roots=None):
         self.path = path
+        self.publication_roots = publication_roots
 
     def initialize(self):
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -146,22 +147,58 @@ class DownloadQueue:
         row = db.execute("SELECT job_id FROM queue_requests WHERE key=?", (key,)).fetchone()
         return row[0] if row else None
 
-    @staticmethod
-    def _conflict(db, job, identities):
-        for other_id, other_status, snapshot, previous, visible in db.execute(
-            "SELECT id, status, snapshot, identities, visible FROM queue_jobs WHERE format=?",
-            (job["format"],),
-        ):
-            if other_id == job["id"]:
-                continue
+    def _matches(self, db, identities, *, job=None, publications_only=False):
+        if not identities:
+            return
+        roots = self.publication_roots() if self.publication_roots is not None else None
+        query = "SELECT id, status, snapshot, identities, visible, format FROM queue_jobs"
+        params = ()
+        if job is not None:
+            query += " WHERE format=? AND id<>?"
+            params = (job["format"], job["id"])
+        for job_id, status, snapshot, previous, visible, audio_format in db.execute(query, params):
             other = json.loads(snapshot)
+            retry_numbers = other.get("retry_track_numbers")
             for number, identity in json.loads(previous).items():
                 track = other["tracks"].get(number, {})
-                reserved = visible and other_status in ACTIVE and track.get("phase") not in {None, "owned", "complete"}
-                overlaps = any(same_recording(identity, selected) for selected in identities.values())
-                if overlaps and (reserved or (track.get("phase") == "complete" and published_file_is_present(track))):
-                    return other if reserved else None, True
-        return None, False
+                phase = track.get("phase")
+                reserved = (not publications_only and visible and status in ACTIVE
+                            and phase not in {None, "owned", "complete"}
+                            and (retry_numbers is None or int(number) in retry_numbers))
+                if not reserved and phase != "complete":
+                    continue
+                selected = [int(n) for n, value in identities.items() if same_recording(identity, value)]
+                if not selected:
+                    continue
+                path = None
+                if not reserved:
+                    if not published_file_is_present(track):
+                        continue
+                    file = Path(track["file"])
+                    if roots is not None:
+                        try:
+                            resolved = file.resolve(strict=True)
+                        except (OSError, RuntimeError):
+                            continue
+                        root = next((root for root in roots if resolved.is_relative_to(root)), None)
+                        if root is None:
+                            continue
+                        relative = resolved.relative_to(root)
+                        if (resolved.suffix.lower() not in library_intelligence.EXTENSIONS
+                                or any(part.startswith(".") or part in library_intelligence.SKIP
+                                       for part in relative.parts)):
+                            continue
+                        path = str(Path("library") / relative)
+                    else:
+                        path = file.name
+                yield other, {"job_id": job_id, "status": status, "visible": bool(visible),
+                              "track_number": int(number), "track_title": track.get("title") or identity["title"],
+                              "selected_numbers": selected, "branch": "reserved" if reserved else "published",
+                              "format": audio_format, **({"file_path": path} if path else {})}
+
+    def published_tracks(self, identities):
+        with closing(self.connect()) as db:
+            return [match for _, match in self._matches(db, identities, publications_only=True)]
 
     def submit(self, job, candidate, identities, request_key, free_bytes=None):
         with closing(self.connect()) as db, db:
@@ -171,12 +208,11 @@ class DownloadQueue:
             if row:
                 return json.loads(row[0]), False
             db.execute("DELETE FROM queue_requests WHERE key=?", (request_key,))
-            other, conflict = self._conflict(db, job, identities)
-            if conflict:
-                if other and other["status"] in ACTIVE and other.get("selection") == job["selection"]:
+            for other, conflict in self._matches(db, identities, job=job):
+                if conflict["branch"] == "reserved" and other.get("selection") == job["selection"]:
                     db.execute("INSERT INTO queue_requests VALUES (?,?)", (request_key, other["id"]))
                     return other, False
-                raise ReservationConflict
+                raise ReservationConflict(conflict)
             if free_bytes is not None:
                 self._reserve_space(db, job, free_bytes)
             db.execute("INSERT INTO queue_jobs(id, status, snapshot, candidate, identities, format)"
@@ -205,10 +241,13 @@ class DownloadQueue:
             if reserve:
                 row = db.execute("SELECT identities FROM queue_jobs WHERE id=?", (job["id"],)).fetchone()
                 if row:
+                    retry_numbers = job.get("retry_track_numbers")
                     identities = {n: identity for n, identity in json.loads(row[0]).items()
-                                  if job["tracks"][n]["phase"] not in {"owned", "complete"}}
-                    if self._conflict(db, job, identities)[1]:
-                        raise ReservationConflict
+                                  if job["tracks"][n]["phase"] not in {"owned", "complete"}
+                                  and (retry_numbers is None or int(n) in retry_numbers)}
+                    match = next(self._matches(db, identities, job=job), None)
+                    if match:
+                        raise ReservationConflict(match[1])
             if free_bytes is not None:
                 self._reserve_space(db, job, free_bytes)
             snapshot = self._snapshot(job)
@@ -248,7 +287,9 @@ class DownloadQueue:
 
 
 class ReservationConflict(Exception):
-    pass
+    def __init__(self, conflict):
+        super().__init__(conflict["branch"])
+        self.conflict = conflict
 
 
 class InsufficientSpace(Exception):

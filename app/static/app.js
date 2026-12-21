@@ -139,7 +139,10 @@ async function request(path, options = {}) {
   });
   const payload = await response.json().catch(() => ({}));
   if (!response.ok) {
-    const error = new Error(payload.detail || `Richiesta non riuscita (${response.status}).`);
+    const detail = payload.detail;
+    const message = typeof detail === "string" ? detail : detail?.message;
+    const error = new Error(message || `Richiesta non riuscita (${response.status}).`);
+    error.detail = detail;
     error.status = response.status;
     throw error;
   }
@@ -907,15 +910,8 @@ async function refreshVisibleOwnership() {
       applyCandidateOwnership(item.id, item.ownership);
     } });
     for (const track of confirmSheetTracks) {
-      targets.push({ item: track, apply: item => {
-        if (confirmSheetItem !== panel) return;
-        const row = confirmDialog.querySelector(`[data-track-number="${item.number}"]`);
-        if (!row) return;
-        const choice = row.querySelector(".track-choice");
-        const disabled = !item.available || isOwned(item);
-        if (choice.disabled !== disabled) choice.checked = !disabled;
-        choice.disabled = disabled;
-        row.querySelector("[data-ownership]").innerHTML = ownershipMark(item);
+      targets.push({ item: track, sheetCandidate: confirmCandidate, apply: item => {
+        if (confirmSheetItem === panel) paintSheetTrackOwnership(item);
       } });
     }
   } else if (screen === "home" && storeUncovered()) {
@@ -960,7 +956,8 @@ async function refreshVisibleOwnership() {
       const batch = pending.slice(offset, offset + 30);
       const payload = await request("/api/library/ownership", {
         method: "POST",
-        body: JSON.stringify(batch.map(({ item }) => ({
+        body: JSON.stringify(batch.map(({ item, sheetCandidate }) => ({
+          ...(sheetCandidate ? { sheet_candidate: sheetCandidate, sheet_track: item.number } : {}),
           ...item.identity, id: item.id, title: item.title, artist: item.artist,
           album: item.album, kind: item.kind, service: item.service || currentSettings.service,
           ...Object.fromEntries(["isrc", "musicbrainz_recording_id", "musicbrainz_release_id", "catalog",
@@ -1793,6 +1790,16 @@ async function openStoreAlbumModal(item, origin, loadedPreview = null, snapshot 
   }
 }
 
+function paintSheetTrackOwnership(item) {
+  const row = confirmDialog.querySelector(`[data-track-number="${item.number}"]`);
+  if (!row) return;
+  const choice = row.querySelector(".track-choice");
+  const disabled = !item.available || isOwned(item);
+  if (choice.disabled !== disabled) choice.checked = !disabled;
+  choice.disabled = disabled;
+  row.querySelector("[data-ownership]").innerHTML = ownershipMark(item);
+}
+
 function syncModalTrackSelection(allAlreadyOwned = false) {
   const container = document.querySelector("#confirmTracks");
   if (!container) return;
@@ -2414,6 +2421,7 @@ async function startDownload(audioFormat = "flac") {
     showToast("Seleziona almeno una traccia.");
     return;
   }
+  const generation = confirmPanelGeneration;
   downloadSubmitting = true;
   renderMenuSuspensions();
   const artwork = confirmDialog.querySelector(".hero-image").dataset.art;
@@ -2433,6 +2441,18 @@ async function startDownload(audioFormat = "flac") {
     showToast("Download avviato sul server.");
     showNewDownload(result, artwork);
   } catch (error) {
+    if (confirmDialog.open && generation === confirmPanelGeneration && Array.isArray(error.detail?.tracks)) {
+      for (const update of error.detail.tracks) {
+        const track = confirmSheetTracks?.find(track => track.number === update.number);
+        if (!track) continue;
+        Object.assign(track, update);
+        if (libraryRevision) ownershipRevisions.set(track, libraryRevision);
+        paintSheetTrackOwnership(track);
+      }
+      const allOwned = confirmSheetTracks?.every(isOwned) === true;
+      confirmDialog.dataset.allOwned = String(allOwned);
+      syncModalTrackSelection(allOwned);
+    }
     showToast(error.message);
   } finally {
     downloadSubmitting = false;

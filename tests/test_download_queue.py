@@ -142,3 +142,38 @@ def test_reopen_releases_legacy_hidden_and_terminal_recordings(tmp_path):
     assert reopened.submit(job("duplicate", "retry", (1, 3)), {}, identities(1, 3), "duplicate")[0]["id"] == "new"
     reopened.remove("new")
     assert reopened.submit(job("resubmit", "retry", (1, 3)), {}, identities(1, 3), "same-request")[1]
+
+
+def test_retry_subset_reserves_only_selected_tracks(tmp_path):
+    queue = DownloadQueue(tmp_path / "queue.sqlite")
+    queue.initialize()
+    old = job("paused", "old", (1, 2))
+    queue.submit(old, {}, identities(1, 2), "old")
+    old.update(status="paused", retry_track_numbers=[1])
+    queue.save(old)
+    assert queue.submit(job("new", "new", (2,)), {}, identities(2), "new")[1]
+    with pytest.raises(ReservationConflict) as error:
+        queue.submit(job("duplicate", "other"), {}, identities(1), "other")
+    assert error.value.conflict["branch"] == "reserved"
+    assert error.value.conflict["track_number"] == 1 and error.value.conflict["visible"]
+
+
+@pytest.mark.parametrize("relative", ["../old-library/01.flac", ".staging/01.flac"])
+def test_publication_outside_visible_library_does_not_conflict(tmp_path, relative):
+    from app.services.download_queue import publication_stamp
+
+    library = tmp_path / "library"
+    library.mkdir()
+    queue = DownloadQueue(tmp_path / "queue.sqlite", lambda: [library])
+    queue.initialize()
+    old = job("old", "old")
+    queue.submit(old, {}, identities(1), "old")
+    file = (library / relative).resolve()
+    file.parent.mkdir(exist_ok=True)
+    file.write_bytes(b"fixture")
+    old.update(status="complete")
+    old["tracks"]["1"].update(phase="complete", file=str(file), file_stamp=publication_stamp(file))
+    queue.save(old)
+    queue.remove("old")
+    assert not queue.published_tracks(identities(1))
+    assert queue.submit(job("new", "new"), {}, identities(1), "new")[1]

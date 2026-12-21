@@ -191,7 +191,7 @@ _queue_wakeup = asyncio.Event()
 
 
 def _download_queue():
-    return DownloadQueue(DATABASE_FILE)
+    return DownloadQueue(DATABASE_FILE, _queue_publication_roots)
 
 
 def _lookup_job(job_id):
@@ -285,8 +285,8 @@ def _resume_due_pauses(queue):
         try:
             _reserve_retry(job)
         except HTTPException as exc:
-            if "prenotata o pubblicata" in str(exc.detail):
-                job.update(status="partial" if job["files"] else "error", error=exc.detail)
+            if isinstance(exc.detail, dict) and exc.detail.get("code") == "recording_conflict":
+                job.update(status="partial" if job["files"] else "error", error=exc.detail["message"])
             else:
                 job.update(status="paused", pause_reason="storage", pause=_storage_pause(job))
             queue.save(job)
@@ -907,6 +907,17 @@ def _invalidate_library_cache(paths=()) -> None:
     _library_paths.update(map(str, paths))
     if paths:
         _library_wakeup.set()
+
+
+def _queue_publication_roots():
+    roots = []
+    for storage in _storages().values():
+        try:
+            storage.identity()
+        except StorageUnavailable:
+            continue
+        roots.append(storage.root)
+    return sorted(roots, key=lambda root: -len(root.parts))
 
 
 def _library_scan_roots() -> list[Path]:
@@ -3428,6 +3439,53 @@ def _track_ownership(tracks):
     return [{**track, **_public_ownership(match)} for track, match in zip(tracks, matches)]
 
 
+def _queue_recordings(edition, tracks):
+    album = intelligence.normalized(edition["artist"]) + "/" + edition["album"]
+    return {str(track["number"]): recording_identity(track, album) for track in tracks}
+
+
+def _confirmed_track_ownership(edition, tracks):
+    indexed = [{**original, **result} for original, result in zip(tracks, _track_ownership(tracks))]
+    # Publication may precede the next library scan or supply stronger recording evidence.
+    identities = _queue_recordings(edition, [track for track in indexed
+                                             if track.get("title") and track["ownership"]["status"] != "present"])
+    if not identities:
+        return indexed, []
+    try:
+        publications = _download_queue().published_tracks(identities)
+    except sqlite3.Error:
+        return indexed, []
+    formats = {}
+    for entry in publications:
+        for number in entry["selected_numbers"]:
+            formats.setdefault(number, set()).add(entry["format"])
+    for track in indexed:
+        if found := formats.get(track["number"]):
+            track.update(_public_ownership(intelligence.ownership("present", found, "publication")))
+    return indexed, publications
+
+
+def _reservation_error(conflict, *, tracks=()):
+    conflict = dict(conflict)
+    for field in ("job_id", "track_title", "file_path"):
+        if field in conflict:
+            conflict[field] = _safe_job_text(conflict[field])
+    logger.warning("Conflitto coda branch=%s job=%s status=%s visible=%s track=%s title=%r path=%r",
+                   conflict["branch"], conflict["job_id"], conflict["status"], conflict["visible"],
+                   conflict["track_number"], conflict["track_title"], conflict.get("file_path"))
+    if conflict["branch"] == "published":
+        message = f'Già in libreria: {conflict["track_title"]}.'
+        if not tracks:
+            tracks = [{"number": number, **_public_ownership(
+                intelligence.ownership("present", [conflict["format"]], "publication"))}
+                      for number in conflict["selected_numbers"]]
+    else:
+        message = (f'Traccia «{conflict["track_title"]}» prenotata dal download '
+                   f'{conflict["job_id"]} ({conflict["status"]}). Apri Download per gestirlo.')
+    return HTTPException(409, detail={"code": "recording_conflict", "message": message,
+                                      "conflict": conflict, "tracks": list(tracks)})
+
+
 def _coverage(tracks, complete):
     positions = []
     for track in tracks:
@@ -3487,7 +3545,7 @@ def _preview_track_identity(track):
 
 async def _preview_with_ownership(candidate_id: str, candidate: dict[str, Any]) -> dict[str, Any]:
     preview = candidate["preview"]
-    tracks = await asyncio.to_thread(_track_ownership, preview["tracks"])
+    tracks, _ = await asyncio.to_thread(_confirmed_track_ownership, preview, preview["tracks"])
     match = (_coverage(tracks, candidate.get("complete_tracklist", False))
              if candidate["kind"] == "album" else tracks[0]["ownership"])
     if candidate["kind"] == "album":
@@ -3526,7 +3584,26 @@ async def library_ownership(items: list[dict[str, Any]]):
             entries.append(("album" if item.get("kind") == "album" else "track", item, str(item.get("service") or "")))
     matches = await asyncio.to_thread(_card_matches, entries)
 
+    sheet_groups = {}
+    for index, item in enumerate(items):
+        key = item.get("sheet_candidate")
+        number = item.get("sheet_track")
+        if isinstance(key, str) and type(number) is int:
+            sheet_groups.setdefault(key, {}).setdefault(number, []).append(index)
+    sheet_matches = {}
+    for key, rows in sheet_groups.items():
+        candidate = _candidates.get(key) or {}
+        preview = candidate.get("preview")
+        if preview:
+            tracks = [track for track in preview["tracks"] if track["number"] in rows]
+            checked, _ = await asyncio.to_thread(_confirmed_track_ownership, preview, tracks)
+            for track in checked:
+                for index in rows[track["number"]]:
+                    sheet_matches[index] = track["ownership"]
+
     async def resolve(index, kind, item):
+        if index in sheet_matches:
+            return sheet_matches[index]
         match = matches[index]
         needs_album = kind == "album" and match.get("reason") == "album_metadata_needed"
         needs_track = kind == "track" and match.get("reason") == "track_metadata_needed"
@@ -4125,9 +4202,15 @@ async def confirm_download(
     selected_tracks = [
         track for track in candidate["preview"]["tracks"] if track["number"] in requested_numbers
     ]
-    owned_tracks = await asyncio.to_thread(_track_ownership, selected_tracks)
-    if any(track["ownership"]["status"] == "present" for track in owned_tracks):
-        raise HTTPException(409, "Una traccia selezionata è già presente in libreria.")
+    edition = candidate["preview"]
+    checked, publications = await asyncio.to_thread(_confirmed_track_ownership, edition, selected_tracks)
+    owned_tracks = [{"number": track["number"], **_public_ownership(track["ownership"])}
+                    for track in checked if track["ownership"]["status"] == "present"]
+    if owned_tracks:
+        if publications:
+            raise _reservation_error(publications[0], tracks=owned_tracks)
+        raise HTTPException(409, detail={"code": "already_in_library", "message": "Tracce già presenti in libreria.",
+                                         "tracks": owned_tracks})
 
     if candidate["service"] == "proxi-mornye" and audio_format != "atmos" and mornye_service.suspended_sources(audio_format)["blocked"]:
         raise HTTPException(409, "Tutte le sorgenti per questo formato sono temporaneamente sospese.")
@@ -4135,13 +4218,7 @@ async def confirm_download(
     storage, destination, stamp = _storage_destination(
         settings["storage"], settings["music_folder"], len(selected_tracks),
     )
-    edition = candidate["preview"]
-    identities = {
-        str(track["number"]): recording_identity(
-            track, intelligence.normalized(edition["artist"]) + "/" + edition["album"]
-        )
-        for track in selected_tracks
-    }
+    identities = _queue_recordings(edition, selected_tracks)
     selection = hashlib.sha256(encode([audio_format, str(destination), identities]).encode()).hexdigest()
     job_id = uuid.uuid4().hex
     job = {
@@ -4184,7 +4261,7 @@ async def confirm_download(
         try:
             job, _ = queue.submit(job, payload, identities, request_key, free_bytes=storage.free())
         except ReservationConflict as exc:
-            raise HTTPException(409, "Una registrazione è già prenotata o pubblicata.") from exc
+            raise _reservation_error(exc.conflict) from exc
         except (StorageUnavailable, InsufficientSpace) as exc:
             raise HTTPException(409, "Destinazione offline o spazio già prenotato.") from exc
         _queue_wakeup.set()
@@ -4463,7 +4540,7 @@ def _reserve_retry(job):
             free_bytes = _storages()[job["storage"]].free()
         _download_queue().save(job, reserve=True, free_bytes=free_bytes)
     except ReservationConflict as exc:
-        raise HTTPException(409, "Una registrazione è già prenotata o pubblicata.") from exc
+        raise _reservation_error(exc.conflict) from exc
     except (StorageUnavailable, InsufficientSpace) as exc:
         raise HTTPException(409, "Destinazione offline o spazio già prenotato.") from exc
 
@@ -4481,7 +4558,7 @@ async def _retry_partial_download(job):
         if str(track["number"]) in job["tracks"]
         and job["tracks"][str(track["number"])]["phase"] != "complete"
     ]
-    ownership = await asyncio.to_thread(_track_ownership, missing)
+    ownership, _ = await asyncio.to_thread(_confirmed_track_ownership, candidate["preview"], missing)
     audio_format = job.get("format", "flac")
     owned = {track["number"] for track in ownership if track["ownership"]["status"] == "present"
              and audio_format in track["ownership"].get("formats", [audio_format])}

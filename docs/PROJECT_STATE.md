@@ -292,3 +292,11 @@ Verifica Docker isolata sulla baseline di lavoro `8dd2cca` con 297 test Python e
 Le chiavi di richiesta vengono ripulite in SQLite al termine dei job e all'avvio per le righe orfane. I conflitti conservano le prenotazioni dei job visibili attivi e l'evidenza dei file pubblicati verificata con l'impronta. Atmos usa Amazon e Apple nello stesso ordine per probe, trasferimenti e sospensioni. Una scadenza nota può accodare fino a tre riprese automatiche, mantenendo i file pubblicati e il recupero locale.
 
 Verifica offline in Docker isolato con 299 test Python e 15 Node superati. Le fixture coprono la riapertura di SQLite, la deduplica attiva, la ripresa 10+6 con Apple sospesa, il tetto di tre riprese e l'esclusione di TIDAL da Atmos. I trasferimenti reali dei provider e la resa su iPhone fisico restano da verificare.
+
+## Diagnosi conflitti coda · baseline ad75030
+
+La preview e la conferma consultano l'evidenza SQLite delle pubblicazioni quando l'indice della libreria non conferma ancora il file. Il controllo usa la stessa identità di registrazione e la stessa impronta del conflitto. I file fuori dalle radici verificate o nelle directory escluse dall'indice non bloccano una nuova richiesta. Un retry che dichiara un sottoinsieme prenota solo i numeri selezionati.
+
+I 409 strutturati e i log riportano ramo, job, stato, visibilità, numero e titolo. Il percorso di pubblicazione è relativo alla libreria. Lo sheet aggiorna tick e selezione se una traccia viene pubblicata tra la preview e la conferma.
+
+Suite isolata superata con 303 test Python e 15 Node. La fixture HTTP verifica le tre mancanti dopo la rimozione, il dettaglio delle due classi di conflitto e l'aggiornamento dell'ownership mentre l'indice è ancora in ritardo.

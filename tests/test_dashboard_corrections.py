@@ -71,3 +71,66 @@ def test_catalog_prefers_exact_native_group_over_first_fuzzy_hit(monkeypatch):
     monkeypatch.setattr(main.httpx, "AsyncClient", lambda **kwargs: real_client(transport=responses, **kwargs))
     info = asyncio.run(main._fetch_deezer_artist_info("Earth, Wind & Fire", portrait_only=True))
     assert info["navigation_id"] == "21"
+
+
+def test_removed_partial_album_retains_only_visible_publication(tmp_path, monkeypatch, caplog):
+    root = tmp_path / "music"
+    root.mkdir()
+    monkeypatch.setattr(main.logger, "propagate", True)
+    monkeypatch.setattr(main, "MUSIC_ROOT", root)
+    monkeypatch.setattr(main, "NAVIDROME_MUSIC_ROOT", None)
+    monkeypatch.setattr(main, "DATABASE_FILE", tmp_path / "dashboard.db")
+    monkeypatch.setattr(main, "_browser_status", lambda: {})
+    monkeypatch.setattr(main, "_read_settings", lambda: {"storage": "music", "music_folder": "", "service": "amazon"})
+    monkeypatch.setattr(main, "_prune_candidates", lambda: None)
+    monkeypatch.setattr(main, "_library_index", main.intelligence.LibraryIndex(
+        tmp_path / "index.sqlite", lambda: [root], lambda parts: ("", "", parts[-1]),
+    ))
+    preview = {"title": "10", "artist": "Drillionaire", "album": "10", "tracks": [
+        {"number": number, "available": True, "title": f"Brano {number}", "artist": "Drillionaire",
+         "album": "10", "isrc": f"ITABC230000{number}"} for number in (1, 2, 3, 4)
+    ]}
+    candidate = {"kind": "album", "item": {}, "service": "amazon", "preview": preview}
+    monkeypatch.setattr(main, "_candidates", {"fixture": candidate})
+    queue = main._download_queue()
+    queue.initialize()
+    identities = main._queue_recordings(preview, preview["tracks"])
+    removed = {"id": "removed", "selection": "first", "format": "flac", "status": "queued",
+               "tracks": {str(n): {"title": f"Brano {n}", "phase": "queued"} for n in range(1, 5)}}
+    queue.submit(removed, candidate, identities, "original")
+    published = root / "01.flac"
+    published.write_bytes(b"fixture publication")
+    removed["tracks"]["1"].update(phase="complete", file=str(published), file_stamp=main.publication_stamp(published))
+    removed["status"] = "partial"
+    queue.save(removed)
+    queue.remove("removed")
+    main._download_queue().initialize()
+
+    async def verify():
+        result = await main._preview_with_ownership("fixture", candidate)
+        assert [track["ownership"]["status"] == "present" for track in result["tracks"]] == [True, False, False, False]
+        refreshed = await main.library_ownership([{"sheet_candidate": "fixture", "sheet_track": 1}])
+        assert refreshed["ownership"][0]["status"] == "present"
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://test") as client:
+            response = await client.post("/api/candidates/fixture/download", json={"track_numbers": [1]})
+            assert response.status_code == 409
+            detail = response.json()["detail"]
+            assert detail["conflict"] == {
+                "job_id": "removed", "status": "partial", "visible": False,
+                "track_number": 1, "track_title": "Brano 1", "selected_numbers": [1],
+                "branch": "published", "format": "flac", "file_path": "library/01.flac",
+            }
+            assert detail["tracks"][0]["ownership"]["status"] == "present"
+            response = await client.post("/api/candidates/fixture/download", json={"track_numbers": [2, 3, 4]})
+            assert response.status_code == 202
+            assert response.json()["job"]["track_numbers"] == [2, 3, 4]
+            conflict = await client.post("/api/candidates/fixture/download", json={"track_numbers": [3]})
+            assert conflict.status_code == 409
+            detail = conflict.json()["detail"]["conflict"]
+            assert detail["branch"] == "reserved" and detail["visible"] and detail["track_number"] == 3
+            assert detail["job_id"] == response.json()["id"]
+            assert "file_path" not in detail
+
+    asyncio.run(verify())
+    assert "branch=published" in caplog.text and "branch=reserved" in caplog.text
+    assert str(tmp_path) not in caplog.text
