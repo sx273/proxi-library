@@ -9,6 +9,9 @@ from dataclasses import dataclass
 from pathlib import Path
 
 
+DEFAULT_MUSIC_MOUNT = Path("/music")
+
+
 class StorageUnavailable(OSError):
     pass
 
@@ -21,6 +24,19 @@ def fingerprint(path):
         return [info.st_dev, info.st_ino]
     except OSError as exc:
         raise StorageUnavailable("Volume non disponibile.") from exc
+
+
+def matches_identity(saved, current, *, legacy_only=False):
+    """Compare a volume record whose storage ID and root have already been verified."""
+    if isinstance(saved, list):
+        return (len(saved) == 2 and all(type(value) is int and value >= 0 for value in saved)
+                and saved[1] == current["inode"])
+    if legacy_only or not isinstance(saved, dict) or type(saved.get("inode")) is not int:
+        return False
+    if saved.get("marker") is None and current.get("marker") is not None:
+        # An optional marker can be added later. Once recorded it must remain valid.
+        return saved == {**current, "marker": None}
+    return saved == current
 
 
 def mounted(path):
@@ -38,27 +54,47 @@ class Storage:
     writable: bool
     marker_required: bool = True
 
-    def identity(self):
-        if self.root == Path("/music") and not mounted(self.root):
+    def snapshot(self):
+        if self.root == DEFAULT_MUSIC_MOUNT and not mounted(self.root):
             raise StorageUnavailable("Il volume predefinito /music non è montato.")
         stamp = fingerprint(self.root)
         marker = self.root / ".proxi-volume-id"
-        if self.marker_required or marker.exists():
-            try:
-                if marker.is_symlink() or not marker.is_file() or marker.stat().st_size > 256:
+        marker_id = None
+        try:
+            with os.fdopen(os.open(marker, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+                marker_stat = os.fstat(stream.fileno())
+                if not stat.S_ISREG(marker_stat.st_mode) or marker_stat.st_size > 256:
                     raise StorageUnavailable("Identificativo del volume non valido.")
-                if marker.read_text(encoding="utf-8").strip() != self.id:
+                content = stream.read(257)
+                marker_id = content.decode("utf-8").strip()
+                if len(content) > 256 or marker_id != self.id:
                     raise StorageUnavailable("Identificativo del volume non valido.")
-            except (OSError, UnicodeError) as exc:
+        except FileNotFoundError as exc:
+            if self.marker_required:
                 raise StorageUnavailable("Identificativo del volume non disponibile.") from exc
-        return stamp
+        except (OSError, UnicodeError) as exc:
+            raise StorageUnavailable("Identificativo del volume non disponibile.") from exc
+        if fingerprint(self.root) != stamp:
+            raise StorageUnavailable("Il volume montato è cambiato.")
+        return {"id": self.id, "root": str(self.root), "inode": stamp[1], "marker": marker_id}, stamp
 
-    def free(self):
-        self.identity()
-        return shutil.disk_usage(self.root).free
+    def identity(self):
+        return self.snapshot()[0]
+
+    def free(self, expected=None):
+        _, stamp = self.snapshot()
+        try:
+            free = shutil.disk_usage(self.root).free
+        except OSError as exc:
+            raise StorageUnavailable("Spazio libero del volume non disponibile.") from exc
+        if (expected is not None and stamp != expected) or fingerprint(self.root) != stamp:
+            raise StorageUnavailable("Il volume montato è cambiato.")
+        return free
 
     def create_directory(self, path, expected):
         """Create only relative to the verified volume, even during an unmount."""
+        if self.snapshot()[1] != expected:
+            raise StorageUnavailable("Il volume montato è cambiato.")
         flags = os.O_DIRECTORY | os.O_NOFOLLOW
         descriptor = os.open(self.root, flags)
         try:
@@ -73,8 +109,12 @@ class Storage:
                 child = os.open(part, flags, dir_fd=descriptor)
                 os.close(descriptor)
                 descriptor = child
-                if os.fstat(child).st_dev != expected[0]:
+                state = os.fstat(child)
+                if state.st_dev != expected[0]:
                     raise StorageUnavailable("La sottocartella è su un altro volume.")
+            if self.snapshot()[1] != expected or fingerprint(path) != [state.st_dev, state.st_ino]:
+                raise StorageUnavailable("La cartella del download è cambiata.")
+            return [state.st_dev, state.st_ino]
         finally:
             os.close(descriptor)
 

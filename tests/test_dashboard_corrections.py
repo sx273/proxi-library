@@ -27,9 +27,11 @@ def test_dashboard_route_serves_local_http_and_private_https():
 
 
 def test_download_uses_settings_and_pins_selected_storage(tmp_path, monkeypatch):
-    from types import SimpleNamespace
-
     monkeypatch.setattr(main, "DATABASE_FILE", tmp_path / "dashboard.db")
+    disk = tmp_path / "proxy-disk"
+    disk.mkdir()
+    (disk / ".proxi-volume-id").write_text("proxy-disk")
+    monkeypatch.setenv("PROXI_LIBRARY_STORAGES", '[{"id":"proxy-disk","path":"%s","writable":true}]' % disk)
     queue = main._download_queue()
     queue.initialize()
     candidate = {"kind": "track", "service": "amazon", "item": {},
@@ -42,10 +44,11 @@ def test_download_uses_settings_and_pins_selected_storage(tmp_path, monkeypatch)
     settings = {"storage": "proxy-disk", "music_folder": ""}
     monkeypatch.setattr(main, "_read_settings", lambda: settings)
     choices = []
+    select_destination = main._storage_destination
 
     def destination(storage, folder, count):
         choices.append((storage, folder, count))
-        return SimpleNamespace(id=storage, free=lambda: 10**12), tmp_path / storage, (1, 2)
+        return select_destination(storage, folder, count)
 
     monkeypatch.setattr(main, "_storage_destination", destination)
 

@@ -14,6 +14,8 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 from uuid import UUID, uuid4
 
+from app.services.library_storage import matches_identity
+
 logger = logging.getLogger("proxi-library.index")
 EXTENSIONS = {".flac", ".mp3", ".m4a", ".mp4", ".aac", ".ogg", ".opus", ".wav", ".alac", ".aiff", ".eac3"}
 SKIP = {"__pycache__", "node_modules", "venv", "@eaDir", "#recycle"}
@@ -312,28 +314,30 @@ class LibraryIndex:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with closing(sqlite3.connect(self.path)) as db, db:
             db.execute("PRAGMA journal_mode=WAL")
+            db.execute("BEGIN IMMEDIATE")
             version = db.execute("PRAGMA user_version").fetchone()[0]
             if version == 0:
-                db.executescript("""
-                    BEGIN;
+                db.execute("""
                     CREATE TABLE files (
                         path TEXT PRIMARY KEY, root TEXT, size INTEGER, mtime INTEGER,
                         dev INTEGER, inode INTEGER, status TEXT, data TEXT,
                         title TEXT, artist TEXT, album TEXT, format TEXT
-                    );
-                    CREATE TABLE file_ids (path TEXT, kind TEXT, value TEXT, PRIMARY KEY(path, kind, value));
-                    CREATE INDEX file_ids_value ON file_ids(kind, value);
-                    CREATE INDEX files_title ON files(title, artist);
-                    CREATE INDEX files_album ON files(album);
-                    CREATE INDEX files_inode ON files(root, dev, inode);
+                    )
+                """)
+                db.execute("CREATE TABLE file_ids (path TEXT, kind TEXT, value TEXT, PRIMARY KEY(path, kind, value))")
+                db.execute("CREATE INDEX file_ids_value ON file_ids(kind, value)")
+                db.execute("CREATE INDEX files_title ON files(title, artist)")
+                db.execute("CREATE INDEX files_album ON files(album)")
+                db.execute("CREATE INDEX files_inode ON files(root, dev, inode)")
+                db.execute("""
                     CREATE TABLE scan_state (
                         root TEXT PRIMARY KEY, ready INTEGER, checked INTEGER, dev INTEGER, inode INTEGER
-                    );
-                    PRAGMA user_version=1;
-                    COMMIT;
+                    )
                 """)
+                db.execute("PRAGMA user_version=1")
             elif version != 1:
                 raise sqlite3.DatabaseError("Unsupported library index version")
+            db.execute("CREATE TABLE IF NOT EXISTS scan_volumes (root TEXT PRIMARY KEY, volume TEXT NOT NULL)")
             db.execute("""
                 CREATE TABLE IF NOT EXISTS album_editions (
                     id INTEGER PRIMARY KEY, title TEXT NOT NULL, artist TEXT NOT NULL, data TEXT NOT NULL
@@ -343,7 +347,7 @@ class LibraryIndex:
 
     def connect(self, write=False):
         db = sqlite3.connect(self.path if write else self.path.as_uri() + "?mode=ro",
-                             uri=not write, timeout=0.2)
+                             uri=not write, timeout=5 if write else 0.2)
         db.row_factory = sqlite3.Row
         return db
 
@@ -354,14 +358,45 @@ class LibraryIndex:
     @staticmethod
     def _root_identity(root):
         state = root.stat()
-        return state.st_dev, state.st_ino
+        return {"root": str(root), "inode": state.st_ino}, [state.st_dev, state.st_ino]
 
-    def _available(self, root, expected=None):
+    @staticmethod
+    def _scan_states(db, root=None):
+        if db.execute("SELECT 1 FROM sqlite_master WHERE name='scan_volumes'").fetchone():
+            query = "SELECT scan_state.*,scan_volumes.volume FROM scan_state LEFT JOIN scan_volumes USING(root)"
+        else:
+            query = "SELECT *,NULL AS volume FROM scan_state"
+        if root is not None:
+            return db.execute(query + " WHERE root=?", (str(root),))
+        return db.execute(query)
+
+    @staticmethod
+    def _same_volume(state, volume):
+        if state["inode"] != volume["inode"]:
+            return False
+        saved = state["volume"]
         try:
-            identity = tuple(self.root_identity(root))
-            return expected is None or identity == tuple(expected)
+            return saved is None or matches_identity(json.loads(saved), volume)
+        except (TypeError, ValueError):
+            return False
+
+    def _available(self, root, expected):
+        try:
+            return self.root_identity(root) == expected
         except OSError:
             return False
+
+    def _remember_root(self, db, root, previous, snapshot):
+        """Rebase file devices on the root filesystem without refreshing their tags."""
+        volume, (dev, inode) = snapshot
+        if previous is None:
+            db.execute("INSERT INTO scan_state VALUES (?,2,unixepoch(),?,?)", (str(root), dev, inode))
+        elif previous["dev"] != dev:
+            db.execute("UPDATE files SET dev=? WHERE root=? AND dev=?", (dev, str(root), previous["dev"]))
+            db.execute("UPDATE scan_state SET dev=? WHERE root=?", (dev, str(root)))
+        serialized = json.dumps(volume)
+        if previous is None or previous["volume"] != serialized:
+            db.execute("INSERT OR REPLACE INTO scan_volumes VALUES (?,?)", (str(root), serialized))
 
     def update_file(self, db, root, path):
         if path.suffix.lower() not in EXTENSIONS:
@@ -421,15 +456,16 @@ class LibraryIndex:
                     try:
                         root = next((r for r in roots if path.is_relative_to(r) and path.resolve() == path), None)
                         if root and not any(p.startswith(".") or p in SKIP for p in path.relative_to(root).parts):
-                            previous = db.execute(
-                                "SELECT dev,inode FROM scan_state WHERE root=?", (str(root),)
-                            ).fetchone()
-                            identity = tuple(self.root_identity(root))
-                            if previous is not None and tuple(previous) != identity:
-                                continue
                             with db:
+                                db.execute("BEGIN IMMEDIATE")
+                                previous = self._scan_states(db, root).fetchone()
+                                snapshot = self.root_identity(root)
+                                if previous is not None and not self._same_volume(previous, snapshot[0]):
+                                    continue
+                                if previous is not None:
+                                    self._remember_root(db, root, previous, snapshot)
                                 self.update_file(db, root, path)
-                                if not self._available(root, identity):
+                                if not self._available(root, snapshot):
                                     db.rollback()
                     except OSError:
                         continue
@@ -469,20 +505,19 @@ class LibraryIndex:
         db.execute("CREATE TEMP TABLE IF NOT EXISTS seen (path TEXT PRIMARY KEY)")
         db.execute("DELETE FROM seen")
         db.commit()
-        previous = db.execute("SELECT dev,inode FROM scan_state WHERE root=?", (str(root),)).fetchone()
-        try:
-            fingerprint = tuple(self.root_identity(root))
-        except OSError:
-            with db:
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            previous = self._scan_states(db, root).fetchone()
+            try:
+                snapshot = self.root_identity(root)
+            except OSError:
                 db.execute("UPDATE scan_state SET ready=0 WHERE root=?", (str(root),))
-            logger.warning("Library index: root unavailable: %s", root)
-            return 0, False
-        db.execute("INSERT OR IGNORE INTO scan_state VALUES (?,2,unixepoch(),?,?)", (str(root), *fingerprint))
-        if previous is not None and tuple(previous) != fingerprint:
-            db.execute("UPDATE scan_state SET ready=0 WHERE root=?", (str(root),))
-            db.commit()
-            return 0, False
-        db.commit()
+                logger.warning("Library index: root unavailable: %s", root)
+                return 0, False
+            if previous is not None and not self._same_volume(previous, snapshot[0]):
+                db.execute("UPDATE scan_state SET ready=0 WHERE root=?", (str(root),))
+                return 0, False
+            self._remember_root(db, root, previous, snapshot)
         directory_errors = 0
         file_errors = 0
 
@@ -509,7 +544,7 @@ class LibraryIndex:
         self.scan_progress = {**progress, "processed": processed}
         paths = db.execute("SELECT path FROM scan_queue")
         for number, (path,) in enumerate(paths, 1):
-            if self.stop.is_set() or (number % 64 == 1 and not self._available(root, fingerprint)):
+            if self.stop.is_set() or (number % 64 == 1 and not self._available(root, snapshot)):
                 db.rollback()
                 return number - 1, False
             try:
@@ -522,12 +557,12 @@ class LibraryIndex:
                 file_errors += 1
                 db.execute("UPDATE files SET status='retry' WHERE path=?", (path,))
             if number % 64 == 0:
-                if not self._available(root, fingerprint):
+                if not self._available(root, snapshot):
                     db.rollback()
                     return number, False
                 db.commit()
             self.scan_progress = {**progress, "processed": processed + number}
-        if not self._available(root, fingerprint):
+        if not self._available(root, snapshot):
             db.rollback()
             return count, False
         with db:
@@ -541,9 +576,10 @@ class LibraryIndex:
             if ready:
                 db.execute("DELETE FROM files WHERE root=? AND path NOT IN (SELECT path FROM seen)", (str(root),))
                 db.execute("DELETE FROM file_ids WHERE path NOT IN (SELECT path FROM files)")
-            remembered = tuple(previous) if not ready and previous else fingerprint
-            db.execute("INSERT OR REPLACE INTO scan_state VALUES (?,?,unixepoch(),?,?)",
-                       (str(root), state, *remembered))
+            db.execute("UPDATE scan_state SET ready=?,checked=unixepoch() WHERE root=?", (state, str(root)))
+            if not self._available(root, snapshot):
+                db.rollback()
+                return count, False
         logger.info("Library index: root=%s state=%s candidates=%d directory_errors=%d file_errors=%d",
                     root, {0: "unavailable", 1: "ready", 3: "partial"}[state], count,
                     directory_errors, file_errors)
@@ -567,10 +603,18 @@ class LibraryIndex:
         try:
             with closing(self.connect()) as db:
                 db.execute("BEGIN")
-                states = {row["root"]: row for row in db.execute("SELECT * FROM scan_state")}
+                states = {row["root"]: row for row in self._scan_states(db)}
                 configured = set(map(str, self.roots()))
-                verified = {root for root in configured if root in states and states[root]["ready"] in (1, 2, 3)
-                            and self._available(Path(root), (states[root]["dev"], states[root]["inode"]))}
+                verified = set()
+                for root in configured:
+                    if root not in states or states[root]["ready"] not in (1, 2, 3):
+                        continue
+                    try:
+                        volume, _ = self.root_identity(Path(root))
+                        if self._same_volume(states[root], volume):
+                            verified.add(root)
+                    except OSError:
+                        continue
                 ready = bool(configured) and all(root in verified and states[root]["ready"] == 1 for root in configured)
                 return [self.match(db, describe(item, kind), kind, verified, ready)
                         for item, kind in items]

@@ -343,3 +343,13 @@ L'onda Home conserva le pose ai quarti di ciclo e usa un'interpolazione periodic
 README e guida passo passo sono in inglese. La galleria usa le immagini ripulite, con marchio trasparente per i temi chiaro e scuro. La guida chiarisce quando una richiesta Dolby Atmos può restare parziale anche se lo stesso brano è disponibile in FLAC.
 
 Le fixture Chromium verificano su viewport iPhone la destinazione visibile sotto la chiusura, il ripristino dello scroll, la navigazione avanti durante l'uscita e la pausa dell'onda fuori dalla Home. Per la resa su Safari serve una prova sul dispositivo.
+
+## Identità persistente dei volumi · baseline cfed7bb
+
+La migrazione verifica ID, percorso e inode della radice, oltre al marker quando richiesto o presente. Per `/music` è obbligatorio il mountpoint e resta possibile usare l'inode legacy senza marker. L'app non crea marker. Un marker esterno con il valore atteso viene acquisito e poi richiesto nelle verifiche successive.
+
+Il registro aggiorna nella stessa transazione l'identità stabile aggiuntiva e lo stamp `[st_dev, inode]` compatibile con il rollback. La coda conserva la forma legacy e registra l'identità stabile quando valida il job. Le guardie durante scritture e pubblicazioni usano il fingerprint runtime. Le prenotazioni si aggregano per filesystem corrente. L'indice conserva ownership e metadati e riallinea il device per i file della radice verificata, comprese le radici Navidrome e annidate. Il manifest Atmos confronta percorso relativo e inode, dimensione e mtime del file validato. Le ricevute di pubblicazione sul volume usavano già questi dati. I rapporti di repair nuovi registrano anche l'impronta del file e continuano a verificare SHA-256. I rapporti legacy usano hash e impronta indicizzata come evidenza disponibile.
+
+La prova di rollback in Docker ha riaperto database e indice migrati con il codice di `cfed7bb`, validato entrambi i volumi e il job in coda, ed eseguito la scansione con il formato originale senza rileggere i metadati. I cambi di device sono simulati con inode reali di fixture. La topologia ZimaOS e la libreria reale non sono state usate.
+
+Verifiche in Docker locale con rete disabilitata e Mornye 2.3.6. Superati 88 test Python mirati, 392 test Python nella suite completa e 16 test JavaScript. Le fixture coprono anche la migrazione concorrente, gli stamp malformati e la comparsa di un marker esterno prima del commit.

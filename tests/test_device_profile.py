@@ -1,7 +1,6 @@
 import asyncio
 import json
 import sqlite3
-from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -32,8 +31,7 @@ def test_requester_snapshot_legacy_database_and_push(tmp_path, monkeypatch, with
     monkeypatch.setattr(main, "_prune_candidates", lambda: None)
     monkeypatch.setattr(main, "_browser_status", lambda: {})
     monkeypatch.setattr(main, "_track_ownership", lambda rows: [{"ownership": {"status": "missing"}} for _ in rows])
-    monkeypatch.setattr(main, "_storage_destination",
-                        lambda *_: (SimpleNamespace(id="music", free=lambda: 10**12), tmp_path, (1, 2)))
+    monkeypatch.setattr(main, "MUSIC_ROOT", tmp_path)
 
     async def no_artwork(*_):
         return ""

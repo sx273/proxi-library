@@ -308,3 +308,51 @@ def test_atmos_reconciliation(monkeypatch, tmp_path, case):
     if case == "tidal_last":
         expected.extend(("apple", [n]) for n in missing)
     assert calls == expected
+
+
+@pytest.mark.parametrize("change", ["device", "inode", "size", "mtime", "path"])
+def test_restart_validates_persisted_atmos_manifest(tmp_path, monkeypatch, device_numbers, change):
+    import os
+    from types import SimpleNamespace
+
+    service = main.mornye_service
+    data = tmp_path / "data"
+    monkeypatch.setenv("DASHBOARD_DATA", str(data))
+    monkeypatch.setenv("MORNYE_DATA_DIR", str(tmp_path / "engine"))
+    workspace = service._atmos_workspace("fixture")
+    workspace.mkdir(parents=True)
+    staged = workspace / "01 Fixture.m4a"
+    staged.write_bytes(b"synthetic staged bytes")
+    destination = tmp_path / "music"
+    destination.mkdir()
+    device_numbers[data] = 2064
+    stamp = service.publication_stamp(staged)
+    manifest = workspace / "validated.json"
+    relative = staged.name
+    device_numbers[data] = 2048
+    state = staged.stat()
+    if change == "inode":
+        replacement = workspace / "replacement"
+        shutil.copy2(staged, replacement)
+        replacement.replace(staged)
+    elif change == "size":
+        staged.write_bytes(b"different length")
+        os.utime(staged, ns=(state.st_atime_ns, state.st_mtime_ns))
+    elif change == "mtime":
+        os.utime(staged, ns=(state.st_atime_ns, state.st_mtime_ns + 1000000000))
+    elif change == "path":
+        relative = "../fixture/" + relative
+    manifest.write_text(json.dumps({"provider": "ext:amazon", "paths": {"1": [relative, stamp]}}))
+    track = {"number": 1, "title": "Fixture", "artist": "Artist"}
+    candidate = {"kind": "track", "item": {}, "preview": {**track, "album": "Album", "tracks": [track]}}
+    reporter = SimpleNamespace(atmos_job_id="fixture", status=lambda *_: None, finish=lambda *_: None)
+
+    if change != "device":
+        with pytest.raises(service.LocalPublicationError):
+            asyncio.run(service.download_mornye(candidate, [1], destination, "atmos", reporter))
+        assert manifest.exists()
+        assert not list(destination.rglob("*.m4a"))
+    else:
+        [published] = asyncio.run(service.download_mornye(candidate, [1], destination, "atmos", reporter))
+        assert Path(published).read_bytes() == b"synthetic staged bytes"
+        assert not manifest.exists()

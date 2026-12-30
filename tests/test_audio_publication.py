@@ -67,8 +67,9 @@ def test_overlapping_publications_share_identity_without_overwriting(tmp_path):
 
 
 @pytest.mark.parametrize("interrupt_on", [".flac", ".m4a"])
-def test_restart_completes_interrupted_audio_and_lrc_pair(monkeypatch, tmp_path, interrupt_on):
+def test_restart_completes_interrupted_audio_and_lrc_pair(monkeypatch, tmp_path, interrupt_on, device_numbers):
     root = tmp_path / "music"
+    device_numbers[root] = 2064
     album = root / "Artists/Fixture/Album"
     source = tmp_path / f"Track{interrupt_on}"
     source.write_bytes(b"validated audio")
@@ -90,6 +91,7 @@ def test_restart_completes_interrupted_audio_and_lrc_pair(monkeypatch, tmp_path,
     # The job's temporary download has disappeared, as after a restart.
     source.unlink()
     source.with_suffix(".lrc").unlink()
+    device_numbers[root] = 2048
     restarted = publication.Publication(root)
     restarted.recover()
     restarted.recover()
@@ -98,6 +100,10 @@ def test_restart_completes_interrupted_audio_and_lrc_pair(monkeypatch, tmp_path,
     assert restored.with_suffix(".lrc").read_text() == "[00:00.00]Test"
     assert not list(album.glob(".proxi-audio-*"))
     assert not restarted.pending.exists()
+    device_numbers[root] = 2072
+    assert restarted.existing({1: identity(1)}, interrupt_on, album) == {1: restored}
+    restored.write_bytes(b"changed")
+    assert not restarted.existing({1: identity(1)}, interrupt_on, album)
 
 
 def test_recording_identity_keeps_disc_and_recording_variants_distinct():

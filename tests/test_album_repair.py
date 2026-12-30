@@ -1,4 +1,6 @@
 import copy
+import os
+import shutil
 import subprocess
 
 import mutagen
@@ -55,8 +57,9 @@ def test_canonical_edition_persists_without_mutating_sources(tmp_path):
 
 
 @pytest.mark.parametrize("suffix,codec", [(".flac", "flac"), (".m4a", "eac3")])
-def test_repair_dry_run_atomic_and_idempotent(tmp_path, suffix, codec):
+def test_repair_dry_run_atomic_and_idempotent(tmp_path, suffix, codec, device_numbers):
     root = tmp_path / "music"
+    device_numbers[root] = 2064
     folder = root / ALBUM
     folder.mkdir(parents=True)
     storage = Storage("fixture", root, True, False)
@@ -88,12 +91,36 @@ def test_repair_dry_run_atomic_and_idempotent(tmp_path, suffix, codec):
     report = repair_album_tags.dry_run(index, storages, folder)
     assert len(report["files"]) == 2 and not report["excluded"]
     assert [repair_album_tags._digest(path) for path in paths] == hashes
+    device_numbers[root] = 2048
+    assert repair_album_tags.dry_run(index, storages, folder)["files"] == report["files"]
+    path = paths[0]
+    saved = path.rename(folder / "original")
+    shutil.copy2(saved, path)
+    with pytest.raises(ValueError, match="file è cambiato"):
+        repair_album_tags.apply(index, storages, report)
+    saved.replace(path)
+    state = path.stat()
+    os.utime(path, ns=(state.st_atime_ns, state.st_mtime_ns + 1000000000))
+    with pytest.raises(ValueError, match="file è cambiato"):
+        repair_album_tags.apply(index, storages, report)
+    original_bytes = path.read_bytes()
+    path.write_bytes(original_bytes + b"x")
+    os.utime(path, ns=(state.st_atime_ns, state.st_mtime_ns))
+    with pytest.raises(ValueError, match="file è cambiato"):
+        repair_album_tags.apply(index, storages, report)
+    path.write_bytes(original_bytes)
+    os.utime(path, ns=(state.st_atime_ns, state.st_mtime_ns))
     stale = copy.deepcopy(report)
     stale["files"][0]["sha256"] = "0" * 64
     with pytest.raises(ValueError, match="file è cambiato"):
         repair_album_tags.apply(index, storages, stale)
     assert [repair_album_tags._digest(path) for path in paths] == hashes
+    if suffix == ".flac":
+        report["volume"] = [2064, root.stat().st_ino]
+        for entry in report["files"]:
+            del entry["stamp"]
     assert repair_album_tags.apply(index, storages, report) == 2
+    device_numbers[root] = 2072
     assert repair_album_tags.apply(index, storages, report) == 0
     assert repair_album_tags.dry_run(index, storages, folder)["files"] == []
     assert [repair_album_tags._audio_identity(path) for path in paths] == before

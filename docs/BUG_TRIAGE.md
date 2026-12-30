@@ -40,8 +40,8 @@ Stati ammessi: da verificare, confermato, parziale, corretto, falso positivo, su
 | 32 | Alti | Backend/Deployment | da verificare |  |
 | 33 | Alti | Backend/Deployment | da verificare |  |
 | 34 | Alti | Backend/Deployment | da verificare |  |
-| 35 | Alti | Backend/Deployment | corretto | F7 · Radici esplicite e fixture per radici annidate. |
-| 36 | Alti | Backend/Deployment | corretto | F7 · Record preservati con disco assente o sostitutivo. |
+| 35 | Alti | Backend/Deployment | corretto | F7 · Radici esplicite e fixture per radici annidate, incluse Navidrome e migrazione per singola radice. |
+| 36 | Alti | Backend/Deployment | corretto | F7 · Indice preservato con disco assente o sostitutivo. Cambio di st_dev verificato con migrazione e rollback cfed7bb in Docker. |
 | 37 | Alti | Backend/Deployment | da verificare |  |
 | 38 | Alti | Servizi | da verificare |  |
 | 39 | Alti | Servizi | da verificare |  |
@@ -83,7 +83,7 @@ Stati ammessi: da verificare, confermato, parziale, corretto, falso positivo, su
 | 75 | Alti | Servizi | parziale | F5/F11 · Cache e sospensioni del catalogo riusate dal monitor a 15 minuti. |
 | 76 | Alti | Servizi | da verificare |  |
 | 77 | Alti | Servizi | da verificare |  |
-| 78 | Alti | Servizi | parziale | F7 · Scelta del volume, identità vincolata al job e prenotazione di spazio. |
+| 78 | Alti | Servizi | parziale | F7 · Identità stabile del job e prenotazione per filesystem corrente verificate con riavvii simulati. Verifica ZimaOS ancora aperta. |
 | 79 | Alti | Servizi | da verificare |  |
 | 80 | Alti | Servizi | da verificare |  |
 | 81 | Alti | Servizi | da verificare |  |

@@ -23,7 +23,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from app.services import download_limits
-from app.services.download_queue import publication_stamp
+from app.services.download_queue import file_stamp_matches, publication_stamp
 from app.services.timing import timed
 from app.services import provider_limits
 from app.services import amazon_edition, atmos_outcomes, library_intelligence as intelligence, tidal_edition
@@ -3791,10 +3791,12 @@ async def download_mornye(
     if job_id and (manifest := _atmos_workspace(job_id) / "validated.json").exists():
         record = json.loads(manifest.read_text())
         recovered = {}
+        workspace = manifest.parent.resolve()
         for key, (relative, stamp) in record["paths"].items():
-            path = (manifest.parent / relative).resolve()
-            if (int(key) not in identities or not path.is_relative_to(manifest.parent.resolve())
-                    or not path.is_file() or publication_stamp(path) != stamp):
+            relative = Path(relative)
+            path = workspace / relative
+            if (int(key) not in identities or relative.is_absolute() or ".." in relative.parts
+                    or not file_stamp_matches(path, stamp)):
                 raise LocalPublicationError("Recupero locale non associabile al job")
             recovered[int(key)] = path
         await _publish_atmos_batch(recovered, publication, target_dir, identities, reporter,

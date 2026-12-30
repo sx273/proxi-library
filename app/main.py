@@ -46,7 +46,7 @@ from lucidadl.session import (
 
 from app.services import store_rotation
 from app.services.audio_publication import Publication, recording_identity
-from app.services.library_storage import StorageUnavailable, configured as library_storages, fingerprint
+from app.services.library_storage import StorageUnavailable, configured as library_storages, fingerprint, matches_identity
 from app.services.download_queue import DownloadQueue, InsufficientSpace, ReservationConflict, encode, publication_stamp
 from app.services import download_limits, notifications, provider_limits
 from app.services.timing import timed
@@ -191,7 +191,7 @@ _queue_wakeup = asyncio.Event()
 
 
 def _download_queue():
-    return DownloadQueue(DATABASE_FILE, _queue_publication_roots)
+    return DownloadQueue(DATABASE_FILE, _queue_publication_roots, storage_check=_check_job_storage)
 
 
 def _lookup_job(job_id):
@@ -534,21 +534,56 @@ def _storages():
     return library_storages(MUSIC_ROOT, NAVIDROME_MUSIC_ROOT)
 
 
-def _storage_identity(storage):
-    """Pin each writable root before the first write, including legacy /music."""
-    stamp = storage.identity()
+def _storage_identity(storage, snapshot=None, *, db=None, existing=False, pin=True):
+    """Update the stable identity and the rollback stamp in the same transaction."""
+    identity, runtime = storage.snapshot() if snapshot is None else snapshot
     if not storage.writable:
-        return stamp
-    with closing(sqlite3.connect(DATABASE_FILE)) as db, db:
-        db.execute("""CREATE TABLE IF NOT EXISTS storage_identity (
-            id TEXT PRIMARY KEY, root TEXT NOT NULL, stamp TEXT NOT NULL
-        )""")
-        db.execute("INSERT OR IGNORE INTO storage_identity VALUES (?,?,?)",
-                   (storage.id, str(storage.root), encode(stamp)))
-        row = db.execute("SELECT root, stamp FROM storage_identity WHERE id=?", (storage.id,)).fetchone()
-        if row != (str(storage.root), encode(stamp)):
-            raise StorageUnavailable("Il volume montato è diverso da quello registrato.")
-    return stamp
+        return identity
+    if db is None:
+        try:
+            with closing(sqlite3.connect(DATABASE_FILE)) as connection, connection:
+                return _storage_identity(storage, (identity, runtime), db=connection, existing=existing, pin=pin)
+        except sqlite3.Error as exc:
+            raise StorageUnavailable("Registro dei volumi non disponibile.") from exc
+
+    if not db.in_transaction:
+        db.execute("BEGIN IMMEDIATE")
+    current, checked_runtime = storage.snapshot()
+    if checked_runtime != runtime or not matches_identity(identity, current):
+        raise StorageUnavailable("Il volume montato è cambiato.")
+    identity = current
+    db.execute("""CREATE TABLE IF NOT EXISTS storage_identity (
+        id TEXT PRIMARY KEY, root TEXT NOT NULL, stamp TEXT NOT NULL
+    )""")
+    db.execute("""CREATE TABLE IF NOT EXISTS storage_volume_identity (
+        id TEXT PRIMARY KEY, stamp TEXT NOT NULL
+    )""")
+    root, legacy, stable = str(storage.root), encode(runtime), encode(identity)
+    row = db.execute(
+        """SELECT storage_identity.root,storage_identity.stamp,storage_volume_identity.id,storage_volume_identity.stamp
+           FROM storage_identity LEFT JOIN storage_volume_identity USING(id) WHERE id=?""", (storage.id,),
+    ).fetchone()
+    if row is None:
+        if (existing or db.execute("SELECT 1 FROM storage_identity WHERE root=?", (root,)).fetchone()
+                or db.execute("SELECT 1 FROM storage_volume_identity WHERE id=?", (storage.id,)).fetchone()):
+            raise StorageUnavailable("Identità del volume non registrata.")
+        if pin:
+            db.execute("INSERT INTO storage_identity VALUES (?,?,?)", (storage.id, root, legacy))
+            db.execute("INSERT INTO storage_volume_identity VALUES (?,?)", (storage.id, stable))
+        return identity
+    try:
+        saved = json.loads(row[3]) if row[2] is not None else None
+        valid = (row[0] == root and matches_identity(json.loads(row[1]), identity, legacy_only=True)
+                 and (row[2] is None or (isinstance(saved, dict) and matches_identity(saved, identity))))
+    except (TypeError, ValueError) as exc:
+        raise StorageUnavailable("Identità del volume registrata non valida.") from exc
+    if not valid:
+        raise StorageUnavailable("Il volume montato è diverso da quello registrato.")
+    if row[3] != stable:
+        db.execute("INSERT OR REPLACE INTO storage_volume_identity VALUES (?,?)", (storage.id, stable))
+    if row[1] != legacy:
+        db.execute("UPDATE storage_identity SET stamp=? WHERE id=?", (legacy, storage.id))
+    return identity
 
 
 def _storage_minimum(track_count):
@@ -567,38 +602,67 @@ def _storage_destination(storage_id, folder, count=0):
     best = None
     for storage in candidates:
         try:
-            stamp = _storage_identity(storage)
+            identity, runtime = storage.snapshot()
+            identity = _storage_identity(storage, (identity, runtime))
             destination = storage.destination(folder)
-            free = storage.free()
+            free = storage.free(runtime)
             parent = next((path for path in (destination, *destination.parents) if path.exists()), storage.root)
             if (free < _storage_minimum(count) or not parent.is_dir()
                     or not os.access(parent, os.W_OK | os.X_OK)
-                    or parent.stat().st_dev != stamp[0]):
+                    or parent.stat().st_dev != runtime[0]):
                 continue
-        except StorageUnavailable:
+        except (OSError, RuntimeError):
             continue
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
         if best is None or free > best[0]:
-            best = (free, storage, destination, stamp)
+            best = (free, storage, destination, identity)
     if best is None:
         raise HTTPException(409, "Destinazione non disponibile, non scrivibile o senza spazio sufficiente.")
     return best[1:]
 
 
-def _check_job_storage(job, count=0):
+def _check_job_storage(job, count=0, *, db=None):
     storage = _storages().get(job["storage"])
-    if storage is None or not storage.writable or storage.identity() != job["volume_identity"]:
+    if storage is None or not storage.writable:
+        raise StorageUnavailable("Volume del download non disponibile.")
+    identity, runtime = storage.snapshot()
+    # Legacy jobs have no root field. Their storage ID is bound to the root by
+    # the existing registry entry created before the job was admitted.
+    identity = _storage_identity(storage, (identity, runtime), db=db, existing=True)
+    saved_volume = job.get("volume_key", identity)
+    if (("volume_identity" not in job and "volume_key" not in job)
+            or not matches_identity(job.get("volume_identity", runtime), identity, legacy_only=True)
+            or not isinstance(saved_volume, dict) or not matches_identity(saved_volume, identity)
+            or job.get("_mount_fingerprint", runtime) != runtime):
         raise StorageUnavailable("Volume del download non disponibile.")
     destination = Path(job["destination"])
-    if destination.resolve() != destination or not destination.is_relative_to(storage.root):
-        raise StorageUnavailable("Percorso del download non disponibile.")
-    if destination.exists() and destination.stat().st_dev != job["volume_identity"][0]:
-        raise StorageUnavailable("La cartella è su un altro volume.")
-    if job.get("directory_identity") and fingerprint(destination) != job["directory_identity"]:
-        raise StorageUnavailable("Cartella del download sostituita.")
-    if count and storage.free() < _storage_minimum(count):
-        raise StorageUnavailable("Spazio insufficiente per il download.")
+    try:
+        if destination.resolve() != destination or not destination.is_relative_to(storage.root):
+            raise StorageUnavailable("Percorso del download non disponibile.")
+        parent = next(path for path in (destination, *destination.parents) if path.exists())
+        directory = fingerprint(destination) if parent == destination else None
+        if (directory is not None and directory[0] != runtime[0]) or parent.stat().st_dev != runtime[0]:
+            raise StorageUnavailable("La cartella è su un altro volume.")
+        saved = job.get("directory_identity")
+        inode = job.get("directory_inode")
+        if ((saved is not None and (directory is None or not matches_identity(
+                saved, {"inode": directory[1]}, legacy_only=True)))
+                or (inode is not None and (directory is None or inode != directory[1]))
+                or ("_directory_fingerprint" in job and job["_directory_fingerprint"] != directory)):
+            raise StorageUnavailable("Cartella del download sostituita.")
+        if count and storage.free(runtime) < _storage_minimum(count):
+            raise StorageUnavailable("Spazio insufficiente per il download.")
+    except (OSError, RuntimeError) as exc:
+        if isinstance(exc, StorageUnavailable):
+            raise
+        raise StorageUnavailable("Percorso del download non disponibile.") from exc
+    if storage.snapshot() != (identity, runtime):
+        raise StorageUnavailable("Il volume montato è cambiato.")
+    job.update(volume_identity=runtime, volume_key=identity, _mount_fingerprint=runtime)
+    if directory is not None:
+        job.update(directory_identity=directory, directory_inode=directory[1], _directory_fingerprint=directory)
+    return runtime
 
 
 def _music_directory(music_folder: str) -> Path:
@@ -941,7 +1005,8 @@ def _library_scan_roots() -> list[Path]:
 
 def _library_root_identity(root):
     storage = next(storage for storage in _storages().values() if storage.root == root)
-    return storage.identity()
+    snapshot = storage.snapshot()
+    return _storage_identity(storage, snapshot, pin=False), snapshot[1]
 
 
 def _parse_audio_path(
@@ -1014,8 +1079,9 @@ async def _start_library_index():
     global _library_worker
     try:
         settings = _read_settings()
-        storage, destination, stamp = _storage_destination(settings["storage"], settings["music_folder"])
-        record = {"storage": storage.id, "destination": str(destination), "volume_identity": stamp}
+        storage, destination, identity = _storage_destination(settings["storage"], settings["music_folder"])
+        record = {"storage": storage.id, "destination": str(destination), "volume_key": identity}
+        _check_job_storage(record)
         await asyncio.to_thread(Publication(destination, lambda: _check_job_storage(record)).recover)
     except (OSError, ValueError, HTTPException):
         logger.warning("Recupero pubblicazione audio non riuscito", exc_info=True)
@@ -1635,8 +1701,9 @@ def _storage_status():
     result = []
     for storage in _storages().values():
         try:
-            _storage_identity(storage)
-            free = storage.free()
+            identity, runtime = storage.snapshot()
+            _storage_identity(storage, (identity, runtime))
+            free = storage.free(runtime)
         except StorageUnavailable:
             free = None
         result.append({"id": storage.id, "path": str(storage.root), "writable": storage.writable,
@@ -3935,17 +4002,19 @@ async def _run_download(job_id: str) -> None:
     try:
         control.check()
         if "storage" in job:
-            _check_job_storage(job, len(control.retry_track_numbers or job["track_numbers"]))
+            runtime = _check_job_storage(job, len(control.retry_track_numbers or job["track_numbers"]))
             destination = Path(job["destination"])
             try:
-                _storages()[job["storage"]].create_directory(destination, job["volume_identity"])
+                directory = _storages()[job["storage"]].create_directory(destination, runtime)
             except StorageUnavailable:
                 raise
             except OSError as exc:
                 if exc.errno not in {errno.ENOSPC, errno.EROFS, errno.EIO, errno.ENODEV, errno.EACCES, errno.ENOENT, errno.ELOOP, errno.ENOTDIR}:
                     raise
                 raise StorageUnavailable("Cartella di destinazione non scrivibile.") from exc
-            job["directory_identity"] = fingerprint(destination)
+            job.setdefault("directory_identity", directory)
+            job.setdefault("directory_inode", directory[1])
+            job.setdefault("_directory_fingerprint", directory)
             _check_job_storage(job)
             control.storage_check = lambda: _check_job_storage(job)
         job["status"] = "downloading"
@@ -4256,7 +4325,7 @@ async def confirm_download(
     if candidate["service"] == "proxi-mornye" and audio_format != "atmos" and mornye_service.suspended_sources(audio_format)["blocked"]:
         raise HTTPException(409, "Tutte le sorgenti per questo formato sono temporaneamente sospese.")
     settings = _read_settings()
-    storage, destination, stamp = _storage_destination(
+    storage, destination, identity = _storage_destination(
         settings["storage"], settings["music_folder"], len(selected_tracks),
     )
     identities = _queue_recordings(edition, selected_tracks)
@@ -4267,7 +4336,7 @@ async def confirm_download(
         "candidate_id": candidate_id,
         "destination": str(destination),
         "storage": storage.id,
-        "volume_identity": stamp,
+        "volume_key": identity,
         "reserved_bytes": _storage_minimum(len(selected_tracks)),
         "selection": selection,
         "flac_providers": settings.get("flac_providers"),
@@ -4300,7 +4369,8 @@ async def confirm_download(
     ) if key in candidate}
     async with _jobs_lock:
         try:
-            job, _ = queue.submit(job, payload, identities, request_key, free_bytes=storage.free())
+            runtime = _check_job_storage(job)
+            job, _ = queue.submit(job, payload, identities, request_key, free_bytes=storage.free(runtime))
         except ReservationConflict as exc:
             raise _reservation_error(exc.conflict) from exc
         except (StorageUnavailable, InsufficientSpace) as exc:
@@ -4578,7 +4648,7 @@ def _reserve_retry(job):
             count = len(job.get("retry_track_numbers") or job["track_numbers"])
             _check_job_storage(job, count)
             job["reserved_bytes"] = _storage_minimum(count)
-            free_bytes = _storages()[job["storage"]].free()
+            free_bytes = _storages()[job["storage"]].free(job["_mount_fingerprint"])
         _download_queue().save(job, reserve=True, free_bytes=free_bytes)
     except ReservationConflict as exc:
         raise _reservation_error(exc.conflict) from exc

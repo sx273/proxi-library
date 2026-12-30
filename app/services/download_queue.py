@@ -3,12 +3,14 @@
 import json
 import re
 import sqlite3
+import stat
 from contextlib import closing
 from pathlib import Path
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from app.services.audio_publication import same_recording
 from app.services import library_intelligence, notifications
+from app.services.library_storage import StorageUnavailable
 
 ACTIVE = {"queued", "downloading", "cancelling", "paused"}
 
@@ -43,21 +45,34 @@ def public_metadata(value):
 
 
 def publication_stamp(path):
+    # Keep the original format readable by older versions.
     info = Path(path).stat()
     return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns]
 
 
-def published_file_is_present(track):
+def file_stamp_matches(path, saved, *, device=None):
     try:
-        return bool(track.get("file") and publication_stamp(track["file"]) == track.get("file_stamp"))
-    except OSError:
+        if path.resolve(strict=True) != path:
+            return False
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode) or (device is not None and info.st_dev != device):
+            return False
+        if isinstance(saved, list) and all(type(value) is int for value in saved):
+            return saved[-3:] == [info.st_ino, info.st_size, info.st_mtime_ns] and len(saved) in (3, 4)
+        return False
+    except (OSError, RuntimeError):
         return False
 
 
+def published_file_is_present(track, device=None):
+    return bool(track.get("file") and file_stamp_matches(Path(track["file"]), track.get("file_stamp"), device=device))
+
+
 class DownloadQueue:
-    def __init__(self, path, publication_roots=None):
+    def __init__(self, path, publication_roots=None, *, storage_check=None):
         self.path = path
         self.publication_roots = publication_roots
+        self.storage_check = storage_check
 
     def initialize(self):
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -159,6 +174,7 @@ class DownloadQueue:
         for job_id, status, snapshot, previous, visible, audio_format in db.execute(query, params):
             other = json.loads(snapshot)
             retry_numbers = other.get("retry_track_numbers")
+            device = None
             for number, identity in json.loads(previous).items():
                 track = other["tracks"].get(number, {})
                 phase = track.get("phase")
@@ -172,7 +188,16 @@ class DownloadQueue:
                     continue
                 path = None
                 if not reserved:
-                    if not published_file_is_present(track):
+                    if self.storage_check is not None and "storage" in other:
+                        if device is None:
+                            try:
+                                device = self.storage_check(other, db=db)[0]
+                            except StorageUnavailable:
+                                device = False
+                        if (device is False or not track.get("file")
+                                or not Path(track["file"]).is_relative_to(other["destination"])):
+                            continue
+                    if not published_file_is_present(track, device):
                         continue
                     file = Path(track["file"])
                     if roots is not None:
@@ -197,7 +222,11 @@ class DownloadQueue:
                               "format": audio_format, **({"file_path": path} if path else {})}
 
     def published_tracks(self, identities):
-        with closing(self.connect()) as db:
+        with closing(self.connect()) as db, db:
+            if identities and self.storage_check is not None:
+                # The volume check may update a rollback stamp. Acquire the write
+                # reservation before the cursor over job snapshots is opened.
+                db.execute("BEGIN IMMEDIATE")
             return [match for _, match in self._matches(db, identities, publications_only=True)]
 
     def submit(self, job, candidate, identities, request_key, free_bytes=None):
@@ -224,14 +253,31 @@ class DownloadQueue:
             db.execute("UPDATE queue_revision SET revision=revision+1")
             return job, True
 
-    @staticmethod
-    def _reserve_space(db, job, free_bytes):
-        allocated = db.execute(
-            """SELECT COALESCE(SUM(json_extract(snapshot, '$.reserved_bytes')), 0)
-               FROM queue_jobs WHERE visible=1 AND status IN ('queued', 'downloading', 'cancelling')
-               AND id <> ? AND json_extract(snapshot, '$.volume_identity[0]') = ?""",
-            (job["id"], job["volume_identity"][0]),
-        ).fetchone()[0]
+    def _reservation_device(self, db, job):
+        if self.storage_check is not None:
+            return self.storage_check(job, db=db)[0]
+        destination = Path(job["destination"])
+        for path in (destination, *destination.parents):
+            try:
+                return path.stat().st_dev
+            except FileNotFoundError:
+                continue
+        raise StorageUnavailable("Destinazione non disponibile.")
+
+    def _reserve_space(self, db, job, free_bytes):
+        device = self._reservation_device(db, job)
+        allocated = 0
+        for (snapshot,) in db.execute(
+            """SELECT snapshot FROM queue_jobs WHERE visible=1
+               AND status IN ('queued', 'downloading', 'cancelling')
+               AND id <> ? AND json_extract(snapshot, '$.reserved_bytes') > 0""", (job["id"],),
+        ):
+            other = json.loads(snapshot)
+            try:
+                if self._reservation_device(db, other) == device:
+                    allocated += other["reserved_bytes"]
+            except OSError:
+                continue
         if allocated + job["reserved_bytes"] > free_bytes:
             raise InsufficientSpace
 

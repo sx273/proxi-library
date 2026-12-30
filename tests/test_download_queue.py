@@ -59,19 +59,57 @@ def test_overlap_retry_and_cancellation(tmp_path):
     assert queue.pending("queued") == ["a"]
 
 
-def test_space_is_reserved_across_destinations_on_same_device(tmp_path):
+def test_space_is_reserved_across_destinations_on_same_device(tmp_path, device_numbers):
     from app.services.download_queue import InsufficientSpace
 
     queue = DownloadQueue(tmp_path / "queue.sqlite")
     queue.initialize()
-    first = {**job("a", "a"), "volume_identity": [111, 1], "reserved_bytes": 60}
-    second = {**job("b", "b", (2,)), "volume_identity": [111, 2], "reserved_bytes": 60}
+    root = tmp_path / "mount"
+    nested = root / "nested"
+    nested.mkdir(parents=True)
+    separate = tmp_path / "separate"
+    separate.mkdir()
+    device_numbers.update({root: 2056, separate: 2072})
+    first = {**job("a", "a"), "destination": str(root), "volume_identity": [2056, root.stat().st_ino],
+             "reserved_bytes": 60}
+    second = {**job("b", "b", (2,)), "destination": str(nested), "volume_identity": [2072, nested.stat().st_ino],
+              "reserved_bytes": 60}
     queue.submit(first, {}, identities(1), "a", free_bytes=100)
+    queue = DownloadQueue(queue.path)
+    device_numbers.update({root: 2072, separate: 2056})
     with pytest.raises(InsufficientSpace):
         queue.submit(second, {}, identities(2), "b", free_bytes=100)
+    third = {**job("c", "c", (3,)), "destination": str(separate),
+             "volume_identity": [2056, separate.stat().st_ino], "reserved_bytes": 60}
+    assert queue.submit(third, {}, identities(3), "c", free_bytes=100)[1]
     first["status"] = "cancelled"
     queue.save(first)
     assert queue.submit(second, {}, identities(2), "b", free_bytes=100)[1]
+
+
+@pytest.mark.parametrize("change", ["inode", "size", "mtime"])
+def test_legacy_file_stamp_ignores_only_device(tmp_path, device_numbers, change):
+    import os
+
+    from app.services.download_queue import publication_stamp, published_file_is_present
+
+    path = tmp_path / "fixture.flac"
+    path.write_bytes(b"fixture")
+    state = path.stat()
+    track = {"file": str(path), "file_stamp": [2064, *publication_stamp(path)[1:]]}
+    device_numbers[tmp_path] = 2048
+    assert published_file_is_present(track, 2048)
+    if change == "inode":
+        replacement = tmp_path / "replacement"
+        replacement.write_bytes(path.read_bytes())
+        os.utime(replacement, ns=(state.st_atime_ns, state.st_mtime_ns))
+        replacement.replace(path)
+    elif change == "size":
+        path.write_bytes(b"new size")
+        os.utime(path, ns=(state.st_atime_ns, state.st_mtime_ns))
+    else:
+        os.utime(path, ns=(state.st_atime_ns, state.st_mtime_ns + 1000000000))
+    assert not published_file_is_present(track, 2048)
 
 
 def test_removed_job_keeps_verified_publication_evidence(tmp_path):

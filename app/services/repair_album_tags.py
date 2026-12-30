@@ -19,6 +19,7 @@ from app.services.album_tags import _key, _track_key, album_tag_field, apply_alb
 from app.services.atmos_container import audio_packet_hash, dec3_configuration
 from app.services.atmos_validation import _run
 from app.services.audio_publication import Publication, _fingerprint, _sync_dir, write_journal
+from app.services.library_storage import matches_identity
 
 
 def _digest(path):
@@ -65,11 +66,19 @@ def _safe_file(path, device):
     info = path.lstat()
     if path.resolve(strict=True) != path or not stat.S_ISREG(info.st_mode) or info.st_dev != device:
         raise ValueError(f"File estraneo al volume indicato: {path}")
+    return [info.st_ino, info.st_size, info.st_mtime_ns]
+
+
+def _indexed_volume(index, db, storage, runtime):
+    state = index._scan_states(db, storage.root).fetchone()
+    volume, current = index.root_identity(storage.root)
+    if state is None or current != runtime or not index._same_volume(state, volume):
+        raise ValueError("Il volume deve essere già indicizzato con la stessa identità.")
 
 
 def dry_run(index, storages, directory, *, artist_aliases=False):
     storage = _storage_for(storages, directory)
-    volume = storage.identity()
+    volume, runtime = storage.snapshot()
     if (directory == storage.root and not artist_aliases) or not directory.is_dir():
         raise ValueError("Indicare una cartella album del volume.")
     report = {"version": 1, "id": uuid4().hex, "storage": storage.id, "volume": volume,
@@ -77,9 +86,7 @@ def dry_run(index, storages, directory, *, artist_aliases=False):
     if artist_aliases:
         report["operation"] = "artist_aliases"
     with closing(index.connect()) as db:
-        state = db.execute("SELECT dev,inode FROM scan_state WHERE root=?", (str(storage.root),)).fetchone()
-        if state is None or list(state) != volume:
-            raise ValueError("Il volume deve essere già indicizzato con la stessa identità.")
+        _indexed_volume(index, db, storage, runtime)
         editions = [(row["id"], json.loads(row["data"])) for row in
                     db.execute("SELECT id,data FROM album_editions")]
         rows = db.execute("SELECT path,data,size,mtime,dev,inode FROM files WHERE root=? AND status='ok'",
@@ -91,15 +98,15 @@ def dry_run(index, storages, directory, *, artist_aliases=False):
             if not path.exists():
                 report["excluded"].append({"path": str(path), "reason": "file assente"})
                 continue
-            _safe_file(path, volume[0])
+            stamp = _safe_file(path, runtime[0])
             tags = json.loads(row["data"])["tags"]
-            if index.signature(path.stat()) != tuple(row)[2:]:
+            if stamp != [row["inode"], row["size"], row["mtime"]]:
                 report["excluded"].append({"path": str(path), "reason": "indice obsoleto"})
                 continue
             if artist_aliases:
                 audio = mutagen.File(path)
                 if isinstance(audio, (FLAC, MP4)) and normalize_artist_tags(audio):
-                    report["files"].append({"path": str(path), "sha256": _digest(path),
+                    report["files"].append({"path": str(path), "sha256": _digest(path), "stamp": stamp,
                                             "certainty": "alias esplicito tha Supreme → thasup"})
                 continue
             title = _track_key(tags.get("title") or "")
@@ -123,11 +130,11 @@ def dry_run(index, storages, directory, *, artist_aliases=False):
                 continue
             before = _album_values(audio)
             if apply_album_tags(audio, record["tags"], {}):
-                report["files"].append({"path": str(path), "sha256": before_hash,
+                report["files"].append({"path": str(path), "sha256": before_hash, "stamp": stamp,
                                         "edition": edition_id, "album": record["tags"].get("ALBUM"),
                                         "certainty": "album, posizione, titolo e ISRC concordanti",
                                         "before": before, "after": _album_values(audio), "tags": record["tags"]})
-    if storage.identity() != volume:
+    if storage.snapshot() != (volume, runtime):
         raise ValueError("Il volume è cambiato durante la scansione.")
     return report
 
@@ -135,31 +142,33 @@ def dry_run(index, storages, directory, *, artist_aliases=False):
 def apply(index, storages, report):
     directory = Path(report["directory"])
     storage = _storage_for(storages, directory)
-    volume = report["volume"]
+    volume, runtime = storage.snapshot()
     artist_aliases = report.get("operation") == "artist_aliases"
     if report.get("operation") not in (None, "artist_aliases"):
         raise ValueError("Operazione del rapporto sconosciuta.")
-    if (report["version"] != 1 or storage.id != report["storage"] or storage.identity() != volume
+    if (report["version"] != 1 or storage.id != report["storage"] or not matches_identity(report["volume"], volume)
             or (directory == storage.root and not artist_aliases) or UUID(report["id"]).hex != report["id"]):
         raise ValueError("Rapporto o identità del volume non validi.")
     if not report["files"]:
         return 0
+    with closing(index.connect()) as db:
+        _indexed_volume(index, db, storage, runtime)
 
     def guard():
-        if storage.identity() != volume:
+        if storage.snapshot() != (volume, runtime):
             raise ValueError("Il volume è cambiato durante la riparazione.")
 
     publication = Publication(storage.root, guard)
     backup_dir = storage.root / ".proxi-album-repair" / report["id"]
     changed = 0
     with publication._locked() as receipts:
-        storage.create_directory(backup_dir, volume)
+        storage.create_directory(backup_dir, runtime)
         for slot, entry in enumerate(report["files"]):
             guard()
             path = Path(entry["path"])
             if not path.is_relative_to(directory) or path.suffix.lower() not in {".flac", ".m4a"}:
                 raise ValueError(f"File fuori dalla cartella del rapporto: {path}")
-            _safe_file(path, volume[0])
+            stamp = _safe_file(path, runtime[0])
             backup = backup_dir / f"{slot}.original"
             staged = backup_dir / f"{slot}{path.suffix}"
             journal = backup_dir / f"{slot}.json"
@@ -169,7 +178,13 @@ def apply(index, storages, report):
             if pending is not None and (pending["path"] != str(path) or pending["before"] != before):
                 raise ValueError(f"Il rapporto è diverso da quello registrato: {path}")
             if pending is None:
-                if current != before:
+                expected = entry.get("stamp")
+                if expected is None and isinstance(report["volume"], list):
+                    with closing(index.connect()) as db:
+                        row = db.execute("SELECT inode,size,mtime FROM files WHERE root=? AND path=? AND status='ok'",
+                                         (str(storage.root), str(path))).fetchone()
+                    expected = list(row) if row is not None else None
+                if current != before or stamp != expected:
                     raise ValueError(f"Il file è cambiato dopo il dry-run: {path}")
                 if not backup.exists() or _digest(backup) != before:
                     shutil.copy2(path, staged)
@@ -200,19 +215,20 @@ def apply(index, storages, report):
                 with staged.open("rb") as stream:
                     os.fsync(stream.fileno())
                 pending = {"path": str(path), "before": before, "after": _digest(staged),
-                           "stamp": _fingerprint(path), "state": "prepared"}
+                           "stamp": stamp, "after_stamp": _fingerprint(staged), "state": "prepared"}
                 write_journal(journal, pending)
             if current == before:
                 guard()
-                _safe_file(path, volume[0])
-                if (_digest(path) != before or _digest(backup) != before
+                if (_safe_file(path, runtime[0]) != pending["stamp"]
+                        or _digest(path) != before or _digest(backup) != before
                         or _digest(staged) != pending["after"]):
                     raise ValueError(f"Impronta non più valida: {path}")
                 os.replace(staged, path)
                 _sync_dir(path.parent)
                 _sync_dir(backup_dir)
                 changed += 1
-            elif current != pending["after"] or _digest(backup) != before:
+            elif (current != pending["after"] or stamp != pending.get("after_stamp", stamp)
+                  or _digest(backup) != before):
                 raise ValueError(f"Il file è cambiato dopo la preparazione: {path}")
             if pending["state"] == "complete":
                 continue
