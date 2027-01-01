@@ -3514,10 +3514,10 @@ body:has(#settingsDialog[open], #cloudflare-modal[open]) #confirmDialog .shimmer
 }
 
 body.introducing { overflow: hidden; background: white; }
-body.introducing:not(.revealing-store) > :not(#profileIntro, #splashOverlay) {
+body.introducing:not(.revealing-store) > :not(#profileIntro, #splashOverlay, #cloudflare-modal) {
   visibility: hidden !important;
 }
-body.introducing > :not(#profileIntro, #splashOverlay) { pointer-events: none; }
+body.introducing > :not(#profileIntro, #splashOverlay, #cloudflare-modal) { pointer-events: none; }
 #profileIntro {
   color-scheme: light;
   position: fixed;

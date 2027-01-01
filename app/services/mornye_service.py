@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-from contextvars import ContextVar
+from contextvars import ContextVar, copy_context
 import errno
 import hashlib
 import math
@@ -520,6 +520,9 @@ async def _open_mornye(
         **({} if quality == "DOLBY_ATMOS" else {"track_max_retries": 0}),
         sync_extensions=False,
         registries=[MORNYE_REGISTRY_URL],
+        # Verification enables INFO on its filtered emitters in app.main.
+        # Mornye applies this level to its process-wide parent logger.
+        log_level=logging.WARNING,
     )
 
 
@@ -3117,10 +3120,10 @@ def _observe_apple_atmos(directory, urls, enabled, *, flac_quality=None, tidal=F
                      "media_preparation" if tidal_manifest else
                      "signed_request")
             msg = record.getMessage()
-            if "Turnstile automatico fallito" in msg:
-                emit("authentication", outcome="failed")
-            elif "verification paused" in msg:
+            if "verification paused" in msg.lower():
                 emit("authentication", outcome="suspended")
+            elif "turnstile automatico fallito" in msg.lower() or "automatic turnstile verification failed" in msg.lower():
+                emit("authentication", outcome="failed")
             elif msg.startswith("[signed_session] verification required:"):
                 emit("authentication", outcome="manual_required")
             elif "Ticket requested" in msg or "Fetching audio" in msg:
@@ -3290,6 +3293,38 @@ def _observe_flac_circuit(reporter, enabled):
                 if _circuit_wait_scopes == 0:
                     engine.setLevel(_circuit_wait_filter.previous_level)
                     engine.removeFilter(_circuit_wait_filter)
+
+
+@contextlib.contextmanager
+def bind_verification_to_bridge(attempt_var: ContextVar, attempt: object):
+    """Carry the native attempt through the JS bridge's dedicated reader thread."""
+    from mornye.extensions.runtime import JSRuntime
+
+    original_call = JSRuntime.call
+
+    def call(runtime, *args, **kwargs):
+        handler = runtime.session_handler
+        if handler is None or attempt_var.get() is not attempt:
+            return original_call(runtime, *args, **kwargs)
+
+        # JSExtensionProvider checks out each runtime for the duration of a call.
+        # Its signedFetch callback runs on the reader's separate asyncio loop.
+        context = copy_context()
+
+        async def signed_fetch(*request):
+            return await asyncio.create_task(handler(*request), context=context.copy())
+
+        runtime.session_handler = signed_fetch
+        try:
+            return original_call(runtime, *args, **kwargs)
+        finally:
+            runtime.session_handler = handler
+
+    JSRuntime.call = call
+    try:
+        yield
+    finally:
+        JSRuntime.call = original_call
 
 
 @timed("mornye_attempt_total")

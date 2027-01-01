@@ -19,6 +19,7 @@ import subprocess
 import sys
 import tempfile
 from contextlib import closing, contextmanager, nullcontext
+from contextvars import ContextVar
 import threading
 import math
 import time
@@ -167,6 +168,7 @@ async def _startup_checks() -> None:
         logger.warning("⚠  Settings                 : %s", exc)
 
     # 9. Mornye-Python extensions
+    _install_cloudflare_log_handler()
     provider_limits.install()
     await mornye_service.ensure_extensions_installed()
 
@@ -400,6 +402,9 @@ _vnc_test_task: asyncio.Task[None] | None = None
 _vnc_test_token: str | None = None
 _vnc_test_ready = False
 _mornye_browser_job: dict[str, Any] | None = None
+_mornye_browser_attempt: object | None = None
+_verification_attempt: ContextVar[object | None] = ContextVar("verification_attempt", default=None)
+_VERIFICATION_INACTIVE_JOB_STATUSES = {"cancelling", "paused", *_FINISHED_DOWNLOADS}
 _MORNYE_BROWSER_ERROR = (
     "Mornye ha segnalato un errore nella verifica automatica Cloudflare. "
     "La verifica manuale è disponibile solo finché la finestra del provider è visibile."
@@ -1437,7 +1442,11 @@ class LucidaJobClient:
 
 def _safe_job_text(message):
     text = re.sub(r"https?://[^\s]+", "[URL]", str(message))
-    if re.search(r"cookie|authorization|access.token|refresh.token|set-cookie|credential", text, re.I):
+    if re.search(
+        r"cookie|authorization|credential|\b(?:[\w-]*token|[\w-]*grant|session[_ -]?(?:secret|id)|ticket[_ -]id)\b"
+        r"|[?&](?:sig|signature|x-amz-[\w-]+)=",
+        text, re.I,
+    ):
         return "Dettagli della sessione omessi."
     return text[:2000]
 
@@ -1472,12 +1481,18 @@ class JobReporter:
 
     @contextmanager
     def mornye_transfer_scope(self):
-        global _mornye_browser_job
+        global _mornye_browser_job, _mornye_browser_attempt
+        attempt = object()
+        token = _verification_attempt.set(attempt)
+        _mornye_browser_attempt = attempt
         _mornye_browser_job = self.job
         try:
-            yield
+            with mornye_service.bind_verification_to_bridge(_verification_attempt, attempt):
+                yield
         finally:
             _mornye_browser_job = None
+            _mornye_browser_attempt = None
+            _verification_attempt.reset(token)
             if not _access_state["running"]:
                 _access_state.update(cloudflare_required=False, vnc_ready=False)
 
@@ -1877,91 +1892,156 @@ async def _wait_for_port(host: str, port: int, timeout: float = 4.0) -> bool:
     return False
 
 
-def _offer_manual_verification(job) -> bool:
-    if (job.get("format") != "flac" or os.getenv("PROXI_FLAC_MANUAL_VERIFICATION_FALLBACK", "1") == "0"
-            or not NOVNC_DIR.is_dir()):
-        return False
-    request_id = _active_verification(job)
-    profile = job.get("_verification_profile")
-    if not request_id or not profile:
-        return False
-    display = os.environ.get("DISPLAY", ":99").strip() or ":99"
-    try:
-        window = _visible_chromium_window(display, None, profile)
-    except (OSError, ValueError, subprocess.SubprocessError):
-        return False
-    if not window or _active_verification(job) != request_id:
-        return False
-    job["manual_verification_requested"] = True
-    job["verification_status"] = "manual"
-    return True
+_SOLVER_LOGGERS = ("mornye.extensions_plugins.solver", "mornye.core.solver", "solver")
+_SIGNED_SESSION_LOGGERS = (
+    "mornye.extensions_plugins.signed_session_mobile",
+    "mornye.core.signed_session_mobile",
+)
+_SOLVER_LAUNCH = re.compile(
+    r"^\[solver\] Chromium launch options prepared: [^\r\n]*?\bprofile_dir=(/[^\r\n]+?) hidden=(?:True|False)\b",
+    re.I,
+)
+_SIGNED_SCOPE = re.compile(r"^\[signed_session:([a-z0-9._-]{1,64})\]\s*", re.I)
+_VERIFICATION_FAILURE = re.compile(r"automatic turnstile verification failed|turnstile automatico fallito", re.I)
+
+
+def _verification_event(name: str, message: str) -> tuple[str, str | None]:
+    """Extract only the event and the profile or namespace that identifies it."""
+    msg = message.lower()
+    if name in _SOLVER_LOGGERS and (launch := _SOLVER_LAUNCH.match(message)):
+        return "automatic", launch[1]
+    if name in _SIGNED_SESSION_LOGGERS:
+        scope = _SIGNED_SCOPE.match(msg)
+        detail = msg[scope.end():] if scope else msg
+        namespace = scope[1] if scope else None
+        if _VERIFICATION_FAILURE.match(detail):
+            return ("failed_backoff" if "no new verification for" in detail else "failed"), namespace
+        if detail.startswith("verification paused") or "no new verification for" in detail:
+            return "backoff", namespace
+        if msg.startswith("[signed_session] verification required: https://"):
+            return "manual", None
+        if scope and detail.startswith(("ticket requested", "fetching audio")):
+            return "complete", namespace
+    if name == "mornye" or name in (*_SOLVER_LOGGERS, *_SIGNED_SESSION_LOGGERS) or name.startswith("pydoll"):
+        if "error in cloudflare bypass" in msg:
+            return "failed", None
+        if msg.startswith("verification paused"):
+            return "backoff", None
+    return "", None
+
+
+class _VerificationLogFilter(logging.Filter):
+    """Keep the private event fields out of rendered signed-session messages."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            message = record.getMessage()
+        except (TypeError, ValueError):
+            return False
+        event, detail = _verification_event(record.name, message)
+        record._proxi_verification_event = event, detail
+        if record.name in _SIGNED_SESSION_LOGGERS:
+            # Paths, error bodies and exception details can contain signed data.
+            msg = message.lower()
+            status = re.search(r"HTTP (\d{3})\b", message)
+            label = {
+                "failed": "automatic Turnstile verification failed",
+                "failed_backoff": "automatic Turnstile verification failed (verification paused)",
+                "backoff": "Verification paused",
+                "manual": "[signed_session] Verification required:",
+            }.get(event)
+            if event == "complete":
+                label = "Ticket requested" if "ticket requested" in msg else "Fetching audio"
+            elif "ticket returned" in msg or "ticket granted" in msg:
+                label = "Ticket returned"
+            elif "audio timeout" in msg:
+                label = "audio timeout"
+            elif status and "audio source responded" in msg:
+                label = f"Audio source responded HTTP {status[1]}"
+            elif status and "ticket not returned" in msg:
+                label = f"Ticket NOT returned — HTTP {status[1]}"
+            if label is None:
+                if not status and record.levelno < logging.WARNING:
+                    return False
+                label = "Signed-session request"
+                if status:
+                    label += f" (HTTP {status[1]})"
+            message = label
+        elif event == "automatic":
+            message = "[solver] Chromium launch options prepared"
+        else:
+            message = _safe_job_text(message)
+        record.msg, record.args = message, ()
+        record.exc_info = record.exc_text = record.stack_info = None
+        return True
 
 
 class _CloudflareLogHandler(logging.Handler):
-    """Report automation failures and verification backoff on the active job."""
+    """Apply browser lifecycle events to the active native transfer only."""
 
     def emit(self, record: logging.LogRecord) -> None:
-        try:
-            msg = record.getMessage().lower()
-        except Exception:
-            return
         job = _mornye_browser_job
-        if job is not None and job.get("status") != "cancelling" and not job.get("_verification_closed"):
-            if "error in cloudflare bypass" in msg or "turnstile automatico fallito" in msg:
-                if job.get("format") == "flac" and record.name == "mornye.core.signed_session_mobile":
-                    if failed := re.match(r"\[signed_session:([a-z0-9._-]+)\] turnstile automatico fallito\b", msg):
-                        job["_flac_turnstile_failed"] = failed[1]
-                if _offer_manual_verification(job):
-                    return
-                job["browser_error"] = _MORNYE_BROWSER_ERROR
-                if job.get("verification_status") != "backoff":
-                    job["verification_status"] = "failed"
-            elif "verification paused" in msg:
-                job.pop("manual_verification_requested", None)
-                match = re.search(r"\[signed_session:([^\]]+)\] verification paused", msg)
-                provider = job.get("active_provider")
-                scope = mornye_service._signed_session_scope(provider) if provider and not match else None
-                job["verification_backoff"] = match[1] if match else scope[0] if scope else provider
-                job["verification_status"] = "backoff"
-                job.setdefault("browser_error", _MORNYE_VERIFICATION_BACKOFF)
-            elif (
-                record.name == "mornye.core.signed_session_mobile"
-                and msg.startswith("[signed_session] verification required: https://")
-            ):
-                job.pop("verification_backoff", None)
-                if not job.get("verification_request_id"):
-                    job["verification_request_id"] = uuid.uuid4().hex
-                job["manual_verification_requested"] = True
-                job["verification_status"] = "manual"
-            elif msg.startswith("[solver] chromium launch options prepared") and not job.get("manual_verification_requested"):
-                job["verification_status"] = "automatic"
+        attempt = _verification_attempt.get()
+        if (job is None or attempt is None or attempt is not _mornye_browser_attempt
+                or job.get("status") in _VERIFICATION_INACTIVE_JOB_STATUSES
+                or job.get("_verification_closed")):
+            return
+        try:
+            event, detail = getattr(record, "_proxi_verification_event", None) or _verification_event(
+                record.name, record.getMessage()
+            )
+        except (TypeError, ValueError):
+            return
+        if event in {"failed", "failed_backoff"}:
+            if job.get("format") == "flac" and detail:
+                job["_flac_turnstile_failed"] = detail
+            job.pop("manual_verification_requested", None)
+            job["browser_error"] = _MORNYE_BROWSER_ERROR
+            if job.get("verification_status") != "backoff":
+                job["verification_status"] = "failed"
+        if event in {"backoff", "failed_backoff"}:
+            job.pop("manual_verification_requested", None)
+            provider = job.get("active_provider")
+            scope = mornye_service._signed_session_scope(provider) if provider and not detail else None
+            job["verification_backoff"] = detail or (scope[0] if scope else provider)
+            job["verification_status"] = "backoff"
+            job.setdefault("browser_error", _MORNYE_VERIFICATION_BACKOFF)
+        elif event == "manual" and job.get("verification_status") not in {"backoff", "complete", "failed"}:
+            if not job.get("verification_request_id"):
                 job["verification_request_id"] = uuid.uuid4().hex
-                profile = re.search(r" profile_dir=(.+?) hidden=", record.getMessage())
-                job["_verification_profile"] = profile[1] if profile else None
+            job["manual_verification_requested"] = True
+            job["verification_status"] = "manual"
+        elif event == "automatic":
+            # A legacy manual notification can arrive before Chromium options.
+            if detail != job.get("_verification_profile"):
+                if not job.get("manual_verification_requested") or job.get("_verification_profile"):
+                    job["verification_request_id"] = uuid.uuid4().hex
+                    job.pop("manual_verification_requested", None)
+                    job["verification_status"] = "automatic"
+                job["_verification_profile"] = detail
                 job.pop("browser_error", None)
-            elif (
-                record.name == "mornye.core.signed_session_mobile"
-                and msg.startswith("[signed_session:")
-                and any(marker in msg for marker in ("] ticket requested by the extension", "] fetching audio"))
-                and job.get("verification_status") in ("manual", "automatic", "failed")
-            ):
-                job["verification_status"] = "complete"
-                if msg.startswith(f"[signed_session:{job.get('_flac_turnstile_failed')}]"):
-                    job.pop("_flac_turnstile_failed", None)
-                job.pop("manual_verification_requested", None)
-                job.pop("browser_error", None)
-                job.pop("browser_viewer_reason", None)
+                job.pop("verification_backoff", None)
+        elif event == "complete" and job.get("verification_status") in {"manual", "automatic", "failed"}:
+            job["verification_status"] = "complete"
+            if detail == job.get("_flac_turnstile_failed"):
+                job.pop("_flac_turnstile_failed", None)
+            job.pop("manual_verification_requested", None)
+            job.pop("browser_error", None)
+            job.pop("browser_viewer_reason", None)
 
 
 _cloudflare_log_handler = _CloudflareLogHandler()
+_verification_log_filter = _VerificationLogFilter()
 
 
 def _install_cloudflare_log_handler() -> None:
-    """Attach the Cloudflare log detector to root, mornye, pydoll, and app loggers."""
-    for name in ("", "mornye", "pydoll", "proxi-library"):
-        target = logging.getLogger(name)
-        if _cloudflare_log_handler not in target.handlers:
-            target.addHandler(_cloudflare_log_handler)
+    """Enable just the lifecycle emitters, independently of Mornye client log levels."""
+    for name in (*_SOLVER_LOGGERS, *_SIGNED_SESSION_LOGGERS):
+        source = logging.getLogger(name)
+        source.addFilter(_verification_log_filter)
+        source.setLevel(logging.INFO)
+    for name in ("mornye", "solver", "pydoll"):
+        logging.getLogger(name).addHandler(_cloudflare_log_handler)
 
 
 async def _start_vnc_server(
@@ -2096,7 +2176,7 @@ def _x11_geometry(info: str) -> tuple[int, int, int, int] | None:
 
 def _active_verification(job) -> str | None:
     if (job is not None and job is _mornye_browser_job and not _access_state["running"]
-            and job.get("status") not in {"cancelling", "cancelled", "complete", "partial", "paused", "error"}
+            and job.get("status") not in _VERIFICATION_INACTIVE_JOB_STATUSES
             and job.get("verification_status") in {"automatic", "manual"}):
         return job.get("verification_request_id")
     return None
@@ -2126,7 +2206,9 @@ async def _watch_display_browsers() -> None:
                     _display_vnc_proc = _display_vnc_target = None
                 if target and NOVNC_DIR.is_dir() and _active_verification(job) == request_id:
                     if _display_vnc_proc is None or _display_vnc_proc.returncode is not None:
-                        _display_vnc_proc = await _start_vnc_server(display, window_id=window, view_only=False)
+                        _display_vnc_proc = await _start_vnc_server(
+                            display, port=VNC_PORT, window_id=window, view_only=False,
+                        )
                         if _display_vnc_proc is not None:
                             _display_vnc_target = target
                     if _display_vnc_proc is not None and _display_vnc_proc.returncode is None:
@@ -2135,6 +2217,10 @@ async def _watch_display_browsers() -> None:
                             _access_state.update(vnc_ready=True, cloudflare_required=job["verification_status"] == "manual")
                             job.pop("browser_viewer_reason", None)
                             continue
+                        if not _access_state["running"]:
+                            _access_state.update(vnc_ready=False, cloudflare_required=False)
+                        await _stop_process(_display_vnc_proc)
+                        _display_vnc_proc = _display_vnc_target = None
                 if not _access_state["running"]:
                     _access_state.update(vnc_ready=False, cloudflare_required=False)
             except Exception:
@@ -2152,7 +2238,6 @@ async def _watch_display_browsers() -> None:
 def _ensure_display_watcher() -> None:
     """Start the background Xvfb DISPLAY watcher once."""
     global _display_watcher_task
-    _install_cloudflare_log_handler()
     if _display_watcher_task is None or _display_watcher_task.done():
         _display_watcher_task = asyncio.create_task(_watch_display_browsers())
 
@@ -2410,21 +2495,22 @@ async def vnc_websockify(websocket: WebSocket) -> None:
     """Bridge browser noVNC WebSocket traffic to the local x11vnc TCP socket."""
     port = VNC_PORT
     token = websocket.query_params.get("test")
+    request_id = websocket.query_params.get("verification")
     if token is not None:
         if not _vnc_test_ready or token != _vnc_test_token:
             await websocket.close(code=1008)
             return
         port = VNC_TEST_PORT
-    elif not _access_state["running"] or websocket.query_params.get("verification") is not None:
+    elif not _access_state["running"] or request_id is not None:
         job = _mornye_browser_job
         status = _browser_status()
-        request_id = websocket.query_params.get("verification")
         if not request_id or request_id != status["verification_request_id"] or not status["vnc_ready"]:
             await websocket.close(code=1013)
             return
         target = _display_vnc_target
         window = await asyncio.to_thread(_visible_chromium_window, target[0], None, job["_verification_profile"])
-        if window != target[1] or target != _display_vnc_target or not _browser_status()["vnc_ready"]:
+        if (window != target[1] or target != _display_vnc_target
+                or _active_verification(job) != request_id or not _browser_status()["vnc_ready"]):
             await websocket.close(code=1013)
             return
     offered = [
@@ -2436,9 +2522,13 @@ async def vnc_websockify(websocket: WebSocket) -> None:
     await websocket.accept(subprotocol=subprotocol)
     try:
         reader, writer = await asyncio.open_connection(VNC_HOST, port)
-    except OSError:
+    except OSError as exc:
         if token is None:
-            logger.info("Remote browser connection closed: x11vnc unavailable")
+            logger.info("Remote browser connection closed: x11vnc unavailable (port=%d, errno=%s)", port, exc.errno)
+        await websocket.close(code=1013)
+        return
+    if token is None and request_id is not None and _active_verification(job) != request_id:
+        writer.close()
         await websocket.close(code=1013)
         return
 

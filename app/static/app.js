@@ -64,6 +64,7 @@ let lastAccessStatus = {
   message: "",
 };
 const activeJobs = new Set();
+let mornyeDownloadActive = false;
 const pausedJobs = new Map();
 const activeCircuitWaits = new Map();
 const jobActions = new Set();
@@ -338,6 +339,8 @@ function applyAccessState(status) {
   const verificationBrowserReady = Boolean(status.vnc_ready && (
     cloudflareRequired || (status.verification_request_id && status.verification_status === "automatic")
   ));
+  if (verificationBrowserReady || mornyeDownloadActive) scheduleCloudflarePoll();
+  else clearCloudflarePoll();
   syncRemoteBrowserLinks(verificationBrowserReady ? remoteUrl : "");
 
   const cloudflareModal = document.querySelector("#cloudflare-modal");
@@ -390,12 +393,10 @@ function applyAccessState(status) {
     bannerPrepareBtn.disabled = Boolean(status.running);
     bannerPrepareBtn.textContent = status.running ? "Attendi..." : "Prepara sessione";
     bannerRemoteLink.hidden = false;
-    if (!isMornye || !activeJobs.size) scheduleCloudflarePoll();
     renderPrepareState(status);
     return;
   }
 
-  clearCloudflarePoll();
   if (bannerTitle) bannerTitle.textContent = "Sessione lucida.to non pronta";
   if (bannerPrepareBtn) bannerPrepareBtn.hidden = false;
 
@@ -2573,6 +2574,8 @@ function applyQueue(snapshot) {
   deferredQueueSnapshot = undefined;
   queueRevision = snapshot.revision;
   retryGenerations.clear();
+  mornyeDownloadActive = snapshot.jobs.some(job => job.service === "proxi-mornye" && job.status === "downloading");
+  if (mornyeDownloadActive) scheduleCloudflarePoll();
   const ids = new Set(snapshot.jobs.map(job => job.id));
   for (const id of queueStates.keys()) {
     if (ids.has(id)) continue;

@@ -190,21 +190,22 @@ def test_partial_retry_keeps_progress_edition_and_history(monkeypatch, tmp_path,
     assert [(key, json.loads(files)) for key, files in rows] == [(job["id"], expected)]
 
 
-def test_flac_recovery_clears_failed_verification_and_ignores_late_logs(monkeypatch):
+def test_flac_recovery_clears_failed_verification_and_ignores_late_logs():
     import logging
 
     job = _job()
     job.update(format="flac", service="proxi-mornye")
-    monkeypatch.setattr(main, "_mornye_browser_job", job)
     handler = main._CloudflareLogHandler()
     record = logging.LogRecord("mornye.core.signed_session_mobile", logging.WARNING,
                                "", 0, "Turnstile automatico fallito", (), None)
-    handler.emit(record)
-    assert job["verification_status"] == "failed"
-    main.JobReporter(job).mornye_transfer_recovered()
-    handler.emit(record)
-    assert "verification_status" not in job
-    assert "browser_error" not in job
+    reporter = main.JobReporter(job)
+    with reporter.mornye_transfer_scope():
+        handler.emit(record)
+        assert job["verification_status"] == "failed"
+        reporter.mornye_transfer_recovered()
+        handler.emit(record)
+        assert "verification_status" not in job
+        assert "browser_error" not in job
 
 
 def test_retry_generation_discards_old_album_telemetry_and_callbacks():
@@ -238,15 +239,15 @@ def test_active_turnstile_without_namespace_uses_real_deadline(monkeypatch):
     job = _job()
     job.update(active_provider="ext:amazon")
     monkeypatch.setattr(main, "_browser_status", lambda: {})
-    monkeypatch.setattr(main, "_mornye_browser_job", job)
     monkeypatch.setattr(main.time, "time", lambda: 100)
     monkeypatch.setattr(main.mornye_service, "_signed_session_scope", lambda _: ("session", "gateway"))
     monkeypatch.setattr(main.mornye_service, "suspended_sources", lambda _: {
         "sources": [{"provider": "ext:amazon", "until": 400}], "known": True, "blocked": False,
         "available": ["ext:tidal-web"], "scopes": {"ext:amazon": "gateway"}})
-    main._cloudflare_log_handler.emit(logging.LogRecord(
-        "mornye", logging.WARNING, "", 0, "verification paused after a failed attempt", (), None))
-    payload = main._job_status_payload(job)
+    with main.JobReporter(job).mornye_transfer_scope():
+        main._cloudflare_log_handler.emit(logging.LogRecord(
+            "mornye", logging.WARNING, "", 0, "verification paused after a failed attempt", (), None))
+        payload = main._job_status_payload(job)
     assert payload["verification_backoff"] == "session"
     assert payload["pause"]["sources"] == [
         {"provider": "ext:amazon", "reason": "verification", "scope": "gateway", "until": 400}]
