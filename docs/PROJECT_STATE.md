@@ -373,3 +373,13 @@ FLAC stops the provider and quality ladder when the current provider and another
 The installed test fixture uses Mornye 2.3.6 and Utilities 1.1.9. The public signed-session API exposes status, clearing and pruning. Mobile Utilities can bootstrap and exchange an existing verification result, while `ensure_session()` expects an authenticated session. The signed-fetch implementation does not invoke its declared manual callbacks. This version offers no supported standalone browser validation with completion and persistence for the dashboard. The manual validation action and its live acceptance test remain pending.
 
 Offline Docker verification passed 106 targeted Python tests, a complete 397-test Python rerun, 16 JavaScript tests and the entrypoint HTTP smoke test. The first run's artist refresh timeout at `test_artist_navigation.py:330` also occurred on `fef5aeb` with the same local runtime. The verification fixture exercises the real logging bridge and an X11 window without making provider requests.
+
+## Mobile callback feasibility · baseline `61bdde9`
+
+The Utilities 1.1.9 mobile URL builder includes a loopback callback parameter but replaces a caller-supplied state with the namespace. Its docstring describes a redirect, while the authentication implementation documents that the mobile challenge page completed verification without navigating to that callback. The desktop callback belongs to the separate community session flow and cannot establish the mobile contract.
+
+With the real Utilities client and an offline mock gateway, direct bootstrap persisted a session without opening a browser. The browser test persisted a session when the fixture deliberately delivered the callback. A fixture page that completed without navigating left the listener waiting and never reached the exchange. Wrong state, missing callback data and failed exchange also left the session unauthenticated. Native backoff reads both its local and server deadlines. The local clear operation preserved the server deadline in the fixture.
+
+The public FLAC bundle manifests share one backoff group across Qobuz, Apple Music, TIDAL and Deezer. Utilities keys its session files by namespace, gateway, app version and platform. Those manifests yield four separate session records, so successful validation of one would prove nothing about the others.
+
+The feasibility gate remains blocked at callback delivery and one-time state. The audit stopped before adding an adapter, viewer or validation action. No live gateway test was performed. Offline verification passed eight audit cases, 106 targeted baseline Python tests, 16 JavaScript tests and the entrypoint HTTP smoke test.
