@@ -3514,10 +3514,10 @@ body:has(#settingsDialog[open], #cloudflare-modal[open]) #confirmDialog .shimmer
 }
 
 body.introducing { overflow: hidden; background: white; }
-body.introducing:not(.revealing-store) > :not(#profileIntro, #splashOverlay, #cloudflare-modal) {
+body.introducing:not(.revealing-store) > :not(#profileIntro, #splashOverlay, #cloudflare-modal, #mornyeManualModal) {
   visibility: hidden !important;
 }
-body.introducing > :not(#profileIntro, #splashOverlay, #cloudflare-modal) { pointer-events: none; }
+body.introducing > :not(#profileIntro, #splashOverlay, #cloudflare-modal, #mornyeManualModal) { pointer-events: none; }
 #profileIntro {
   color-scheme: light;
   position: fixed;
@@ -3648,3 +3648,16 @@ body.revealing-store > :not(#profileIntro, script) {
 @media (max-height: 500px) and (orientation: landscape) {
   .sheet-hero { --sheet-hero-height: 62svh; }
 }
+
+
+#mornyeManualGrantForm:not([hidden]) {
+  display: grid;
+  gap: 8px;
+  margin: 16px 0;
+}
+#mornyeManualGrant {
+  width: 100%;
+  min-width: 0;
+}
+#mornyeManualViewer:not([hidden]) { display: inline-flex; }
+#mornyeManualError:empty { display: none; }

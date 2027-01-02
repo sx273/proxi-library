@@ -2216,9 +2216,11 @@ function pauseCountdown(state) {
 function downloadPausedText(state) {
   if (state.reason === "publication") return "Riprova la pubblicazione locale.";
   if (state.reason === "storage") return "In attesa del volume o di spazio disponibile.";
-  if (state.reason === "shared_verification") {
+  if (state.reason === "shared_verification" || state.mornye_validation_required) {
     if (state.can_retry) return "Pausa della sessione Mornye terminata. Puoi riprovare il download.";
-    const seconds = pauseCountdown(state);
+    const backoff = state.mornye_backoff_until ? suspensionRemaining(state, state.mornye_backoff_until) : 0;
+    const seconds = Math.max(pauseCountdown(state), Math.ceil(backoff / 1000));
+    if (!seconds && state.mornye_validation_required) return "Valida la sessione Mornye dalle Impostazioni per riprovare.";
     return seconds ? `Sessione Mornye sospesa per ${formatSeconds(seconds)}` : "Sessione Mornye sospesa";
   }
   if (state.can_retry) return "Puoi riprovare il download.";
@@ -3224,6 +3226,123 @@ async function prepareAccess() {
   }
 }
 
+let mornyeManualState = {};
+let mornyeManualTimer;
+let mornyeManualBusy = false;
+
+function applyMornyeManualState(state) {
+  if (!Number.isFinite(state.revision) || !state.results || state.revision <= (mornyeManualState.revision ?? -1)) return;
+  const previous = mornyeManualState;
+  mornyeManualState = state;
+  const button = document.querySelector("#mornyeManualStart");
+  const status = document.querySelector("#mornyeManualStatus");
+  const modal = document.querySelector("#mornyeManualModal");
+  const progress = document.querySelector("#mornyeManualProgress");
+  const viewer = document.querySelector("#mornyeManualViewer");
+  const form = document.querySelector("#mornyeManualGrantForm");
+  const input = document.querySelector("#mornyeManualGrant");
+  const error = document.querySelector("#mornyeManualError");
+  const cancel = document.querySelector("#mornyeManualCancel");
+  const labels = Object.entries(state.results).map(([provider, result]) => {
+    const label = {valid: "valida", failed: "fallita", pending: "da validare"}[result];
+    return `${providerNames[provider] || provider} · ${label}`;
+  }).join(", ");
+  const seconds = Math.max(0, Math.ceil((state.until - state.server_time)));
+  const summary = [state.message, labels, seconds ? `Pausa per ${formatSeconds(seconds)}` : ""].filter(Boolean).join(" · ");
+  status.textContent = summary;
+  button.disabled = mornyeManualBusy || state.active || ["valid", "backoff", "unavailable"].includes(state.stage);
+  if (state.step !== previous.step || state.request_id !== previous.request_id) {
+    input.value = "";
+    error.textContent = "";
+  }
+  if (state.active) {
+    const current = state.current.map(provider => providerNames[provider] || provider).join(", ");
+    const remaining = Math.max(0, Math.ceil(state.record_until - state.server_time));
+    progress.textContent = [current, summary, remaining ? `Tempo rimasto ${formatSeconds(remaining)}` : ""]
+      .filter(Boolean).join(" · ");
+    viewer.hidden = form.hidden = !state.viewer;
+    if (state.viewer) {
+      const params = new URLSearchParams({ autoconnect: "true", resize: "scale",
+        path: `vnc/websockify?verification=${state.step}` });
+      viewer.href = `/vnc/vnc.html?${params}`;
+    } else {
+      viewer.removeAttribute("href");
+    }
+    cancel.disabled = state.stage === "exchange";
+    modal.hidden = false;
+    if (!modal.open) modal.showModal();
+  } else {
+    if (modal.open) modal.close();
+    modal.hidden = true;
+    input.value = "";
+    if (previous.active && previous.request_id === state.request_id) {
+      showToast(summary);
+      for (const id of pausedJobs.keys()) void refreshPausedJob(id);
+    }
+  }
+}
+
+async function pollMornyeManual() {
+  clearTimeout(mornyeManualTimer);
+  try {
+    applyMornyeManualState(await request("/api/access/mornye", { cache: "no-store" }));
+  } catch {
+    // A disconnected dashboard never cancels the shared validation.
+  } finally {
+    clearTimeout(mornyeManualTimer);
+    mornyeManualTimer = setTimeout(pollMornyeManual, mornyeManualState.active ? 1000 : 5000);
+  }
+}
+
+function bindMornyeManual() {
+  const trigger = document.querySelector("#mornyeManualStart");
+  const status = document.querySelector("#mornyeManualStatus");
+  const modal = document.querySelector("#mornyeManualModal");
+  const error = document.querySelector("#mornyeManualError");
+  trigger.addEventListener("click", async () => {
+    if (mornyeManualBusy) return;
+    mornyeManualBusy = trigger.disabled = true;
+    try {
+      applyMornyeManualState(await request("/api/access/mornye", { method: "POST" }));
+    } catch (failure) {
+      status.textContent = failure.message;
+    } finally {
+      mornyeManualBusy = false;
+      trigger.disabled = mornyeManualState.active || ["valid", "backoff", "unavailable"].includes(mornyeManualState.stage);
+      void pollMornyeManual();
+    }
+  });
+  document.querySelector("#mornyeManualGrantForm").addEventListener("submit", async event => {
+    event.preventDefault();
+    const input = document.querySelector("#mornyeManualGrant");
+    const value = input.value;
+    input.value = "";
+    const step = mornyeManualState.step;
+    if (!step || !mornyeManualState.viewer) return;
+    error.textContent = "";
+    try {
+      await request(`/api/access/mornye/grant/${step}`, {
+        method: "POST", headers: { "Content-Type": "text/plain" }, body: value,
+      });
+    } catch (failure) {
+      if (step === mornyeManualState.step) error.textContent = failure.message;
+    }
+    void pollMornyeManual();
+  });
+  const cancel = async () => {
+    const id = mornyeManualState.request_id;
+    if (!mornyeManualState.active || mornyeManualState.stage === "exchange") return;
+    try {
+      applyMornyeManualState(await request(`/api/access/mornye/${id}`, { method: "DELETE" }));
+    } catch (failure) {
+      if (id === mornyeManualState.request_id) error.textContent = failure.message;
+    }
+  };
+  document.querySelector("#mornyeManualCancel").addEventListener("click", cancel);
+  modal.addEventListener("cancel", event => { event.preventDefault(); void cancel(); });
+  void pollMornyeManual();
+}
+
 /** Bind dashboard, Store, carousel, and audio mini-player events. */
 function bindEvents() {
   document.addEventListener("error", handleArtworkFailure, true);
@@ -3896,6 +4015,7 @@ async function initialize() {
     });
   }
   bindEvents();
+  bindMornyeManual();
   bindNotifications();
   if (typeof bindDeviceProfile === "function") bindDeviceProfile();
   window.addEventListener("hashchange", openNotificationLink);

@@ -53,3 +53,39 @@ test("download events cannot open verification while Lucida preparation still ca
   assert.equal(panel().hidden, true);
   assert.equal(polling, false);
 });
+
+test("manual validation ignores stale state and resets the masked field on record changes", () => {
+  const script = fs.readFileSync("app/static/app.js", "utf8");
+  const elements = new Map();
+  const context = vm.createContext({
+    URLSearchParams, providerNames: {}, formatSeconds: String,
+    pausedJobs: new Map(), showToast() {}, refreshPausedJob() {},
+    document: {
+      querySelector(selector) {
+        if (!elements.has(selector)) elements.set(selector, {
+          hidden: true, open: false, value: "",
+          showModal() { this.open = true; }, close() { this.open = false; },
+          removeAttribute(key) { delete this[key]; },
+        });
+        return elements.get(selector);
+      },
+    },
+  });
+  vm.runInContext(script.slice(script.indexOf("let mornyeManualState"), script.indexOf("async function pollMornyeManual")), context);
+  const update = (revision, fields = {}) => context.applyMornyeManualState({
+    revision, results: {}, current: [], server_time: 100, ...fields,
+  });
+  update(1, { stage: "idle" });
+  assert.equal(elements.get("#mornyeManualModal").open, false);
+  update(2, { stage: "waiting", request_id: "run", step: "one", active: true, viewer: true });
+  assert.equal(elements.get("#mornyeManualModal").open, true);
+  assert.match(elements.get("#mornyeManualViewer").href, /verification%3Done/);
+  const input = elements.get("#mornyeManualGrant");
+  input.value = "fixture entry";
+  update(3, { stage: "waiting", request_id: "run", step: "two", active: true, viewer: true });
+  assert.equal(input.value, "");
+  update(2, { stage: "cancelled", request_id: "old" });
+  assert.equal(elements.get("#mornyeManualModal").open, true);
+  update(4, { stage: "valid", request_id: "run" });
+  assert.equal(elements.get("#mornyeManualModal").open, false);
+});

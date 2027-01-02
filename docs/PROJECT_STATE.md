@@ -383,3 +383,13 @@ With the real Utilities client and an offline mock gateway, direct bootstrap per
 The public FLAC bundle manifests share one backoff group across Qobuz, Apple Music, TIDAL and Deezer. Utilities keys its session files by namespace, gateway, app version and platform. Those manifests yield four separate session records, so successful validation of one would prove nothing about the others.
 
 The feasibility gate remains blocked at callback delivery and one-time state. The audit stopped before adding an adapter, viewer or validation action. No live gateway test was performed. Offline verification passed eight audit cases, 106 targeted baseline Python tests, 16 JavaScript tests and the entrypoint HTTP smoke test.
+
+## Explicit Mornye session validation · baseline `dede604`
+
+Settings now offers a user-initiated validation for the installed FLAC providers. The app builds native Utilities clients from their manifests and deduplicates only identical session file keys. The four reference provider manifests share a cooldown but have separate session records. Each record is checked locally and can complete immediately when already authenticated or when bootstrap obtains a session directly.
+
+For a challenge, the app opens a temporary window with the existing Playwright Chromium and attaches the loopback VNC server to that window. The user completes the page personally. A one-time loopback callback path binds the callback to the current record in addition to the namespace state supplied by Utilities. The masked manual-entry field remains available while the viewer is open. The first valid submission wins. Each record has a four-minute limit, and browser, callback listener and VNC close before exchange or on teardown.
+
+The adapter holds the native transfer slot and Utilities namespace lock during validation. An active deadline prevents bootstrap. Native failure accounting honors server deadlines, and a successful exchange is verified by reloading the session file before clearing the expired local schedule. The first failure stops the sequence and retains the prior outcomes. An affected paused job can be retried manually when its required records are valid and its other limits permit it. The download-time verification path still creates no viewer.
+
+The offline Docker checks passed 119 targeted Python tests, 17 JavaScript tests and the HTTP smoke test. They cover direct bootstrap, callback and pasted input, persistence, the shared deadline, noVNC/RFB, independent viewers, stale requests, and FLAC fallback and pause regressions. Callback delivery and the manual grant display on the real gateway remain to be verified in the single user-controlled trial.

@@ -554,6 +554,8 @@ Stati ammessi: da verificare, confermato, parziale, corretto, falso positivo, su
 
 ## Regressioni successive al rapporto
 
+- Mornye manual validation · implemented as an explicit action with per-record outcomes, a loopback callback and masked manual entry. Offline fixtures verify persistence, backoff and one exchange per record. The real gateway callback or grant display still needs the controlled ZimaOS trial.
+
 - Mornye manual validation · blocked at the mobile callback feasibility gate. Utilities 1.1.9 replaces per-attempt state with the namespace and documents a challenge flow without callback delivery. A loopback mock with a redirect can persist a session. A mock without a redirect times out before exchange. The FLAC manifests share one backoff group and resolve to four separate session records.
 
 - Mornye solver popup · download verification events no longer open the viewer. An active deadline on a shared signed gateway now stops the FLAC ladder before caching a quality ceiling. The queue shows the suspension and keeps manual retry behind the deadline. The installed Utilities version lacks a supported standalone manual validation flow.

@@ -18,7 +18,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
-from contextlib import closing, contextmanager, nullcontext
+from contextlib import asynccontextmanager, closing, contextmanager, nullcontext
 from contextvars import ContextVar
 import threading
 import math
@@ -50,6 +50,7 @@ from app.services.audio_publication import Publication, recording_identity
 from app.services.library_storage import StorageUnavailable, configured as library_storages, fingerprint, matches_identity
 from app.services.download_queue import DownloadQueue, InsufficientSpace, ReservationConflict, encode, publication_stamp
 from app.services import download_limits, notifications, provider_limits
+from app.services.mornye_manual import manual_validation
 from app.services.timing import timed
 from app.services import artist_catalog, artist_follow, artist_logo, library_intelligence as intelligence, mornye_service
 
@@ -2264,6 +2265,8 @@ async def artwork_image(url: str) -> Response:
 @app.post("/api/access/prepare", status_code=202)
 async def prepare_access() -> dict[str, Any]:
     """Start lucidadl's browser clearance flow inside Xvfb with optional noVNC access."""
+    if manual_validation.active:
+        raise HTTPException(409, "Validazione della sessione Mornye in corso.")
     if _access_state["running"] or _access_lock.locked():
         return dict(_access_state)
     _access_state.update(
@@ -2330,6 +2333,8 @@ async def _run_vnc_test(token: str, started: asyncio.Future[str | None]) -> None
 @app.post("/api/access/browser-test")
 async def start_browser_test() -> dict[str, str]:
     global _vnc_test_task, _vnc_test_token
+    if manual_validation.active:
+        raise HTTPException(409, "Validazione della sessione Mornye in corso.")
     if _vnc_test_task is not None and not _vnc_test_task.done():
         raise HTTPException(409, "Test browser virtuale già in corso.")
     if not os.environ.get("DISPLAY") or not NOVNC_DIR.is_dir():
@@ -2368,6 +2373,98 @@ async def _close_browser_test() -> None:
         await asyncio.gather(task, return_exceptions=True)
 
 
+@asynccontextmanager
+async def _manual_verification_browser(url, step):
+    from playwright.async_api import async_playwright
+
+    display = os.environ.get("DISPLAY")
+    if not display or not NOVNC_DIR.is_dir():
+        raise RuntimeError("Display X11 o noVNC non disponibile.")
+    title = f"Proxi Mornye {step}"
+    gone = asyncio.get_running_loop().create_future()
+    with tempfile.TemporaryDirectory(prefix="proxi-manual-") as profile:
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch_persistent_context(
+                profile, headless=False,
+                executable_path=mornye_service._find_chrome_binary() or None,
+                args=["--app=about:blank", "--ozone-platform=x11"],
+                timeout=10000,
+            )
+            proc = watcher = None
+            try:
+                page = browser.pages[0] if browser.pages else await browser.new_page()
+                await page.set_content(f"<title>{title}</title><p>Verifica Mornye</p>", timeout=3000)
+                async with asyncio.timeout(5):
+                    while not (window := await asyncio.to_thread(_visible_chromium_window, display, title)):
+                        await asyncio.sleep(.15)
+                proc = await _start_vnc_server(display, port=VNC_PORT, window_id=window, view_only=False)
+                if proc is None:
+                    raise RuntimeError("Server VNC non disponibile.")
+
+                async def watch():
+                    await proc.wait()
+                    if not gone.done():
+                        gone.set_result(None)
+
+                def closed(*_):
+                    if not gone.done():
+                        gone.set_result(None)
+
+                browser.on("close", closed)
+                page.on("close", closed)
+                watcher = asyncio.create_task(watch())
+                await page.goto(url, wait_until="commit", timeout=20000)
+                yield gone
+            finally:
+                if watcher:
+                    watcher.cancel()
+                    await asyncio.gather(watcher, return_exceptions=True)
+                await _stop_process(proc)
+                await browser.close()
+
+
+@app.get("/api/access/mornye")
+async def mornye_manual_status() -> dict:
+    return manual_validation.status()
+
+
+@app.post("/api/access/mornye", status_code=202)
+async def start_mornye_manual() -> dict:
+    if _access_state["running"] or (_vnc_test_task and not _vnc_test_task.done()):
+        raise HTTPException(409, "Il browser virtuale è già in uso.")
+    return manual_validation.start(_manual_verification_browser)
+
+
+@app.post("/api/access/mornye/grant/{step}", status_code=204)
+async def submit_mornye_grant(step: str, request: Request) -> Response:
+    # A model validation error would echo the submitted field in the response.
+    if step != manual_validation.step:
+        raise HTTPException(409, "Verifica Mornye non più attiva.")
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(body) + len(chunk) > 4096:
+            raise HTTPException(400, "Grant non valido.")
+        body.extend(chunk)
+    try:
+        value = body.decode("utf-8")
+    except UnicodeError:
+        raise HTTPException(400, "Grant non valido.") from None
+    if not manual_validation.offer(step, value):
+        raise HTTPException(400, "Grant non valido o verifica già in completamento.")
+    return Response(status_code=204)
+
+
+@app.delete("/api/access/mornye/{request_id}")
+async def cancel_mornye_manual(request_id: str) -> dict:
+    await manual_validation.cancel(request_id)
+    return manual_validation.status()
+
+
+@app.on_event("shutdown")
+async def _close_mornye_manual() -> None:
+    await manual_validation.cancel(manual_validation.run_id, shutdown=True)
+
+
 @app.websocket("/vnc/websockify")
 @app.websocket("/websockify")
 async def vnc_websockify(websocket: WebSocket) -> None:
@@ -2380,7 +2477,11 @@ async def vnc_websockify(websocket: WebSocket) -> None:
             await websocket.close(code=1008)
             return
         port = VNC_TEST_PORT
-    elif request_id is not None or not _browser_status()["vnc_ready"]:
+    elif request_id is not None:
+        if request_id != manual_validation.step or not manual_validation.viewer:
+            await websocket.close(code=1013)
+            return
+    elif not _browser_status()["vnc_ready"]:
         await websocket.close(code=1013)
         return
     offered = [
@@ -2397,6 +2498,11 @@ async def vnc_websockify(websocket: WebSocket) -> None:
             logger.info("Remote browser connection closed: x11vnc unavailable (port=%d, errno=%s)", port, exc.errno)
         await websocket.close(code=1013)
         return
+    if request_id is not None and (request_id != manual_validation.step or not manual_validation.viewer):
+        writer.close()
+        await websocket.close(code=1013)
+        return
+
     async def tcp_to_ws() -> None:
         try:
             while True:
@@ -4223,6 +4329,21 @@ def _read_job_pause(job, providers, snapshot=None):
         ))
     ))
     pause = {"sources": sources, "can_retry": can_retry, "server_time": now}
+    manual_hold = suspension_reason == "shared_verification" or (
+        manual_validation.run_id is not None and not job.get("resume_at")
+        and (suspension_reason == "verification" or job.get("verification_status") in {"failed", "backoff"})
+    )
+    if job["format"] == "flac" and manual_hold:
+        session = manual_validation.status()
+        needed = set(providers) & session["results"].keys()
+        if (session["stage"] == "unavailable" or session["active"] or session["until"]
+                or any(session["results"][provider] != "valid" for provider in needed)):
+            pause["can_retry"] = False
+            pause["mornye_validation_required"] = True
+        elif needed and needed == set(providers) and not needed.intersection(active) and not snapshot.get("global_until"):
+            pause["can_retry"] = True
+        if session["until"]:
+            pause["mornye_backoff_until"] = session["until"]
     if suspension_reason == "shared_verification":
         pause["reason"] = suspension_reason
     return pause
