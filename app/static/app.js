@@ -64,7 +64,6 @@ let lastAccessStatus = {
   message: "",
 };
 const activeJobs = new Set();
-let mornyeDownloadActive = false;
 const pausedJobs = new Map();
 const activeCircuitWaits = new Map();
 const jobActions = new Set();
@@ -315,9 +314,7 @@ function applyAccessState(status) {
       browser_snapshot: lastAccessStatus.browser_snapshot,
       vnc_ready: lastAccessStatus.vnc_ready,
       cloudflare_required: lastAccessStatus.cloudflare_required,
-      verification_status: lastAccessStatus.verification_status,
-      verification_request_id: lastAccessStatus.verification_request_id,
-      verification_job_id: lastAccessStatus.verification_job_id,
+      running: lastAccessStatus.running,
       remote_browser_url: lastAccessStatus.remote_browser_url,
     };
   }
@@ -333,40 +330,25 @@ function applyAccessState(status) {
   const bannerRemoteLink = document.querySelector("#bannerRemoteLink");
 
   const isMornye = currentSettings.service === "proxi-mornye";
-  const cloudflareRequired = Boolean(status.cloudflare_required && status.vnc_ready);
+  const cloudflareRequired = Boolean(status.running && status.cloudflare_required && status.vnc_ready);
   const remoteUrl =
     status.remote_browser_url || "/vnc/vnc.html?autoconnect=true&resize=scale&path=vnc/websockify";
-  const verificationBrowserReady = Boolean(status.vnc_ready && (
-    cloudflareRequired || (status.verification_request_id && status.verification_status === "automatic")
-  ));
-  if (verificationBrowserReady || mornyeDownloadActive) scheduleCloudflarePoll();
+  if (cloudflareRequired) scheduleCloudflarePoll();
   else clearCloudflarePoll();
-  syncRemoteBrowserLinks(verificationBrowserReady ? remoteUrl : "");
+  syncRemoteBrowserLinks(cloudflareRequired ? remoteUrl : "");
 
   const cloudflareModal = document.querySelector("#cloudflare-modal");
   const cloudflareModalLink = document.querySelector("#cloudflareModalLink");
-  const verificationRequest = lastAccessStatus.verification_request_id || (cloudflareRequired ? "lucida" : null);
+  const verificationRequest = cloudflareRequired ? "lucida" : null;
   if (verificationRequest !== previousVerificationRequest) {
     cloudflareModalDismissed = false;
     previousVerificationRequest = verificationRequest;
   }
-  if (verificationBrowserReady && cloudflareModalLink) {
+  if (cloudflareRequired && cloudflareModalLink) {
     cloudflareModalLink.setAttribute("href", remoteUrl);
   }
   if (cloudflareModal) {
-    const cancelDownload = document.querySelector("#cloudflareCancelDownload");
-    const verificationJob = status.verification_job_id;
-    if (cancelDownload) cancelDownload.hidden = !verificationJob;
-    if (verificationJob) cloudflareModal.dataset.job = verificationJob;
-    else delete cloudflareModal.dataset.job;
-    const heading = cloudflareModal.querySelector("#cloudflareModalTitle");
-    const description = cloudflareModal.querySelector(".cloudflare-modal-text");
-    if (heading) heading.textContent = cloudflareRequired
-      ? "Verifica Cloudflare richiesta" : "Verifica Cloudflare in corso";
-    if (description) description.textContent = cloudflareRequired
-      ? "Apri il browser remoto e completa il controllo Cloudflare."
-      : "Il browser remoto è pronto. Se Cloudflare mostra un controllo, puoi completarlo personalmente.";
-    const visible = verificationBrowserReady && !cloudflareModalDismissed;
+    const visible = cloudflareRequired && !cloudflareModalDismissed;
     if (visible && !cloudflareModal.open) {
       cloudflareModal.hidden = false;
       cloudflareModal.showModal?.();
@@ -376,7 +358,7 @@ function applyAccessState(status) {
     }
   }
 
-  if (verificationBrowserReady) {
+  if (cloudflareRequired) {
     indicator.classList.remove("ready", "error");
     indicator.classList.add("pending");
     label.textContent = "Verifica Cloudflare";
@@ -384,11 +366,8 @@ function applyAccessState(status) {
     topbarRemoteLink.hidden = false;
 
     banner.hidden = false;
-    if (bannerTitle) bannerTitle.textContent = cloudflareRequired
-      ? "Verifica Cloudflare richiesta" : "Verifica Cloudflare in corso";
-    bannerText.textContent = cloudflareRequired
-      ? "Completa la verifica Cloudflare nel browser remoto per continuare."
-      : "Puoi aprire il browser remoto e intervenire se Cloudflare mostra un controllo.";
+    if (bannerTitle) bannerTitle.textContent = "Verifica Cloudflare richiesta";
+    bannerText.textContent = "Completa la verifica Cloudflare nel browser remoto per continuare.";
     bannerPrepareBtn.hidden = isMornye;
     bannerPrepareBtn.disabled = Boolean(status.running);
     bannerPrepareBtn.textContent = status.running ? "Attendi..." : "Prepara sessione";
@@ -2237,6 +2216,11 @@ function pauseCountdown(state) {
 function downloadPausedText(state) {
   if (state.reason === "publication") return "Riprova la pubblicazione locale.";
   if (state.reason === "storage") return "In attesa del volume o di spazio disponibile.";
+  if (state.reason === "shared_verification") {
+    if (state.can_retry) return "Pausa della sessione Mornye terminata. Puoi riprovare il download.";
+    const seconds = pauseCountdown(state);
+    return seconds ? `Sessione Mornye sospesa per ${formatSeconds(seconds)}` : "Sessione Mornye sospesa";
+  }
   if (state.can_retry) return "Puoi riprovare il download.";
   const seconds = pauseCountdown(state);
   return seconds ? `Download sospesi per ${formatSeconds(seconds)}` : "Download sospesi";
@@ -2513,9 +2497,6 @@ function applyJobBrowserStatus(job) {
       ...lastAccessStatus,
       browser_snapshot: job.browser_snapshot,
       cloudflare_required: Boolean(job.cloudflare_required),
-      verification_status: job.verification_browser_status,
-      verification_request_id: job.verification_request_id,
-      verification_job_id: job.verification_job_id,
       vnc_ready: Boolean(job.vnc_ready),
       remote_browser_url: job.remote_browser_url || lastAccessStatus.remote_browser_url,
     });
@@ -2574,8 +2555,6 @@ function applyQueue(snapshot) {
   deferredQueueSnapshot = undefined;
   queueRevision = snapshot.revision;
   retryGenerations.clear();
-  mornyeDownloadActive = snapshot.jobs.some(job => job.service === "proxi-mornye" && job.status === "downloading");
-  if (mornyeDownloadActive) scheduleCloudflarePoll();
   const ids = new Set(snapshot.jobs.map(job => job.id));
   for (const id of queueStates.keys()) {
     if (ids.has(id)) continue;
@@ -2915,10 +2894,6 @@ function renderActiveJob(row, job) {
 
 function jobVerificationMessage(job) {
   return {
-    automatic: job.vnc_ready && job.verification_job_id === job.id
-      ? "Verifica in corso · Browser virtuale pronto" : "Verifica in corso…",
-    manual: job.cloudflare_required && job.vnc_ready
-      ? "Verifica manuale richiesta · Browser virtuale pronto" : "Verifica manuale richiesta · browser in attesa",
     complete: "Verifica completata",
     failed: "Verifica fallita",
     backoff: "Verifica sospesa temporaneamente",
@@ -3915,9 +3890,6 @@ async function initialize() {
       cloudflareModal.hidden = true;
     };
     cloudflareModalClose.addEventListener("click", dismissVerification);
-    document.querySelector("#cloudflareCancelDownload").addEventListener("click", (event) => {
-      actOnJob(event.currentTarget);
-    });
     cloudflareModal.addEventListener("cancel", (event) => {
       event.preventDefault();
       dismissVerification();

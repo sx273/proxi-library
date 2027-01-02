@@ -1,7 +1,10 @@
 import asyncio
+import hashlib
+import json
 import logging
+import time
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -227,3 +230,56 @@ def test_flac_ceiling_filters_each_provider_only_until_expiry_and_fails_open(mon
     run("expired", full_order)
     (root / "flac-hires-ceilings.sqlite3").write_bytes(b"invalid sqlite")
     run("unreadable-cache", full_order)
+
+
+@pytest.mark.parametrize("when", ("before", "report", "exception"))
+def test_shared_gateway_backoff_stops_flac_chain_without_quality_cache(monkeypatch, tmp_path, when):
+    root = tmp_path / "mornye"
+    monkeypatch.setenv("MORNYE_DATA_DIR", str(root))
+    monkeypatch.setattr(ms.provider_limits, "until", lambda _: 0)
+    monkeypatch.setattr(ms, "mornye_circuit_remaining", lambda _: 0)
+    gateway = "https://gateway.example.test"
+    scope = "fixture"
+    for provider in ms.FLAC_SERVICES:
+        extension = root / "extensions" / provider.removeprefix("ext:")
+        extension.mkdir(parents=True)
+        (extension / "manifest.json").write_text(json.dumps({
+            "signedSession": {"namespace": scope, "baseUrl": gateway},
+        }))
+    deadline = int(time.time()) + 600
+    digest = hashlib.sha256(gateway.encode()).hexdigest()[:12]
+    backoff = root / "signed_sessions" / f".{scope}-{digest}.auth-backoff.json"
+    backoff.parent.mkdir()
+    if when == "before":
+        backoff.write_text(json.dumps({"not_before": deadline}))
+    candidate = {"kind": "track", "item": {"url": SPOTIFY_TRACK},
+                 "preview": {"title": "Fixture", "artist": "Fixture", "tracks": [FLAC_TRACK]}}
+    calls = []
+
+    async def download(**opts):
+        calls.append((opts["quality"], opts["services"]))
+        backoff.write_text(json.dumps({"not_before": deadline}))
+        if when == "exception":
+            raise RuntimeError("verification paused")
+        # A report with conflicting diagnostics must never poison the quality cache.
+        failure = SimpleNamespace(provider=QOBUZ, source=SPOTIFY_TRACK, track={"isrc": FLAC_TRACK["isrc"]},
+                                  reason="No hi-res on Qobuz (max 16-bit)")
+        return SimpleNamespace(failed=[failure]), []
+
+    monkeypatch.setattr(ms, "_run_mornye_download_request", download)
+    save_ceilings = MagicMock()
+    monkeypatch.setattr(ms.provider_limits, "save_hires_ceilings", save_ceilings)
+    reporter = make_reporter()
+    with pytest.raises(ms.VerificationPaused) as err:
+        asyncio.run(ms.download_mornye(candidate, [1], tmp_path, "flac", reporter))
+    assert err.value.reason == "shared_verification"
+    assert calls == ([] if when == "before" else [("HI_RES_LOSSLESS", [QOBUZ])])
+    assert err.value.providers == list(ms.FLAC_SERVICES)
+    save_ceilings.assert_not_called()
+    main._pause_for_suspension(reporter.job, ms.suspended_sources("flac"), err.value.providers, err.value.reason)
+    assert reporter.job["status"] == "paused"
+    assert reporter.job["verification_status"] == "backoff"
+    assert reporter.job["resume_at"] is None
+    assert not reporter.job["pause"]["can_retry"]
+    assert reporter.job["pause"]["reason"] == "shared_verification"
+    assert {row["until"] for row in reporter.job["pause"]["sources"]} == {deadline}

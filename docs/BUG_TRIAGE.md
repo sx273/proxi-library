@@ -554,6 +554,8 @@ Stati ammessi: da verificare, confermato, parziale, corretto, falso positivo, su
 
 ## Regressioni successive al rapporto
 
+- Mornye solver popup · download verification events no longer open the viewer. An active deadline on a shared signed gateway now stops the FLAC ladder before caching a quality ceiling. The queue shows the suspension and keeps manual retry behind the deadline. The installed Utilities version lacks a supported standalone manual validation flow.
+
 - Mornye verification dialog · an INFO event suppressed by the 2.3.6 parent logger prevented profile discovery. The fix enables the filtered verification emitters, accepts both signed-session logger names and checks the active profile and RFB readiness. The dashboard checks session status during a native transfer, including when the queue revision stays stable. An offline noVNC fixture verifies user input and teardown. Live ZimaOS verification is pending.
 - Mornye upgrade audit · 2.4.7 skips the Lossless request after a definitive Hi-Res failure in the existing offline quality ladder regression. Keep the 2.3.6 pin and Playwright Chromium until an upgrade can preserve the required behavior.
 - Artist collection artwork · the fresh Docker build reports two requests where `test_store_sheet_and_artist_collections` expects one. The same assertion fails on `086b6d5` with that dependency set. The complete suite passes with the existing local image.

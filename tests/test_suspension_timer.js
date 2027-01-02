@@ -82,8 +82,12 @@ test("Turnstile uses the server deadline even without a circuit breaker", () => 
   vm.runInContext(source.slice(source.indexOf("function withLocalDeadlines("), source.indexOf("function circuitWaitText(")), ctx);
   const pause = ctx.withLocalDeadlines({ sources: [{ provider: "ext:amazon", until: 400, reason: "verification" }], server_time: 100 });
   assert.equal(ctx.downloadPausedText(pause), "Download sospesi per 5:00");
+  assert.equal(ctx.downloadPausedText({ ...pause, reason: "shared_verification" }),
+    "Sessione Mornye sospesa per 5:00");
   tick += 299000;
   assert.equal(ctx.downloadPausedText(pause), "Download sospesi per 0:01");
+  assert.equal(ctx.downloadPausedText({ ...pause, reason: "shared_verification", can_retry: true }),
+    "Pausa della sessione Mornye terminata. Puoi riprovare il download.");
   const rate = ctx.withLocalDeadlines({sources: [
     {provider: "ext:amazon", until: 400, reason: "rate_limited", retry_after: 50212}
   ], server_time: 390});

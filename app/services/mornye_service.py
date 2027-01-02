@@ -2722,6 +2722,7 @@ def suspended_sources(audio_format: str, flac_providers=None) -> dict[str, Any]:
             deadlines[provider] = max(deadlines.get(provider, 0), deadline)
     return {
         "sources": [{"provider": provider, "until": deadline} for provider, deadline in deadlines.items()],
+        "verification_until": {row["provider"]: row["until"] for row in sources},
         "reasons": reasons, "scopes": scopes,
         "retry_details": {p: provider_limits.retry_details(p, deadline) for p, deadline in deadlines.items()
                           if reasons.get(p) == "rate_limited"},
@@ -2736,6 +2737,16 @@ class VerificationPaused(RuntimeError):
         super().__init__(detail)
         self.providers = providers
         self.reason = reason
+
+
+def _shared_flac_verification_pause(provider, ordered, snapshot):
+    verification = snapshot.get("verification_until", {})
+    if provider not in verification or not (scope := _signed_session_scope(provider)):
+        return None
+    affected = [other for other in ordered if other in verification and _signed_session_scope(other) == scope]
+    if len(affected) > 1:
+        return VerificationPaused("Sessione Mornye sospesa per il gateway condiviso.", affected, "shared_verification")
+    return None
 
 
 def _format_mornye_failures(report: Any, fallback_msg: str) -> str:
@@ -3392,7 +3403,10 @@ class _FlacCircuitFinish:
     def is_set(self) -> bool:
         if not (mornye_circuit_remaining(self.provider) or 0) > 0:
             return False
-        snapshot = suspended_sources("flac", list(self.alternatives))
+        ordered = flac_provider_order([self.provider, *self.alternatives])
+        snapshot = suspended_sources("flac", ordered)
+        if _shared_flac_verification_pause(self.provider, ordered, snapshot):
+            return True
         suspended = {row["provider"] for row in snapshot["sources"]}
         return any(provider not in suspended for provider in self.alternatives)
 
@@ -3507,7 +3521,7 @@ async def _execute_mornye_download_request(
                     if flac:
                         config.download.max_concurrent = min(download_limits.tracks(service) for service in services)
                     req = DownloadRequest(sources=urls, config=config)
-                    if flac_alternatives:
+                    if flac:
                         # Mornye 2.3.6 copies these legacy options into its scoped
                         # engine. Its finish signal keeps in-flight results and
                         # releases workers waiting on a newly opened circuit.
@@ -4314,6 +4328,8 @@ async def download_mornye(
                         continue
                     apple_retry = it_pending & pending
                 snapshot = suspended_sources("flac", ordered)
+                if pause := _shared_flac_verification_pause(provider, ordered, snapshot):
+                    raise pause
                 suspended = {row["provider"] for row in snapshot["sources"]}
                 if provider in suspended:
                     hires_check_incomplete |= tier == quality
@@ -4405,6 +4421,8 @@ async def download_mornye(
                     if check is not None:
                         check()
                     provider_limits.observe(provider, exc, reported=True)
+                    if pause := _shared_flac_verification_pause(provider, ordered, suspended_sources("flac", ordered)):
+                        raise pause from None
                     diagnostics.append(str(exc))
                     hires_check_incomplete = True
                     apple_error = provider == "ext:apple-music"
@@ -4420,7 +4438,8 @@ async def download_mornye(
                         it_pending.update(tr["number"] for tr in wanted)
                     continue
                 diagnostics.append(_format_mornye_failures(report, ""))
-                if ceiling_requests:
+                pause = _shared_flac_verification_pause(provider, ordered, suspended_sources("flac", ordered))
+                if ceiling_requests and not pause:
                     evidence = _flac_ceiling_evidence(report, ceiling_requests, services)
                     if evidence:
                         await asyncio.to_thread(provider_limits.save_hires_ceilings, evidence)
@@ -4463,6 +4482,8 @@ async def download_mornye(
                         pending.difference_update(published)
                 if not pending:
                     break
+                if pause:
+                    raise pause
                 if not album_it and "ext:apple-music" in services:
                     failed = getattr(report, "failed", None) or []
                     by_source = ({_atmos_track_reference(url): tr["number"] for tr, url in zip(wanted, sources)}

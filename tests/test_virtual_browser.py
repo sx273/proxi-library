@@ -72,16 +72,14 @@ def test_native_client_keeps_filtered_verification_events_active(
             assert logging.getLogger("mornye").getEffectiveLevel() == logging.WARNING
             assert solver.getEffectiveLevel() == signed.getEffectiveLevel() == logging.INFO
             await asyncio.to_thread(solver.info, "[solver] Chromium launch options prepared: %s", options)
-            assert job["verification_status"] == "automatic"
-            request_id = job["verification_request_id"]
-            assert request_id and job["_verification_profile"] == "/tmp/ts_profile_MixedCase"
+            assert "verification_status" not in job
             AsyncMornye(output_dir=str(tmp_path), sync_extensions=False)
             solver.info("[solver] Chromium launch options prepared: %s", options)
-            assert job["verification_request_id"] == request_id
+            signed.warning("[signed_session] Verification required: %s", "https://example.test/verify")
+            assert "verification_request_id" not in job and "_verification_profile" not in job
 
-            signed.warning("[signed_session] Verification required: %s", "https://example.test/verify?token=hide-me")
-            assert job["verification_status"] == "manual"
-            assert job["verification_request_id"] == request_id
+            signed.warning("[signed_session:scope] automatic Turnstile verification failed")
+            assert job["verification_status"] == "failed"
             signed.info('[signed_session:scope] %s (GET /dl?grant=hide-me)', success)
             signed.warning('[signed_session:scope] Ticket NOT returned — HTTP 403: {"cookie": "hide-me"}')
             signed.info('HTTP Request: GET https://example.test/?signature=hide-me "HTTP/1.1 200 OK"')
@@ -89,26 +87,26 @@ def test_native_client_keeps_filtered_verification_events_active(
             reporter.log("grant=hide-me")
             reporter.log("Fetch https://example.test/media?signature=hide-me")
             assert job["verification_status"] == "complete"
-            assert main._active_verification(job) is None
+            assert main._browser_status()["verification_request_id"] is None
             assert "hide-me" not in repr(main._job_status_payload(job))
 
             old_context = copy_context()
         with reporter.mornye_transfer_scope():
             reporter.begin_mornye_attempt()
-            old_context.run(solver.info, "[solver] Chromium launch options prepared: %s", options)
+            old_context.run(signed.warning, "[signed_session:scope] verification paused")
             assert "verification_status" not in job
             solver.info("[solver] Chromium launch options prepared: %s", options)
-            assert job["verification_request_id"] != request_id
+            assert "verification_request_id" not in job
             signed.warning("[signed_session:scope] automatic Turnstile verification failed, no new verification for 5m")
             assert job["verification_status"] == "backoff"
             assert job["verification_backoff"] == "scope"
-            assert main._active_verification(job) is None
+            assert main._browser_status()["verification_request_id"] is None
             reporter.begin_mornye_attempt()
             solver.info("[solver] Chromium launch options prepared: %s", options)
             job["status"] = "cancelling"
-            signed.info("[signed_session:scope] %s", success)
-            assert job["verification_status"] == "automatic"
-            assert main._active_verification(job) is None
+            signed.warning("[signed_session:scope] verification paused")
+            assert "verification_status" not in job
+            assert main._browser_status()["verification_request_id"] is None
 
     asyncio.run(run())
     assert "[solver] Chromium launch options prepared" in caplog.text
@@ -120,7 +118,7 @@ def test_native_client_keeps_filtered_verification_events_active(
     not os.environ.get("DISPLAY") or not main.NOVNC_DIR.is_dir() or not shutil.which("x11vnc"),
     reason="Requires an isolated X11 display with x11vnc and noVNC",
 )
-def test_offline_verification_from_logging_to_novnc_and_dashboard(
+def test_solver_window_does_not_open_novnc_or_dashboard_alert(
     monkeypatch, tmp_path, verification_logging,
 ):
     import uvicorn
@@ -130,8 +128,6 @@ def test_offline_verification_from_logging_to_novnc_and_dashboard(
     extension = tmp_path / "fixture.js"
     extension.write_text("registerExtension({ begin: () => session.signedFetch('GET', '/fixture') });")
     monkeypatch.setattr(main, "load_clearance", lambda: (None, None))
-    monkeypatch.setattr(main, "_display_vnc_proc", None)
-    monkeypatch.setattr(main, "_display_vnc_target", None)
     monkeypatch.setattr(main, "_access_state", {
         "running": False, "vnc_ready": False, "cloudflare_required": False,
         "status": "idle", "message": "",
@@ -139,7 +135,8 @@ def test_offline_verification_from_logging_to_novnc_and_dashboard(
     job = {"id": "test", "format": "flac", "status": "downloading", "tracks": {}, "logs": [],
            "service": "proxi-mornye", "title": "Local fixture", "kind": "track"}
     solver = logging.getLogger("mornye.extensions_plugins.solver")
-    signed = logging.getLogger("mornye.extensions_plugins.signed_session_mobile")
+    start_vnc = AsyncMock()
+    monkeypatch.setattr(main, "_start_vnc_server", start_vnc)
 
     async def signed_fetch(method, path, body, headers):
         assert path == "/fixture"
@@ -161,14 +158,10 @@ def test_offline_verification_from_logging_to_novnc_and_dashboard(
     async def run(server_socket, origin):
         server = uvicorn.Server(uvicorn.Config(main.app, lifespan="off", log_config=None, access_log=False))
         server_task = asyncio.create_task(server.serve(sockets=[server_socket]))
-        watcher = asyncio.create_task(main._watch_display_browsers())
         try:
             while not server.started:
                 await asyncio.sleep(0.01)
             async with async_api.async_playwright() as pw:
-                unrelated = await pw.chromium.launch_persistent_context(
-                    str(tmp_path / "unrelated"), headless=False,
-                )
                 browser = await pw.chromium.launch()
                 page = await browser.new_page()
                 # A Docker network-none fixture still has a reachable loopback server.
@@ -188,52 +181,28 @@ def test_offline_verification_from_logging_to_novnc_and_dashboard(
 
                 await page.route("**/*", routes)
                 await page.goto(origin, wait_until="domcontentloaded")
+                await page.wait_for_function('currentSettings.service === "proxi-mornye"')
                 modal = page.locator("#cloudflare-modal")
                 with main.JobReporter(job).mornye_transfer_scope():
                     await main.mornye_service._open_mornye(output_dir=str(tmp_path))
                     assert await asyncio.to_thread(run_bridge) == {"fixture": True}
-                    await asyncio.sleep(1.2)
-                    before = await page.evaluate("fetch('/api/session-status').then(r => r.json())")
-                    assert before["verification_status"] == "automatic" and not before["vnc_ready"]
-                    assert await modal.is_hidden()
                     target = await pw.chromium.launch_persistent_context(
                         str(profile), headless=False, executable_path=os.environ.get("CHROME_PATH"),
                     )
-                    await target.pages[0].set_content(
-                        '<input aria-label="Local fixture" type="checkbox" '
-                        'style="position:fixed;inset:0;margin:0;width:100%;height:100%">'
-                    )
-                    async with asyncio.timeout(8):
-                        while not (await page.evaluate("fetch('/api/session-status').then(r => r.json())"))["vnc_ready"]:
-                            await asyncio.sleep(0.15)
-                    await modal.wait_for(state="visible", timeout=5000)
-                    assert await modal.locator("#cloudflareModalTitle").text_content() == "Verifica Cloudflare in corso"
-                    assert main._window_uses_profile(os.environ["DISPLAY"], main._display_vnc_target[1], str(profile))
-                    viewer = await browser.new_page()
-                    await viewer.goto(origin + await modal.locator("#cloudflareModalLink").get_attribute("href"))
-                    await viewer.wait_for_function(
-                        "document.documentElement.classList.contains('noVNC_connected')", timeout=8000,
-                    )
-                    await viewer.locator("canvas").click()
-                    await target.pages[0].wait_for_function("document.querySelector('input').checked", timeout=4000)
-                    signed.info("[signed_session:fixture] Ticket requested by the extension")
-                    await modal.wait_for(state="hidden", timeout=5000)
-                    await viewer.wait_for_function(
-                        "!document.documentElement.classList.contains('noVNC_connected')", timeout=5000,
-                    )
-                    await viewer.close()
+                    await target.pages[0].set_content("<p>Local browser fixture</p>")
+                    await page.evaluate("loadAccessStatus()")
+                    status = await page.evaluate("fetch('/api/session-status').then(r => r.json())")
+                    assert status["verification_request_id"] is None
+                    assert not status["vnc_ready"] and not status["cloudflare_required"]
+                    assert await modal.is_hidden()
+                    assert await page.locator("#sessionBanner").is_hidden()
+                    start_vnc.assert_not_awaited()
                     await target.close()
                 await browser.close()
-                await unrelated.close()
         finally:
-            watcher.cancel()
-            await asyncio.gather(watcher, return_exceptions=True)
             server.should_exit = True
             await server_task
 
-    with socket.socket() as vnc_socket:
-        vnc_socket.bind(("127.0.0.1", 0))
-        monkeypatch.setattr(main, "VNC_PORT", vnc_socket.getsockname()[1])
     with socket.socket() as server_socket:
         server_socket.bind(("127.0.0.1", 0))
         origin = f"http://127.0.0.1:{server_socket.getsockname()[1]}"
@@ -278,28 +247,6 @@ def test_vnc_readiness_requires_rfb(monkeypatch, greeting, expected):
     writer.close.assert_called_once()
 
 
-def test_watcher_clears_readiness_if_window_disappears_during_vnc_start(monkeypatch, tmp_path):
-    state = {"running": False, "vnc_ready": True, "cloudflare_required": True}
-    monkeypatch.setattr(main, "_access_state", state)
-    monkeypatch.setattr(main, "NOVNC_DIR", tmp_path)
-    monkeypatch.setattr(main, "_display_vnc_proc", None)
-    monkeypatch.setattr(main, "_mornye_browser_job", {
-        "verification_status": "automatic", "verification_request_id": "request",
-        "_verification_profile": "/tmp/test-profile",
-    })
-    monkeypatch.setattr(main, "_display_vnc_target", None)
-    monkeypatch.setattr(main, "_start_vnc_server", AsyncMock(return_value=MagicMock(returncode=None)))
-    monkeypatch.setattr(main, "_stop_process", AsyncMock())
-    monkeypatch.setattr(main.asyncio, "to_thread", AsyncMock(side_effect=["0x12", None]))
-    monkeypatch.setattr(main.asyncio, "sleep", AsyncMock(side_effect=[None, asyncio.CancelledError]))
-    monkeypatch.setattr(main, "_wait_for_port", AsyncMock(return_value=True))
-
-    with pytest.raises(asyncio.CancelledError):
-        asyncio.run(main._watch_display_browsers())
-    assert not state["vnc_ready"]
-    assert not state["cloudflare_required"]
-
-
 def test_automation_failure_and_backoff_are_job_diagnostics(monkeypatch):
     job = {}
     monkeypatch.setattr(main, "_mornye_browser_job", job)
@@ -319,15 +266,10 @@ def test_automation_failure_and_backoff_are_job_diagnostics(monkeypatch):
     "automatic Turnstile verification failed", "Turnstile automatico fallito", "Error in cloudflare bypass",
 ))
 @pytest.mark.parametrize("logger_name", main._SIGNED_SESSION_LOGGERS)
-def test_solver_failure_closes_viewer(monkeypatch, reason, logger_name):
-    job = {"format": "flac", "status": "downloading", "verification_status": "automatic",
-           "verification_request_id": "current", "_verification_profile": "/tmp/test-profile"}
+def test_solver_failure_preserves_diagnostics_without_viewer(monkeypatch, reason, logger_name):
+    job = {"format": "flac", "status": "downloading"}
     monkeypatch.setattr(main, "_mornye_browser_job", job)
     monkeypatch.setattr(main, "_access_state", {"running": False, "vnc_ready": True, "cloudflare_required": False})
-    monkeypatch.setattr(main, "_display_vnc_target", (":99", "0x12", "current"))
-    monkeypatch.setattr(main, "_display_vnc_proc", MagicMock(returncode=None))
-
-    assert main._browser_status()["vnc_ready"]
     main._cloudflare_log_handler.emit(logging.LogRecord(
         logger_name, logging.WARNING, "", 0, f"[signed_session:zarz-v2] {reason} (private)", (), None,
     ))
@@ -339,13 +281,13 @@ def test_solver_failure_closes_viewer(monkeypatch, reason, logger_name):
     assert main._browser_status()["verification_request_id"] is None
 
 
-def test_service_websocket_rejects_stale_window(monkeypatch):
-    monkeypatch.setattr(main, "_access_state", {"running": False, "vnc_ready": True})
-    monkeypatch.setattr(main.asyncio, "to_thread", AsyncMock(return_value=None))
+@pytest.mark.parametrize("running,query", [(False, {}), (True, {"verification": "outdated"})])
+def test_service_websocket_rejects_stale_or_inactive_viewer(monkeypatch, running, query):
+    monkeypatch.setattr(main, "_access_state", {"running": running, "vnc_ready": True, "cloudflare_required": True})
     connect = AsyncMock()
     monkeypatch.setattr(main.asyncio, "open_connection", connect)
     socket = AsyncMock()
-    socket.query_params = {}
+    socket.query_params = query
 
     asyncio.run(main.vnc_websockify(socket))
 
@@ -452,86 +394,32 @@ def test_diagnostic_browser_is_headed_and_stopped_with_vnc(monkeypatch):
     browser.close.assert_awaited_once()
 
 
-@pytest.mark.parametrize("window_ready,rfb_ready,available", [
-    (True, True, True), (True, False, False), (False, True, False),
-])
-def test_manual_verification_alert_requires_window_and_rfb(
-    monkeypatch, tmp_path, window_ready, rfb_ready, available
-):
-    state = {"running": False, "vnc_ready": False, "cloudflare_required": False}
-    job = {}
+def test_lucida_viewer_allows_two_connections_without_disconnecting_preparation(monkeypatch):
+    state = {"running": True, "vnc_ready": True, "cloudflare_required": True}
     monkeypatch.setattr(main, "_access_state", state)
-    monkeypatch.setattr(main, "_mornye_browser_job", job)
-    monkeypatch.setattr(main, "NOVNC_DIR", tmp_path)
-    monkeypatch.setattr(main, "_display_vnc_target", None)
-    monkeypatch.setenv("DISPLAY", ":99")
-    proc = MagicMock(pid=321, returncode=None)
-    monkeypatch.setattr(main, "_display_vnc_proc", None)
-    start = AsyncMock(return_value=proc if rfb_ready else None)
-    monkeypatch.setattr(main, "_start_vnc_server", start)
-    stop = AsyncMock()
-    monkeypatch.setattr(main, "_stop_process", stop)
-    monkeypatch.setattr(main.asyncio, "to_thread", AsyncMock(return_value="0x1" if window_ready else None))
-    monkeypatch.setattr(main, "_wait_for_port", AsyncMock(return_value=rfb_ready))
 
-    record = logging.LogRecord(
-        "mornye.core.signed_session_mobile", logging.WARNING, "", 0,
-        "[signed_session] Verification required: https://example.test/verify?token=private", (), None,
-    )
-    main._cloudflare_log_handler.emit(logging.LogRecord(
-        "solver", logging.INFO, "", 0,
-        "[solver] Chromium launch options prepared: profile_dir=/tmp/test-profile hidden=True", (), None,
-    ))
-    automatic_id = job["verification_request_id"]
-    main._cloudflare_log_handler.emit(record)
-    assert job["verification_request_id"] == automatic_id
-    assert job["manual_verification_requested"] is True
-    assert job["verification_request_id"]
-    assert "private" not in repr(job)
+    async def connect(host, port):
+        assert (host, port) == (main.VNC_HOST, main.VNC_PORT)
+        reader = AsyncMock()
+        reader.read.side_effect = [b"RFB 003.008\n", b""]
+        writer = MagicMock()
+        writer.wait_closed = AsyncMock()
+        return reader, writer
 
-    async def after_tick(_seconds):
-        assert state["vnc_ready"] is available
-        assert state["cloudflare_required"] is available
-        if window_ready:
-            start.assert_awaited_once_with(":99", port=main.VNC_PORT, window_id="0x1", view_only=False)
-        else:
-            start.assert_not_awaited()
-        assert main._browser_status()["vnc_ready"] is available
-        raise asyncio.CancelledError
+    transport = AsyncMock(side_effect=connect)
+    monkeypatch.setattr(main.asyncio, "open_connection", transport)
 
-    ticks = iter((False, True))
+    async def run():
+        clients = [AsyncMock(), AsyncMock()]
+        for client in clients:
+            client.query_params = {}
+            client.headers = {"sec-websocket-protocol": "binary"}
+            client.receive_bytes.side_effect = WebSocketDisconnect()
+        await asyncio.gather(*(main.vnc_websockify(client) for client in clients))
+        for client in clients:
+            client.accept.assert_awaited_once_with(subprotocol="binary")
+            client.send_bytes.assert_any_await(b"RFB 003.008\n")
+        assert main._browser_status()["vnc_ready"]
 
-    async def sleep(seconds):
-        if next(ticks):
-            await after_tick(seconds)
-
-    monkeypatch.setattr(main.asyncio, "sleep", sleep)
-    with pytest.raises(asyncio.CancelledError):
-        asyncio.run(main._watch_display_browsers())
-    assert not state["vnc_ready"]
-    assert not state["cloudflare_required"]
-
-
-def test_automatic_viewer_closes_and_error_clears_after_success(monkeypatch):
-    state = {"running": False, "vnc_ready": True, "cloudflare_required": False}
-    job = {"id": "test", "status": "downloading"}
-    monkeypatch.setattr(main, "_access_state", state)
-    monkeypatch.setattr(main, "_mornye_browser_job", job)
-    monkeypatch.setattr(main, "_display_vnc_proc", MagicMock(returncode=None))
-
-    def event(message, logger_name="mornye.core.signed_session_mobile"):
-        main._cloudflare_log_handler.emit(logging.LogRecord(
-            logger_name, logging.INFO, "", 0, message, (), None,
-        ))
-
-    event("[solver] Chromium launch options prepared: profile_dir=/tmp/profile hidden=True", "solver")
-    request_id = job["verification_request_id"]
-    monkeypatch.setattr(main, "_display_vnc_target", (":99", "0x12", request_id))
-    assert main._browser_status()["vnc_ready"]
-    assert f"verification={request_id}" in parse_qs(urlsplit(main._browser_status()["remote_browser_url"]).query)["path"][0]
-    event("Turnstile automatico fallito")
-    assert not main._browser_status()["vnc_ready"]
-    event("[signed_session:test] Ticket requested by the extension")
-    assert job["verification_status"] == "complete"
-    assert "browser_error" not in job
-    assert not main._browser_status()["verification_request_id"]
+    asyncio.run(run())
+    assert transport.await_count == 2
